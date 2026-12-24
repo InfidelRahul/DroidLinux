@@ -234,10 +234,14 @@ export XDG_RUNTIME_DIR="${'$'}{XDG_RUNTIME_DIR:-/run/user/1000}"
 export WAYLAND_DISPLAY="${'$'}{WAYLAND_DISPLAY:-/run/android-bridge/wayland-0}"
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=GNOME
+export GDK_BACKEND=wayland
+export NO_AT_BRIDGE=1
+export GTK_A11Y=none
 export LIBGL_ALWAYS_SOFTWARE=1
 export GSK_RENDERER=cairo
 export MUTTER_DEBUG_DUMMY_MODE_SPECS="${'$'}{MUTTER_DEBUG_DUMMY_MODE_SPECS:-1280x720}"
 export G_MESSAGES_DEBUG=
+unset DISPLAY SESSION_MANAGER
 
 echo "[session] shell started"
 UID_VAL="$(id -u 2>/dev/null || true)"
@@ -266,6 +270,12 @@ if command -v gnome-shell >/dev/null 2>&1; then
     if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--devkit'; then
         if [ -x /usr/libexec/mutter-devkit ] || command -v mutter-devkit >/dev/null 2>&1; then
             GS_ARGS="--devkit --wayland"
+            if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--no-x11'; then
+                GS_ARGS="${'$'}GS_ARGS --no-x11"
+            fi
+            if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--wayland-display'; then
+                GS_ARGS="${'$'}GS_ARGS --wayland-display wayland-1"
+            fi
         else
             echo "[session] WARNING: gnome-shell supports --devkit (GNOME 49+), but mutter-devkit is missing."
             echo "[session] Install with: /usr/local/bin/droidlinux-check-packages"
