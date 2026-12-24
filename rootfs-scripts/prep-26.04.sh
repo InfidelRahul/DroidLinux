@@ -98,7 +98,14 @@ for unit in snapd.service snapd.socket systemd-logind.service systemd-udevd.serv
     ln -sf /dev/null "$ROOTFS/etc/systemd/system/$unit"
 done
 
-# 9. Provide session launcher for nested GNOME Shell (GNOME 49+ --devkit or legacy --nested).
+# 9. Install package checker/installer helper into the guest rootfs.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "$SCRIPT_DIR/check-packages.sh" ]]; then
+    cp "$SCRIPT_DIR/check-packages.sh" "$ROOTFS/usr/local/bin/droidlinux-check-packages"
+    chmod 0755 "$ROOTFS/usr/local/bin/droidlinux-check-packages"
+fi
+
+# 10. Provide session launcher for nested GNOME Shell (GNOME 49+ --devkit or legacy --nested).
 cat > "$ROOTFS/usr/local/bin/droidlinux-gnome-session" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -113,6 +120,9 @@ if printf '%s' "$HELP_OUT" | grep -q -- '--devkit'; then
         exec dbus-run-session -- gnome-shell --devkit --wayland
     fi
     echo "ERROR: gnome-shell supports --devkit (GNOME 49+), but mutter-devkit is missing. Install mutter-dev-bin." >&2
+    if [[ -x /usr/local/bin/droidlinux-check-packages ]]; then
+        /usr/local/bin/droidlinux-check-packages --check-only >&2 || true
+    fi
     exit 12
 elif printf '%s' "$HELP_OUT" | grep -q -- '--nested'; then
     exec dbus-run-session -- gnome-shell --nested --wayland
@@ -123,14 +133,10 @@ exit 12
 EOF
 chmod 0755 "$ROOTFS/usr/local/bin/droidlinux-gnome-session"
 
-# 10. If chroot/apt exists in guest environment (user runs inside ubuntushim --root),
-#     remind them of recommended .deb packages.
+# 11. Remind user to run the package checker inside DroidLinux (as virtual root).
 cat <<'EOF'
 ==> Rootfs preparation complete.
 Recommended next step inside DroidLinux (as virtual root):
     sudo apt purge -y snapd || true
-    sudo apt update
-    sudo apt install -y --no-install-recommends \
-        gnome-shell mutter-dev-bin dbus-x11 pipewire wireplumber mesa-utils \
-        mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core
+    sudo /usr/local/bin/droidlinux-check-packages
 EOF
