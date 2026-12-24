@@ -191,7 +191,7 @@ pub const UCONTEXT_OFF_PC: usize = 440;
 
 pub const PATH_MAX_LEN: usize = 1024;
 pub const MAX_SYMLINKS: usize = 40;
-pub const SIGALTSTACK_SIZE: usize = 64 * 1024;
+pub const SIGALTSTACK_SIZE: usize = 512 * 1024;
 
 // ELF64 constants
 pub const ELFMAG: [u8; 4] = [0x7F, b'E', b'L', b'F'];

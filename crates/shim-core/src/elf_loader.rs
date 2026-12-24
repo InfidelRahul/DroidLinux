@@ -68,12 +68,27 @@ impl LoaderState {
     }
 
     fn commit_ranges(&mut self) {
-        // Release previous guest image segments while keeping shim-core alive.
+        // Release previous guest image segments that do NOT overlap any newly mapped segment
+        // (self-execve of an ET_EXEC binary reuses the same virtual address!).
         let mut i = 0;
         while i < self.prev_count {
-            let r = self.prev_ranges[i];
-            if r.len > 0 {
-                unsafe { let _ = sc2(SYS_MUNMAP, r.addr, r.len); }
+            let p = self.prev_ranges[i];
+            if p.len > 0 {
+                let p_end = p.addr.saturating_add(p.len);
+                let mut overlaps = false;
+                let mut k = 0;
+                while k < self.next_count {
+                    let n = self.next_ranges[k];
+                    let n_end = n.addr.saturating_add(n.len);
+                    if n.len > 0 && p.addr < n_end && n.addr < p_end {
+                        overlaps = true;
+                        break;
+                    }
+                    k += 1;
+                }
+                if !overlaps {
+                    unsafe { let _ = sc2(SYS_MUNMAP, p.addr, p.len); }
+                }
             }
             i += 1;
         }
