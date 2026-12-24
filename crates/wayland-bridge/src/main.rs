@@ -22,6 +22,7 @@ fn main() {
             "--height" if i + 1 < args.len() => { i += 1; cfg.height = args[i].parse().unwrap_or(1080); }
             "--refresh" if i + 1 < args.len() => { i += 1; cfg.refresh_mhz = args[i].parse::<u32>().unwrap_or(60) * 1000; }
             "--seamless" => cfg.seamless_mode = true,
+            "--enable-dmabuf" => cfg.enable_dmabuf = true,
             "--no-audio" => enable_audio = false,
             "--no-vaapi" => enable_vaapi = false,
             "-h" | "--help" => {

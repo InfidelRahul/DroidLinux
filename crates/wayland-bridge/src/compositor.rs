@@ -11,12 +11,31 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::wire::{close_fd, recv_with_fds, verify_peer_uid, WlEvent, WlReader};
+use crate::wire::{close_fd, recv_with_fds, send_with_fds, verify_peer_uid, WlEvent, WlReader};
+
+const SYS_MEMFD_CREATE: usize = 279;
+const MFD_CLOEXEC: usize = 1;
+const POLLIN: i16 = 0x0001;
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const MINIMAL_XKB_KEYMAP: &[u8] = b"\
+xkb_keymap {\n\
+  xkb_keycodes \"(unnamed)\" { minimum = 8; maximum = 255; <ESC> = 9; <BKSP> = 22; <TAB> = 23; <RTRN> = 36; <LCTL> = 37; <LFSH> = 50; <RTSH> = 62; <LALT> = 64; <SPCE> = 65; <LWIN> = 133; };\n\
+  xkb_types \"(unnamed)\" { type \"ONE_LEVEL\" { modifiers = none; }; type \"TWO_LEVEL\" { modifiers = Shift; map[Shift] = Level2; }; };\n\
+  xkb_compatibility \"(unnamed)\" {};\n\
+  xkb_symbols \"(unnamed)\" { key <ESC> { [ Escape ] }; key <BKSP> { [ BackSpace ] }; key <TAB> { [ Tab ] }; key <RTRN> { [ Return ] }; key <SPCE> { [ space ] }; key <LFSH> { [ Shift_L ] }; key <RTSH> { [ Shift_R ] }; key <LCTL> { [ Control_L ] }; key <LALT> { [ Alt_L ] }; key <LWIN> { [ Super_L ] }; };\n\
+};\n\0";
 
 // Well-known object IDs & fixed global names
 const WL_DISPLAY_ID: u32 = 1;
@@ -39,6 +58,9 @@ extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: isize) -> *mut u8;
     fn munmap(addr: *mut u8, len: usize) -> i32;
     fn geteuid() -> u32;
+    fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    fn syscall(nr: usize, ...) -> isize;
+    fn write(fd: i32, buf: *const u8, count: usize) -> isize;
 }
 
 #[derive(Clone, Debug)]
@@ -92,6 +114,7 @@ pub struct DisplayConfig {
     pub refresh_mhz: u32,
     pub scale: u32,
     pub seamless_mode: bool,
+    pub enable_dmabuf: bool,
 }
 
 impl Default for DisplayConfig {
@@ -102,6 +125,7 @@ impl Default for DisplayConfig {
             refresh_mhz: 60_000,
             scale: 1,
             seamless_mode: false,
+            enable_dmabuf: false,
         }
     }
 }
@@ -152,6 +176,7 @@ pub struct CompositorShared {
     pub last_clipboard: String,
     pub toplevels: Vec<ToplevelInfo>,
     pub frames_committed: u64,
+    pub clients_connected: u64,
 }
 
 impl CompositorShared {
@@ -164,6 +189,7 @@ impl CompositorShared {
             last_clipboard: String::new(),
             toplevels: Vec::new(),
             frames_committed: 0,
+            clients_connected: 0,
         }
     }
 }
@@ -206,6 +232,14 @@ impl WaylandCompositor {
         self.shared.lock().unwrap().pending_inputs.push_back(ev);
     }
 
+    pub fn frames_committed(&self) -> u64 {
+        self.shared.lock().unwrap().frames_committed
+    }
+
+    pub fn clients_connected(&self) -> u64 {
+        self.shared.lock().unwrap().clients_connected
+    }
+
     pub fn run(&self) -> io::Result<()> {
         let _ = fs::remove_file(&self.socket_path);
         let listener = UnixListener::bind(&self.socket_path)?;
@@ -224,6 +258,10 @@ impl WaylandCompositor {
                 eprintln!("wayland-bridge: rejected client: {e}");
                 continue;
             }
+            {
+                let mut st = self.shared.lock().unwrap();
+                st.clients_connected += 1;
+            }
             let shared = Arc::clone(&self.shared);
             thread::spawn(move || {
                 let _ = handle_client(stream, shared);
@@ -238,23 +276,56 @@ fn send_event(stream: &mut UnixStream, ev: WlEvent) -> io::Result<()> {
     stream.flush()
 }
 
-fn send_globals(stream: &mut UnixStream, registry_id: u32) -> io::Result<()> {
-    const GLOBALS: &[(u32, &str, u32)] = &[
-        (GLOBAL_COMPOSITOR, "wl_compositor", 6),
+fn send_keyboard_keymap(stream: &mut UnixStream, keyboard_id: u32) -> io::Result<()> {
+    let fd = unsafe {
+        syscall(
+            SYS_MEMFD_CREATE,
+            b"dl-xkb-keymap\0".as_ptr(),
+            MFD_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Ok(());
+    }
+    let fd = fd as RawFd;
+    unsafe {
+        let _ = write(fd, MINIMAL_XKB_KEYMAP.as_ptr(), MINIMAL_XKB_KEYMAP.len());
+    }
+    // wl_keyboard.keymap (opcode 0): format = XKB_V1 (1), fd (SCM_RIGHTS), size
+    let mut ev = WlEvent::new(keyboard_id, 0);
+    ev.u32(1).u32(MINIMAL_XKB_KEYMAP.len() as u32);
+    let data = ev.finish();
+    let res = send_with_fds(stream, &data, &[fd]);
+    close_fd(fd);
+    let _ = res?;
+    stream.flush()
+}
+
+fn send_globals(stream: &mut UnixStream, registry_id: u32, enable_dmabuf: bool) -> io::Result<()> {
+    let base_globals: &[(u32, &str, u32)] = &[
+        (GLOBAL_COMPOSITOR, "wl_compositor", 5),
         (GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", 1),
         (GLOBAL_SHM, "wl_shm", 1),
         (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 5),
-        (GLOBAL_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 4),
-        (GLOBAL_SYNC_OBJ, "wp_linux_drm_syncobj_manager_v1", 1),
-        (GLOBAL_SEAT, "wl_seat", 8),
+        (GLOBAL_SEAT, "wl_seat", 7),
         (GLOBAL_OUTPUT, "wl_output", 4),
         (GLOBAL_DATA_DEV_MGR, "wl_data_device_manager", 3),
         (GLOBAL_TEXT_INPUT_MGR, "zwp_text_input_manager_v3", 1),
     ];
-    for &(name, iface, ver) in GLOBALS {
+    for &(name, iface, ver) in base_globals {
         let mut ev = WlEvent::new(registry_id, 0); // wl_registry.global
         ev.u32(name).str(iface).u32(ver);
         send_event(stream, ev)?;
+    }
+    if enable_dmabuf {
+        for &(name, iface, ver) in &[
+            (GLOBAL_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 4),
+            (GLOBAL_SYNC_OBJ, "wp_linux_drm_syncobj_manager_v1", 1),
+        ] {
+            let mut ev = WlEvent::new(registry_id, 0);
+            ev.u32(name).str(iface).u32(ver);
+            send_event(stream, ev)?;
+        }
     }
     Ok(())
 }
@@ -380,8 +451,23 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<CompositorShared>>) -
     let mut serial: u32 = 1;
     let mut pointer_id: Option<u32> = None;
     let mut keyboard_id: Option<u32> = None;
+    let mut output_id: Option<u32> = None;
 
     loop {
+        // Use a short poll timeout so Android pointer/key/touch events flush even when client is idle.
+        let mut pfd = PollFd {
+            fd: stream.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        let prc = unsafe { poll(&mut pfd, 1, 16) };
+        if prc < 0 {
+            break;
+        }
+        if prc == 0 {
+            flush_inputs(&mut stream, &shared, pointer_id, keyboard_id, &mut serial);
+            continue;
+        }
         let (n, fds) = recv_with_fds(&stream, &mut tmp)?;
         if n == 0 {
             break;
@@ -430,7 +516,8 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<CompositorShared>>) -
                     // get_registry(registry)
                     if let Some(reg_id) = r.u32() {
                         objects.insert(reg_id, ObjectKind::Registry);
-                        send_globals(&mut stream, reg_id)?;
+                        let enable_dmabuf = shared.lock().unwrap().config.enable_dmabuf;
+                        send_globals(&mut stream, reg_id, enable_dmabuf)?;
                     }
                 }
                 // wl_registry.bind(name, iface, version, new_id)
@@ -466,6 +553,7 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<CompositorShared>>) -
                             }
                             GLOBAL_OUTPUT => {
                                 objects.insert(new_id, ObjectKind::Output);
+                                output_id = Some(new_id);
                                 let cfg = shared.lock().unwrap().config;
                                 emit_output_info(&mut stream, new_id, cfg)?;
                             }
@@ -479,6 +567,11 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<CompositorShared>>) -
                 (ObjectKind::Compositor, 0) => {
                     if let Some(sid) = r.u32() {
                         objects.insert(sid, ObjectKind::Surface { attached_buffer: 0, acquire_fence: -1 });
+                        if let Some(oid) = output_id {
+                            let mut enter = WlEvent::new(sid, 0); // wl_surface.enter
+                            enter.u32(oid);
+                            let _ = send_event(&mut stream, enter);
+                        }
                     }
                 }
                 (ObjectKind::Compositor, 1) => {
@@ -520,6 +613,14 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<CompositorShared>>) -
                 (ObjectKind::ShmPool { fd, .. }, 1) => {
                     close_fd(fd);
                     objects.remove(&obj_id);
+                }
+                // wl_shm_pool.resize(size) — required by GTK, Mutter, and GNOME Shell
+                (ObjectKind::ShmPool { .. }, 2) => {
+                    if let Some(new_size) = r.i32() {
+                        if let Some(ObjectKind::ShmPool { size, .. }) = objects.get_mut(&obj_id) {
+                            *size = (*size).max(new_size.max(0) as usize);
+                        }
+                    }
                 }
                 // wl_surface
                 (ObjectKind::Surface { .. }, 1) => {
@@ -731,6 +832,8 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<CompositorShared>>) -
                     if let Some(kid) = r.u32() {
                         objects.insert(kid, ObjectKind::Keyboard);
                         keyboard_id = Some(kid);
+                        // GTK/Mutter/GNOME Shell expect a valid XKB keymap upon binding wl_keyboard.
+                        let _ = send_keyboard_keymap(&mut stream, kid);
                     }
                 }
                 (ObjectKind::Seat, 2) => {
