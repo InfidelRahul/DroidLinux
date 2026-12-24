@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Check whether all required DroidLinux Ubuntu 26.04.1 LTS guest packages are
 # installed, and install any missing packages via apt-get (unless --check-only
 # or --rootfs is specified).
