@@ -1,71 +1,58 @@
 # DroidLinux
 
-Unrooted, native `arm64` **Ubuntu 26.04.1 LTS minimal desktop (GNOME)** runtime on Android, built primarily in **Rust** with a minimal Kotlin Android app shell.
+Unrooted, native `arm64` **Ubuntu 26.04.1 LTS minimal desktop (GNOME)** runtime on Android, built in **Rust** with a Kotlin Android app shell.
 
 ## Architecture Overview
 
-Android already runs a real `aarch64` Linux kernel. DroidLinux avoids CPU emulation (no QEMU) and avoids `ptrace` (no `proot`). Instead, ~95% of Linux syscalls run directly on the host kernel while an in-process Rust `seccomp` + `SIGSYS` runtime (plus an optional `LD_PRELOAD` fast-path) handles virtual rootfs translation, userland ELF64 execution, virtual credentials (`uid=1000` default for GNOME, `uid=0` for `sudo`/`apt`), and zero-copy Wayland/GPU/AAudio bridging.
+Android runs a real `aarch64` Linux kernel. DroidLinux avoids CPU emulation (no QEMU) and avoids `ptrace` (no `proot`). Most Linux syscalls run natively on the host kernel while `shim-core` (`#![no_std]` seccomp-BPF + `SIGSYS` on a 64 KiB `sigaltstack`) and `preload-fastpath` (`LD_PRELOAD`) handle virtual rootfs translation, 2-layer OverlayFS, userland ELF64 execution, virtual credentials (`uid=1000` default for GNOME, `uid=0` via `--root` / `sudo`), and zero-copy Wayland/GPU/AAudio/VA-API bridging.
 
-## Hard Constraints
-
-- **No Root / No Custom Kernel**: runs inside `untrusted_app` (no `chroot()`, `mount()`, `CLONE_NEWUSER`, `binfmt_misc`, or `ptrace()`).
-- **Prebuilt Rootfs & Default DE**: user-supplied Ubuntu 26.04.1 LTS minimal desktop `arm64` tarball running GNOME (`gnome-shell --nested --wayland`); `snapd` stripped, `.deb` APT only.
-- **No `systemd` as PID 1**: replaced by a lightweight session supervisor and `logind-shim` (`org.freedesktop.login1` over `zbus`).
-- **Non-Root Desktop User**: virtual `uid=1000`/`gid=1000` (`ubuntu`), `XDG_RUNTIME_DIR=/run/user/1000` (`0700`); virtual `uid=0` only via `sudo` shim or `--root`.
-- **Android Packaging**: native binaries packaged as `android/app/src/main/jniLibs/arm64-v8a/lib*.so` so SELinux permits execution from `nativeLibraryDir`.
-- **Signal-Handler Safety**: `shim-core` is `#![no_std]` with zero heap allocation and zero panics inside `SIGSYS` on a 64 KiB `sigaltstack`.
-
-## Repository Layout
+## Workspace Layout
 
 ```text
 DroidLinux/
-├── Cargo.toml                      # Workspace root
-├── .cargo/config.toml              # Cross-compile linkers (musl static + Android NDK)
+├── Cargo.toml                      # Workspace root (all 8 crates)
+├── .cargo/config.toml              # Cross-compile linkers (musl static + Android NDK/Termux)
 ├── crates/
-│   ├── host-probe/                 # Phase 0: arm64 kernel & SELinux capability probe
-│   ├── shim-core/                  # Phase 1–2: #![no_std] seccomp BPF + SIGSYS + VFS + ELF64
-│   ├── fakeroot-shm/               # Phase 2: #![no_std] memfd shared arena + SysV IPC
-│   ├── logind-shim/                # Phase 2: zbus org.freedesktop.login1 D-Bus service
-│   ├── preload-fastpath/           # Phase 4: LD_PRELOAD glibc path/UID accelerator
-│   ├── wayland-bridge/             # Phase 3–4: Wayland compositor + AHardwareBuffer + AAudio
-│   ├── gpu-host/                   # Phase 4: Mali/PowerVR Vulkan proxy
-│   └── android-jni/                # Phase 3: cdylib (libdesktop_host.so) JNI bridge
-├── rootfs-scripts/                 # Phase 1+: prep-26.04.sh
-├── tests/                          # Automated host & guest verification scripts
-└── android/                        # Minimal Kotlin Android shell + jniLibs/arm64-v8a
+│   ├── host-probe/                 # Phase 0: kernel & SELinux capability probe
+│   ├── shim-core/                  # Phase 1–2: #![no_std] seccomp BPF + SIGSYS + VFS + OverlayFS + ELF64
+│   ├── fakeroot-shm/               # Phase 2: #![no_std] memfd shared arena + futex lock + fakeroot.bin
+│   ├── logind-shim/                # Phase 2: D-Bus v1 org.freedesktop.login1 service
+│   ├── wayland-bridge/             # Phase 3–5: Wayland compositor + AAudio + VA-API/AMediaCodec
+│   ├── android-jni/                # Phase 3–4: cdylib (libdesktop_host.so) JNI + ANativeWindow/AHB
+│   ├── gpu-host/                   # Phase 4: Vulkan capability proxy (Turnip/Zink, Venus/PanVK)
+│   └── preload-fastpath/           # Phase 4: LD_PRELOAD userspace path/UID accelerator
+├── rootfs-scripts/
+│   └── prep-26.04.sh               # Strip snapd, configure uid=1000 ubuntu user, PipeWire, Mesa
+├── tests/
+│   ├── run_host_probe.sh           # Build & run Phase 0 probe
+│   ├── test_bash.sh                # Ubuntu 26.04.1 LTS /bin/bash boot gate
+│   ├── test_shim_mini.sh           # Live freestanding arm64 ELF64 + OverlayFS + SysV test
+│   ├── test_phase2.sh              # Live dbus-daemon + gdbus org.freedesktop.login1 test
+│   ├── test_wayland_bridge.py      # Live Wayland, SCM_RIGHTS, AAudio, and VA-API test
+│   └── stage_jni_libs.sh           # Build workspace & stage jniLibs/arm64-v8a/lib*.so
+├── docs/
+│   └── phase0-probe-results.md     # Recorded Android 15 kernel 6.6 baseline
+└── android/                        # Kotlin Android shell (DesktopActivity, DesktopService, Presentation, Input)
 ```
 
-## Phase Status
-
-- **Phase 0 (current)**: Workspace scaffold, `crates/host-probe`, minimal Android APK wrapper, and device probe runner.
-- **Phase 1**: `shim-core` + `prep-26.04.sh` (`bash` boot gate).
-- **Phase 2**: `fakeroot-shm` + `logind-shim` + `/dev/shm` + `/run/user/1000` + `/proc` + DNS sync.
-- **Phase 3**: `DesktopService` + `DesktopActivity` + `android-jni` + `wayland-bridge` (`wl_shm` + `AAudio`).
-- **Phase 4**: `AHardwareBuffer` + Turnip/Zink + `gpu-host` + `preload-fastpath` + OverlayFS + Box64.
-- **Phase 5**: External `Presentation` Desktop Mode + Seamless single-app mode + `VA-API`/`AMediaCodec`.
-
-## Building & Running Phase 0 (`host-probe`)
-
-### Static musl build (Linux/macOS host with rustup + musl cross-linker)
+## Build & Verify
 
 ```bash
-rustup target add aarch64-unknown-linux-musl
-cargo build --release --target aarch64-unknown-linux-musl -p host-probe
-adb push target/aarch64-unknown-linux-musl/release/host-probe /data/local/tmp/host-probe
-adb shell chmod 755 /data/local/tmp/host-probe
-adb shell /data/local/tmp/host-probe
-```
+# Build all 8 Rust crates and stage jniLibs/arm64-v8a/lib*.so
+./tests/stage_jni_libs.sh aarch64-linux-android
 
-### Android Bionic build (Termux or host with Android NDK)
-
-```bash
-cargo build --release --target aarch64-linux-android -p host-probe
-cp target/aarch64-linux-android/release/host-probe android/app/src/main/jniLibs/arm64-v8a/libhostprobe.so
+# Run live verification checks on an arm64 Android device
 ./target/aarch64-linux-android/release/host-probe
-```
+./tests/test_shim_mini.sh
+./tests/test_phase2.sh
+python3 tests/test_wayland_bridge.py
+./target/aarch64-linux-android/release/gpu-host --probe
 
-Use `./tests/run_host_probe.sh` to build, stage `libhostprobe.so`, and run available captures automatically.
+# Prepare and test an extracted Ubuntu 26.04.1 LTS arm64 rootfs tarball
+./rootfs-scripts/prep-26.04.sh /path/to/ubuntu-26.04.1-rootfs
+./tests/test_bash.sh /path/to/ubuntu-26.04.1-rootfs
+```
 
 ## Git Convention
 
-Every individual feature is committed separately rather than squashing an entire phase into a single commit, keeping debugging, `git bisect`, and cherry-picking straightforward.
+Every individual feature and bug fix is committed separately (never squashing an entire phase into one commit) for clean debugging, `git bisect`, and cherry-picking.
