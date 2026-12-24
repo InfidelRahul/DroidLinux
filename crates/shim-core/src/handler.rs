@@ -1,0 +1,853 @@
+//! Zero-allocation, zero-panic `SIGSYS` handler and syscall dispatcher.
+//!
+//! Runs on a dedicated 64 KiB `sigaltstack` installed before seccomp activation.
+
+use core::cell::UnsafeCell;
+
+use crate::abi::*;
+use crate::bpf::install_seccomp;
+use crate::elf_loader::{load_guest_exec, CredValues, LoaderState, MAX_EXEC_ARGS, MAX_EXEC_ENVS};
+use crate::proc_net::{
+    maybe_remap_bind_port, maybe_rewrite_unix_sockaddr, open_synthetic_proc_mounts, CredState,
+    SysvFallback,
+};
+use crate::syscall::*;
+use crate::vfs::{copy_into_nul, ResolvedKind, VfsState};
+
+/// Optional fakeroot metadata hook plugged in by `fakeroot-shm` / launcher in Phase 2.
+pub type FakerootStatHook = extern "C" fn(dev: u64, ino: u64, uid: *mut u32, gid: *mut u32, mode: *mut u32, rdev: *mut u64) -> i32;
+pub type FakerootSetHook = extern "C" fn(dev: u64, ino: u64, uid: u32, gid: u32, mode: u32, rdev: u64, mask: u32) -> i32;
+
+pub struct ShimState {
+    pub vfs: VfsState,
+    pub loader: LoaderState,
+    pub creds: CredState,
+    pub sysv: SysvFallback,
+    pub stat_hook: Option<FakerootStatHook>,
+    pub set_hook: Option<FakerootSetHook>,
+    pub initialized: bool,
+}
+
+impl ShimState {
+    pub const fn new() -> Self {
+        Self {
+            vfs: VfsState::new(),
+            loader: LoaderState::new(),
+            creds: CredState::new_user(),
+            sysv: SysvFallback::new(),
+            stat_hook: None,
+            set_hook: None,
+            initialized: false,
+        }
+    }
+}
+
+struct SyncShim(UnsafeCell<ShimState>);
+unsafe impl Sync for SyncShim {}
+
+static SHIM: SyncShim = SyncShim(UnsafeCell::new(ShimState::new()));
+
+/// Mutable access to global shim state.
+/// Safety: initialized single-threaded before seccomp activation; inside `SIGSYS` handler
+/// signals are masked synchronously per trapped syscall.
+#[inline]
+pub unsafe fn state_mut() -> &'static mut ShimState {
+    &mut *SHIM.0.get()
+}
+
+pub unsafe fn install_sigsys_handler() -> Result<usize, isize> {
+    let alt = sc6(
+        SYS_MMAP,
+        0,
+        SIGALTSTACK_SIZE,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        usize::MAX,
+        0,
+    );
+    if alt < 0 {
+        return Err(alt);
+    }
+    let ss = StackT {
+        ss_sp: alt as *mut u8,
+        ss_flags: 0,
+        _pad: 0,
+        ss_size: SIGALTSTACK_SIZE,
+    };
+    let rc = sc2(SYS_SIGALTSTACK, &ss as *const StackT as usize, 0);
+    if rc < 0 {
+        return Err(rc);
+    }
+    let sa = KernelSigAction {
+        sa_handler: sigsys_handler as *const () as usize,
+        sa_flags: SA_SIGINFO | SA_ONSTACK | SA_NODEFER,
+        sa_restorer: 0, // Kernel vDSO __kernel_rt_sigreturn on aarch64
+        sa_mask: 0,
+    };
+    let rc2 = sc4(
+        SYS_RT_SIGACTION,
+        SIGSYS,
+        &sa as *const KernelSigAction as usize,
+        0,
+        core::mem::size_of::<u64>(),
+    );
+    if rc2 < 0 {
+        return Err(rc2);
+    }
+    Ok(alt as usize)
+}
+
+pub unsafe fn activate_runtime(trap_sysv_ipc: bool) -> Result<usize, isize> {
+    let _alt = install_sigsys_handler()?;
+    let ip = whitelisted_ip();
+    let insns = install_seccomp(ip, trap_sysv_ipc)?;
+    state_mut().initialized = true;
+    Ok(insns)
+}
+
+/// Patch `struct stat` fields using optional `fakeroot-shm` metadata hook.
+#[inline]
+fn patch_stat(st: &mut Stat, state: &ShimState) {
+    if let Some(hook) = state.stat_hook {
+        let mut uid = st.st_uid;
+        let mut gid = st.st_gid;
+        let mut mode = st.st_mode;
+        let mut rdev = st.st_rdev;
+        if hook(st.st_dev, st.st_ino, &mut uid, &mut gid, &mut mode, &mut rdev) == 0 {
+            st.st_uid = uid;
+            st.st_gid = gid;
+            st.st_mode = mode;
+            st.st_rdev = rdev;
+        }
+    } else if state.creds.euid == 0 {
+        // Basic fallback when running `--root` without shared arena: present owned by 0:0.
+        st.st_uid = 0;
+        st.st_gid = 0;
+    } else {
+        st.st_uid = state.creds.euid;
+        st.st_gid = state.creds.egid;
+    }
+}
+
+fn do_openat(
+    state: &mut ShimState,
+    dirfd: i32,
+    path_ptr: *const u8,
+    flags: usize,
+    mode: usize,
+) -> isize {
+    let mut raw = [0u8; PATH_MAX_LEN];
+    let len = match unsafe { copy_cstr(path_ptr, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let follow_last = (flags & O_NOFOLLOW) == 0;
+    let for_write = (flags & (O_CREAT | O_TRUNC | O_WRONLY | O_RDWR)) != 0;
+
+    let mut host = [0u8; PATH_MAX_LEN];
+    let mut guest = [0u8; PATH_MAX_LEN];
+    let (kind, _hlen, glen) = match state.vfs.resolve(
+        dirfd,
+        &raw[..len],
+        follow_last,
+        for_write,
+        &mut host,
+        &mut guest,
+    ) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+
+    match kind {
+        ResolvedKind::ProcMounts => open_synthetic_proc_mounts(&state.vfs),
+        ResolvedKind::ProcSelfExe => {
+            // Opening /proc/self/exe resolves to the virtual guest executable path on host.
+            let exe_len = state.vfs.exe_len;
+            let mut exe_copy = [0u8; PATH_MAX_LEN];
+            exe_copy[..exe_len].copy_from_slice(&state.vfs.exe_guest[..exe_len]);
+            let mut eh = [0u8; PATH_MAX_LEN];
+            let mut eg = [0u8; PATH_MAX_LEN];
+            match state.vfs.resolve(AT_FDCWD, &exe_copy[..exe_len], true, false, &mut eh, &mut eg) {
+                Ok((ResolvedKind::HostPath, _, _)) => unsafe {
+                    sc4(SYS_OPENAT, AT_FDCWD as usize, eh.as_ptr() as usize, flags, mode)
+                },
+                _ => -ENOENT,
+            }
+        }
+        ResolvedKind::RelativeDirFd => unsafe {
+            sc4(SYS_OPENAT, dirfd as usize, host.as_ptr() as usize, flags, mode)
+        },
+        ResolvedKind::HostPath => {
+            if state.vfs.overlay_active && for_write {
+                let (parent, _) = crate::vfs::split_parent_base(&guest[..glen]);
+                let _ = state.vfs.ensure_upper_dir(parent);
+                state.vfs.clear_whiteout(&guest[..glen]);
+            }
+            // Fast path: use pre-opened O_PATH prefix cache for non-overlay reads.
+            if !state.vfs.overlay_active && !for_write {
+                if let Some((cached_fd, off)) = state.vfs.lookup_cached_prefix(&guest[..glen]) {
+                    let tail = &guest[off..glen];
+                    let rel = if tail.is_empty() {
+                        b".".as_slice()
+                    } else if tail[0] == b'/' {
+                        &tail[1..]
+                    } else {
+                        tail
+                    };
+                    let mut rel_buf = [0u8; PATH_MAX_LEN];
+                    if copy_into_nul(&mut rel_buf, rel).is_ok() {
+                        let fd = unsafe {
+                            sc4(
+                                SYS_OPENAT,
+                                cached_fd as usize,
+                                rel_buf.as_ptr() as usize,
+                                flags,
+                                mode,
+                            )
+                        };
+                        if fd >= 0 {
+                            return fd;
+                        }
+                    }
+                }
+            }
+            let fd = unsafe {
+                sc4(SYS_OPENAT, AT_FDCWD as usize, host.as_ptr() as usize, flags, mode)
+            };
+            if fd >= 0 && (flags & O_CREAT) != 0 {
+                if let Some(set_hook) = state.set_hook {
+                    let mut st = Stat::default();
+                    if unsafe { sc2(SYS_FSTAT, fd as usize, &mut st as *mut Stat as usize) } == 0 {
+                        // mask = 0b0111 (uid | gid | mode)
+                        set_hook(
+                            st.st_dev,
+                            st.st_ino,
+                            state.creds.euid,
+                            state.creds.egid,
+                            (st.st_mode & S_IFMT) | (mode as u32 & 0o7777),
+                            0,
+                            0b0111,
+                        );
+                    }
+                }
+            }
+            fd
+        }
+    }
+}
+
+fn do_execve(
+    state: &mut ShimState,
+    dirfd: i32,
+    path_ptr: *const u8,
+    argv_ptr: *const *const u8,
+    envp_ptr: *const *const u8,
+    uctx: *mut u8,
+) -> isize {
+    let mut path_buf = [0u8; PATH_MAX_LEN];
+    let path_len = match unsafe { copy_cstr(path_ptr, &mut path_buf) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+
+    let mut arg_storage = [[0u8; 256]; MAX_EXEC_ARGS];
+    let mut arg_slices: [&[u8]; MAX_EXEC_ARGS] = [&[]; MAX_EXEC_ARGS];
+    let mut arg_count = 0usize;
+    if !argv_ptr.is_null() {
+        while arg_count < MAX_EXEC_ARGS {
+            let p = unsafe { *argv_ptr.add(arg_count) };
+            if p.is_null() {
+                break;
+            }
+            match unsafe { copy_cstr(p, &mut arg_storage[arg_count]) } {
+                Ok(n) => {
+                    arg_slices[arg_count] = unsafe {
+                        core::slice::from_raw_parts(arg_storage[arg_count].as_ptr(), n)
+                    };
+                    arg_count += 1;
+                }
+                Err(e) => return e,
+            }
+        }
+    }
+
+    let mut env_storage = [[0u8; 512]; MAX_EXEC_ENVS];
+    let mut env_slices: [&[u8]; MAX_EXEC_ENVS] = [&[]; MAX_EXEC_ENVS];
+    let mut env_count = 0usize;
+    if !envp_ptr.is_null() {
+        while env_count < MAX_EXEC_ENVS {
+            let p = unsafe { *envp_ptr.add(env_count) };
+            if p.is_null() {
+                break;
+            }
+            match unsafe { copy_cstr(p, &mut env_storage[env_count]) } {
+                Ok(n) => {
+                    env_slices[env_count] = unsafe {
+                        core::slice::from_raw_parts(env_storage[env_count].as_ptr(), n)
+                    };
+                    env_count += 1;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    let creds = CredValues {
+        uid: state.creds.ruid,
+        euid: state.creds.euid,
+        gid: state.creds.rgid,
+        egid: state.creds.egid,
+    };
+
+    match load_guest_exec(
+        &mut state.vfs,
+        &mut state.loader,
+        dirfd,
+        &path_buf[..path_len],
+        &arg_slices[..arg_count],
+        &env_slices[..env_count],
+        creds,
+    ) {
+        Ok(img) => unsafe {
+            // Rewrite ucontext so rt_sigreturn jumps directly into the loaded guest image.
+            core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_PC) as *mut u64, img.entry_pc);
+            core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_SP) as *mut u64, img.stack_sp);
+            let mut r = 0usize;
+            while r < 31 {
+                core::ptr::write_unaligned(
+                    uctx.add(UCONTEXT_OFF_REGS + r * 8) as *mut u64,
+                    0,
+                );
+                r += 1;
+            }
+            0
+        },
+        Err(e) => e,
+    }
+}
+
+fn resolve_simple(
+    state: &ShimState,
+    dirfd: i32,
+    path_ptr: *const u8,
+    follow_last: bool,
+    for_write: bool,
+    out_host: &mut [u8; PATH_MAX_LEN],
+    out_guest: &mut [u8; PATH_MAX_LEN],
+) -> Result<(ResolvedKind, usize, usize), isize> {
+    let mut raw = [0u8; PATH_MAX_LEN];
+    let len = unsafe { copy_cstr(path_ptr, &mut raw) }?;
+    state
+        .vfs
+        .resolve(dirfd, &raw[..len], follow_last, for_write, out_host, out_guest)
+}
+
+unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, bool) {
+    let state = state_mut();
+    let mut h1 = [0u8; PATH_MAX_LEN];
+    let mut g1 = [0u8; PATH_MAX_LEN];
+    let mut h2 = [0u8; PATH_MAX_LEN];
+    let mut g2 = [0u8; PATH_MAX_LEN];
+
+    let ret: isize = match nr {
+        SYS_OPENAT => do_openat(state, a[0] as i32, a[1] as *const u8, a[2], a[3]),
+        SYS_OPENAT2 => {
+            if a[2] == 0 {
+                -EFAULT
+            } else {
+                let how = core::ptr::read_unaligned(a[2] as *const OpenHow);
+                do_openat(
+                    state,
+                    a[0] as i32,
+                    a[1] as *const u8,
+                    how.flags as usize,
+                    how.mode as usize,
+                )
+            }
+        }
+        SYS_FACCESSAT | SYS_FACCESSAT2 => {
+            let flags = if nr == SYS_FACCESSAT2 { a[3] } else { 0 };
+            let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+            match resolve_simple(state, a[0] as i32, a[1] as *const u8, follow, false, &mut h1, &mut g1) {
+                Ok((ResolvedKind::RelativeDirFd, _, _)) => sc3(SYS_FACCESSAT, a[0], h1.as_ptr() as usize, a[2]),
+                Ok((ResolvedKind::HostPath, _, _)) => sc3(SYS_FACCESSAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2]),
+                Ok((ResolvedKind::ProcSelfExe | ResolvedKind::ProcMounts, _, _)) => 0,
+                Err(e) => e,
+            }
+        }
+        SYS_NEWFSTATAT => {
+            let flags = a[3];
+            if (flags & AT_EMPTY_PATH) != 0 {
+                let rc = sc4(SYS_NEWFSTATAT, a[0], a[1], a[2], flags);
+                if rc == 0 && a[2] != 0 {
+                    patch_stat(&mut *(a[2] as *mut Stat), state);
+                }
+                rc
+            } else {
+                let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+                match resolve_simple(state, a[0] as i32, a[1] as *const u8, follow, false, &mut h1, &mut g1) {
+                    Ok((ResolvedKind::RelativeDirFd, _, _)) => {
+                        let rc = sc4(SYS_NEWFSTATAT, a[0], h1.as_ptr() as usize, a[2], flags);
+                        if rc == 0 && a[2] != 0 { patch_stat(&mut *(a[2] as *mut Stat), state); }
+                        rc
+                    }
+                    Ok((ResolvedKind::HostPath, _, _)) => {
+                        let rc = sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2], flags);
+                        if rc == 0 && a[2] != 0 { patch_stat(&mut *(a[2] as *mut Stat), state); }
+                        rc
+                    }
+                    Ok((ResolvedKind::ProcMounts, _, _)) => {
+                        let mfd = open_synthetic_proc_mounts(&state.vfs);
+                        if mfd < 0 { mfd } else {
+                            let rc = sc2(SYS_FSTAT, mfd as usize, a[2]);
+                            let _ = sc1(SYS_CLOSE, mfd as usize);
+                            rc
+                        }
+                    }
+                    Ok((ResolvedKind::ProcSelfExe, _, _)) => {
+                        let rc = sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, b"/proc/self/exe\0".as_ptr() as usize, a[2], flags);
+                        if rc == 0 && a[2] != 0 { patch_stat(&mut *(a[2] as *mut Stat), state); }
+                        rc
+                    }
+                    Err(e) => e,
+                }
+            }
+        }
+        SYS_FSTAT => {
+            let rc = sc2(SYS_FSTAT, a[0], a[1]);
+            if rc == 0 && a[1] != 0 {
+                patch_stat(&mut *(a[1] as *mut Stat), state);
+            }
+            rc
+        }
+        SYS_STATX => {
+            let flags = a[2];
+            if (flags & AT_EMPTY_PATH) != 0 {
+                sc5(SYS_STATX, a[0], a[1], flags, a[3], a[4])
+            } else {
+                let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+                match resolve_simple(state, a[0] as i32, a[1] as *const u8, follow, false, &mut h1, &mut g1) {
+                    Ok((ResolvedKind::RelativeDirFd, _, _)) => sc5(SYS_STATX, a[0], h1.as_ptr() as usize, flags, a[3], a[4]),
+                    Ok((ResolvedKind::HostPath, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, h1.as_ptr() as usize, flags, a[3], a[4]),
+                    Ok((ResolvedKind::ProcSelfExe, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/self/exe\0".as_ptr() as usize, flags, a[3], a[4]),
+                    Ok((ResolvedKind::ProcMounts, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/mounts\0".as_ptr() as usize, flags, a[3], a[4]),
+                    Err(e) => e,
+                }
+            }
+        }
+        SYS_READLINKAT => {
+            let buf = a[2] as *mut u8;
+            let bufsiz = a[3];
+            match resolve_simple(state, a[0] as i32, a[1] as *const u8, false, false, &mut h1, &mut g1) {
+                Ok((ResolvedKind::ProcSelfExe, _, _)) => {
+                    let exe = state.vfs.exe();
+                    let n = exe.len().min(bufsiz);
+                    if !buf.is_null() && n > 0 {
+                        core::ptr::copy_nonoverlapping(exe.as_ptr(), buf, n);
+                    }
+                    n as isize
+                }
+                Ok((ResolvedKind::RelativeDirFd, _, _)) => {
+                    sc4(SYS_READLINKAT, a[0], h1.as_ptr() as usize, a[2], bufsiz)
+                }
+                Ok((ResolvedKind::HostPath, hlen, _)) => {
+                    let mut tmp = [0u8; PATH_MAX_LEN];
+                    let n = sc4(SYS_READLINKAT, AT_FDCWD as usize, h1.as_ptr() as usize, tmp.as_mut_ptr() as usize, tmp.len());
+                    if n < 0 {
+                        n
+                    } else {
+                        let res = if starts_with(&h1[..hlen], b"/proc/") {
+                            state.vfs.strip_host_prefix(&tmp[..n as usize])
+                        } else {
+                            &tmp[..n as usize]
+                        };
+                        let out_n = res.len().min(bufsiz);
+                        if !buf.is_null() && out_n > 0 {
+                            core::ptr::copy_nonoverlapping(res.as_ptr(), buf, out_n);
+                        }
+                        out_n as isize
+                    }
+                }
+                Ok((ResolvedKind::ProcMounts, _, _)) => -EINVAL,
+                Err(e) => e,
+            }
+        }
+        SYS_MKDIRAT => {
+            match resolve_simple(state, a[0] as i32, a[1] as *const u8, false, true, &mut h1, &mut g1) {
+                Ok((ResolvedKind::RelativeDirFd, _, _)) => sc3(SYS_MKDIRAT, a[0], h1.as_ptr() as usize, a[2]),
+                Ok((ResolvedKind::HostPath, _, glen)) => {
+                    if state.vfs.overlay_active {
+                        let (parent, _) = crate::vfs::split_parent_base(&g1[..glen]);
+                        let _ = state.vfs.ensure_upper_dir(parent);
+                        state.vfs.clear_whiteout(&g1[..glen]);
+                    }
+                    sc3(SYS_MKDIRAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2])
+                }
+                Ok(_) => -EEXIST,
+                Err(e) => e,
+            }
+        }
+        SYS_UNLINKAT => {
+            match resolve_simple(state, a[0] as i32, a[1] as *const u8, false, true, &mut h1, &mut g1) {
+                Ok((ResolvedKind::RelativeDirFd, _, _)) => sc3(SYS_UNLINKAT, a[0], h1.as_ptr() as usize, a[2]),
+                Ok((ResolvedKind::HostPath, _, glen)) => {
+                    let rc = sc3(SYS_UNLINKAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2]);
+                    if state.vfs.overlay_active {
+                        if rc == 0 || rc == -ENOENT {
+                            // Ensure lower entry stays hidden via `.wh.<name>` whiteout.
+                            let _ = state.vfs.create_whiteout(&g1[..glen]);
+                            0
+                        } else {
+                            rc
+                        }
+                    } else {
+                        rc
+                    }
+                }
+                Ok(_) => -EPERM,
+                Err(e) => e,
+            }
+        }
+        SYS_RENAMEAT | SYS_RENAMEAT2 => {
+            let flags = if nr == SYS_RENAMEAT2 { a[4] } else { 0 };
+            let r1 = resolve_simple(state, a[0] as i32, a[1] as *const u8, false, true, &mut h1, &mut g1);
+            let r2 = resolve_simple(state, a[2] as i32, a[3] as *const u8, false, true, &mut h2, &mut g2);
+            match (r1, r2) {
+                (Ok((k1, _, gl1)), Ok((k2, _, gl2))) => {
+                    let d1 = if k1 == ResolvedKind::RelativeDirFd { a[0] } else { AT_FDCWD as usize };
+                    let d2 = if k2 == ResolvedKind::RelativeDirFd { a[2] } else { AT_FDCWD as usize };
+                    if state.vfs.overlay_active && k2 == ResolvedKind::HostPath {
+                        let (parent, _) = crate::vfs::split_parent_base(&g2[..gl2]);
+                        let _ = state.vfs.ensure_upper_dir(parent);
+                        state.vfs.clear_whiteout(&g2[..gl2]);
+                    }
+                    let rc = sc5(SYS_RENAMEAT2, d1, h1.as_ptr() as usize, d2, h2.as_ptr() as usize, flags);
+                    if rc == 0 && state.vfs.overlay_active && k1 == ResolvedKind::HostPath {
+                        let _ = state.vfs.create_whiteout(&g1[..gl1]);
+                    }
+                    rc
+                }
+                (Err(e), _) | (_, Err(e)) => e,
+            }
+        }
+        SYS_LINKAT => {
+            let r1 = resolve_simple(state, a[0] as i32, a[1] as *const u8, (a[4] & AT_SYMLINK_FOLLOW) != 0, false, &mut h1, &mut g1);
+            let r2 = resolve_simple(state, a[2] as i32, a[3] as *const u8, false, true, &mut h2, &mut g2);
+            match (r1, r2) {
+                (Ok((k1, _, _)), Ok((k2, _, _))) => {
+                    let d1 = if k1 == ResolvedKind::RelativeDirFd { a[0] } else { AT_FDCWD as usize };
+                    let d2 = if k2 == ResolvedKind::RelativeDirFd { a[2] } else { AT_FDCWD as usize };
+                    sc5(SYS_LINKAT, d1, h1.as_ptr() as usize, d2, h2.as_ptr() as usize, a[4])
+                }
+                (Err(e), _) | (_, Err(e)) => e,
+            }
+        }
+        SYS_SYMLINKAT => {
+            // Keep symlink target verbatim (guest path); translate only linkpath.
+            match resolve_simple(state, a[1] as i32, a[2] as *const u8, false, true, &mut h2, &mut g2) {
+                Ok((ResolvedKind::RelativeDirFd, _, _)) => sc3(SYS_SYMLINKAT, a[0], a[1], h2.as_ptr() as usize),
+                Ok((ResolvedKind::HostPath, _, gl2)) => {
+                    if state.vfs.overlay_active {
+                        let (parent, _) = crate::vfs::split_parent_base(&g2[..gl2]);
+                        let _ = state.vfs.ensure_upper_dir(parent);
+                        state.vfs.clear_whiteout(&g2[..gl2]);
+                    }
+                    sc3(SYS_SYMLINKAT, a[0], AT_FDCWD as usize, h2.as_ptr() as usize)
+                }
+                Ok(_) => -EPERM,
+                Err(e) => e,
+            }
+        }
+        SYS_MKNODAT => {
+            // Unprivileged Android cannot create device nodes; record fakeroot metadata when available.
+            if let Ok((ResolvedKind::HostPath, _, _)) =
+                resolve_simple(state, a[0] as i32, a[1] as *const u8, false, true, &mut h1, &mut g1)
+            {
+                let fd = sc4(SYS_OPENAT, AT_FDCWD as usize, h1.as_ptr() as usize, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600);
+                if fd >= 0 {
+                    if let Some(set_hook) = state.set_hook {
+                        let mut st = Stat::default();
+                        if sc2(SYS_FSTAT, fd as usize, &mut st as *mut Stat as usize) == 0 {
+                            set_hook(st.st_dev, st.st_ino, state.creds.euid, state.creds.egid, a[2] as u32, a[3] as u64, 0b1111);
+                        }
+                    }
+                    let _ = sc1(SYS_CLOSE, fd as usize);
+                    0
+                } else {
+                    fd
+                }
+            } else {
+                -EPERM
+            }
+        }
+        SYS_FCHMOD => {
+            let safe_mode = a[1] & 0o0777;
+            if let Some(set_hook) = state.set_hook {
+                let mut st = Stat::default();
+                if sc2(SYS_FSTAT, a[0], &mut st as *mut Stat as usize) == 0 {
+                    set_hook(st.st_dev, st.st_ino, 0, 0, (st.st_mode & S_IFMT) | (a[1] as u32 & 0o7777), 0, 0b0100);
+                }
+            }
+            sc2(SYS_FCHMOD, a[0], safe_mode)
+        }
+        SYS_FCHMODAT => {
+            match resolve_simple(state, a[0] as i32, a[1] as *const u8, (a[3] & AT_SYMLINK_NOFOLLOW) == 0, true, &mut h1, &mut g1) {
+                Ok((ResolvedKind::HostPath, _, _)) => {
+                    if let Some(set_hook) = state.set_hook {
+                        let mut st = Stat::default();
+                        if sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, h1.as_ptr() as usize, &mut st as *mut Stat as usize, a[3]) == 0 {
+                            set_hook(st.st_dev, st.st_ino, 0, 0, (st.st_mode & S_IFMT) | (a[2] as u32 & 0o7777), 0, 0b0100);
+                        }
+                    }
+                    sc4(SYS_FCHMODAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2] & 0o0777, a[3])
+                }
+                Ok((ResolvedKind::RelativeDirFd, _, _)) => sc4(SYS_FCHMODAT, a[0], h1.as_ptr() as usize, a[2] & 0o0777, a[3]),
+                Ok(_) => 0,
+                Err(e) => e,
+            }
+        }
+        SYS_FCHOWN => {
+            if let Some(set_hook) = state.set_hook {
+                let mut st = Stat::default();
+                if sc2(SYS_FSTAT, a[0], &mut st as *mut Stat as usize) == 0 {
+                    let mut mask = 0u32;
+                    if a[1] as i32 != -1 { mask |= 0b0001; }
+                    if a[2] as i32 != -1 { mask |= 0b0010; }
+                    set_hook(st.st_dev, st.st_ino, a[1] as u32, a[2] as u32, 0, 0, mask);
+                }
+            }
+            0
+        }
+        SYS_FCHOWNAT => {
+            match resolve_simple(state, a[0] as i32, a[1] as *const u8, (a[4] & AT_SYMLINK_NOFOLLOW) == 0, false, &mut h1, &mut g1) {
+                Ok((ResolvedKind::HostPath, _, _)) => {
+                    if let Some(set_hook) = state.set_hook {
+                        let mut st = Stat::default();
+                        if sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, h1.as_ptr() as usize, &mut st as *mut Stat as usize, a[4]) == 0 {
+                            let mut mask = 0u32;
+                            if a[2] as i32 != -1 { mask |= 0b0001; }
+                            if a[3] as i32 != -1 { mask |= 0b0010; }
+                            set_hook(st.st_dev, st.st_ino, a[2] as u32, a[3] as u32, 0, 0, mask);
+                        }
+                    }
+                    0
+                }
+                Ok(_) => 0,
+                Err(e) => e,
+            }
+        }
+        SYS_UTIMENSAT => {
+            if a[1] == 0 {
+                sc4(SYS_UTIMENSAT, a[0], 0, a[2], a[3])
+            } else {
+                match resolve_simple(state, a[0] as i32, a[1] as *const u8, (a[3] & AT_SYMLINK_NOFOLLOW) == 0, false, &mut h1, &mut g1) {
+                    Ok((ResolvedKind::RelativeDirFd, _, _)) => sc4(SYS_UTIMENSAT, a[0], h1.as_ptr() as usize, a[2], a[3]),
+                    Ok((ResolvedKind::HostPath, _, _)) => sc4(SYS_UTIMENSAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2], a[3]),
+                    Ok(_) => 0,
+                    Err(e) => e,
+                }
+            }
+        }
+        SYS_TRUNCATE => {
+            match resolve_simple(state, AT_FDCWD, a[0] as *const u8, true, true, &mut h1, &mut g1) {
+                Ok((ResolvedKind::HostPath, _, _)) => sc2(SYS_TRUNCATE, h1.as_ptr() as usize, a[1]),
+                Ok(_) => -EPERM,
+                Err(e) => e,
+            }
+        }
+        SYS_STATFS => {
+            match resolve_simple(state, AT_FDCWD, a[0] as *const u8, true, false, &mut h1, &mut g1) {
+                Ok((ResolvedKind::HostPath, _, _)) => sc2(SYS_STATFS, h1.as_ptr() as usize, a[1]),
+                Ok(_) => sc2(SYS_STATFS, state.vfs.rootfs_host.as_ptr() as usize, a[1]),
+                Err(e) => e,
+            }
+        }
+        SYS_CHDIR => {
+            match resolve_simple(state, AT_FDCWD, a[0] as *const u8, true, false, &mut h1, &mut g1) {
+                Ok((ResolvedKind::HostPath, _, glen)) => {
+                    let rc = sc1(SYS_CHDIR, h1.as_ptr() as usize);
+                    if rc == 0 {
+                        let _ = state.vfs.set_cwd(&g1[..glen]);
+                    }
+                    rc
+                }
+                Ok(_) => -ENOTDIR,
+                Err(e) => e,
+            }
+        }
+        SYS_FCHDIR => {
+            let rc = sc1(SYS_FCHDIR, a[0]);
+            if rc == 0 {
+                let mut host_cwd = [0u8; PATH_MAX_LEN];
+                let n = sc2(SYS_GETCWD, host_cwd.as_mut_ptr() as usize, host_cwd.len());
+                if n > 1 {
+                    let stripped = state.vfs.strip_host_prefix(&host_cwd[..(n as usize - 1)]);
+                    let _ = state.vfs.set_cwd(stripped);
+                }
+            }
+            rc
+        }
+        SYS_GETCWD => {
+            let buf = a[0] as *mut u8;
+            let size = a[1];
+            let cwd = state.vfs.cwd();
+            if size < cwd.len() + 1 {
+                -ERANGE
+            } else if buf.is_null() {
+                -EFAULT
+            } else {
+                core::ptr::copy_nonoverlapping(cwd.as_ptr(), buf, cwd.len());
+                *buf.add(cwd.len()) = 0;
+                (cwd.len() + 1) as isize
+            }
+        }
+        SYS_CHROOT | SYS_MOUNT | SYS_UMOUNT2 => 0,
+
+        // Virtual credentials
+        SYS_GETUID => state.creds.ruid as isize,
+        SYS_GETEUID => state.creds.euid as isize,
+        SYS_GETGID => state.creds.rgid as isize,
+        SYS_GETEGID => state.creds.egid as isize,
+        SYS_GETRESUID => {
+            if a[0] != 0 { *(a[0] as *mut u32) = state.creds.ruid; }
+            if a[1] != 0 { *(a[1] as *mut u32) = state.creds.euid; }
+            if a[2] != 0 { *(a[2] as *mut u32) = state.creds.suid; }
+            0
+        }
+        SYS_GETRESGID => {
+            if a[0] != 0 { *(a[0] as *mut u32) = state.creds.rgid; }
+            if a[1] != 0 { *(a[1] as *mut u32) = state.creds.egid; }
+            if a[2] != 0 { *(a[2] as *mut u32) = state.creds.sgid; }
+            0
+        }
+        SYS_SETUID => state.creds.setresuid(a[0] as u32, a[0] as u32, a[0] as u32),
+        SYS_SETGID => state.creds.setresgid(a[0] as u32, a[0] as u32, a[0] as u32),
+        SYS_SETREUID => state.creds.setresuid(a[0] as u32, a[1] as u32, u32::MAX),
+        SYS_SETREGID => state.creds.setresgid(a[0] as u32, a[1] as u32, u32::MAX),
+        SYS_SETRESUID => state.creds.setresuid(a[0] as u32, a[1] as u32, a[2] as u32),
+        SYS_SETRESGID => state.creds.setresgid(a[0] as u32, a[1] as u32, a[2] as u32),
+        SYS_GETGROUPS => {
+            let size = a[0];
+            if size == 0 {
+                state.creds.group_count as isize
+            } else if size < state.creds.group_count {
+                -EINVAL
+            } else {
+                let dst = a[1] as *mut u32;
+                if dst.is_null() {
+                    -EFAULT
+                } else {
+                    let mut i = 0;
+                    while i < state.creds.group_count {
+                        *dst.add(i) = state.creds.groups[i];
+                        i += 1;
+                    }
+                    state.creds.group_count as isize
+                }
+            }
+        }
+        SYS_SETGROUPS => {
+            let size = a[0];
+            if size > state.creds.groups.len() {
+                -EINVAL
+            } else {
+                let src = a[1] as *const u32;
+                let mut i = 0;
+                while i < size && !src.is_null() {
+                    state.creds.groups[i] = *src.add(i);
+                    i += 1;
+                }
+                state.creds.group_count = size;
+                0
+            }
+        }
+        SYS_CAPGET => {
+            if a[1] != 0 {
+                let cap = if state.creds.euid == 0 { 0xFFFF_FFFF } else { 0 };
+                let data = CapUserData { effective: cap, permitted: cap, inheritable: 0 };
+                core::ptr::write_unaligned(a[1] as *mut CapUserData, data);
+                core::ptr::write_unaligned((a[1] as *mut CapUserData).add(1), data);
+            }
+            0
+        }
+        SYS_CAPSET => 0,
+
+        // Sockets: Unix path rewrite + non-root bind port < 1024 remap
+        SYS_BIND => {
+            let mut sbuf = [0u8; 128];
+            if let Some(slen) = maybe_rewrite_unix_sockaddr(&state.vfs, a[1] as *const u8, a[2], &mut sbuf) {
+                sc3(SYS_BIND, a[0], sbuf.as_ptr() as usize, slen)
+            } else if maybe_remap_bind_port(a[1] as *const u8, a[2], &mut sbuf) {
+                sc3(SYS_BIND, a[0], sbuf.as_ptr() as usize, a[2])
+            } else {
+                sc3(SYS_BIND, a[0], a[1], a[2])
+            }
+        }
+        SYS_CONNECT => {
+            let mut sbuf = [0u8; 128];
+            if let Some(slen) = maybe_rewrite_unix_sockaddr(&state.vfs, a[1] as *const u8, a[2], &mut sbuf) {
+                sc3(SYS_CONNECT, a[0], sbuf.as_ptr() as usize, slen)
+            } else {
+                sc3(SYS_CONNECT, a[0], a[1], a[2])
+            }
+        }
+
+        // SysV IPC fallback (memfd-backed)
+        SYS_SHMGET => state.sysv.shmget(a[0] as i32, a[1], a[2]),
+        SYS_SHMAT => state.sysv.shmat(a[0] as i32, a[1], a[2]),
+        SYS_SHMDT => state.sysv.shmdt(a[0]),
+        SYS_SHMCTL => state.sysv.shmctl(a[0] as i32, a[1], a[2]),
+
+        // Process creation & execution
+        SYS_CLONE => sc5(SYS_CLONE, a[0], a[1], a[2], a[3], a[4]),
+        SYS_CLONE3 => sc2(SYS_CLONE3, a[0], a[1]),
+        SYS_EXECVE => {
+            let rc = do_execve(
+                state,
+                AT_FDCWD,
+                a[0] as *const u8,
+                a[1] as *const *const u8,
+                a[2] as *const *const u8,
+                uctx,
+            );
+            return (rc, rc == 0);
+        }
+        SYS_EXECVEAT => {
+            let rc = do_execve(
+                state,
+                a[0] as i32,
+                a[1] as *const u8,
+                a[2] as *const *const u8,
+                a[3] as *const *const u8,
+                uctx,
+            );
+            return (rc, rc == 0);
+        }
+
+        // Unknown trapped syscall: forward safely via whitelisted trampoline
+        other => sc6(other, a[0], a[1], a[2], a[3], a[4], a[5]),
+    };
+
+    (ret, false)
+}
+
+extern "C" fn sigsys_handler(_sig: i32, info: *mut u8, uctx: *mut u8) {
+    if info.is_null() || uctx.is_null() {
+        return;
+    }
+    unsafe {
+        let nr = core::ptr::read_unaligned(info.add(SIGINFO_OFF_SYSCALL) as *const i32) as usize;
+        let args = [
+            core::ptr::read_unaligned(uctx.add(UCONTEXT_OFF_REGS) as *const u64) as usize,
+            core::ptr::read_unaligned(uctx.add(UCONTEXT_OFF_REGS + 8) as *const u64) as usize,
+            core::ptr::read_unaligned(uctx.add(UCONTEXT_OFF_REGS + 16) as *const u64) as usize,
+            core::ptr::read_unaligned(uctx.add(UCONTEXT_OFF_REGS + 24) as *const u64) as usize,
+            core::ptr::read_unaligned(uctx.add(UCONTEXT_OFF_REGS + 32) as *const u64) as usize,
+            core::ptr::read_unaligned(uctx.add(UCONTEXT_OFF_REGS + 40) as *const u64) as usize,
+        ];
+        let (ret, replaced_image) = dispatch_syscall(nr, args, uctx);
+        if !replaced_image {
+            core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_REGS) as *mut u64, ret as u64);
+        }
+    }
+}
