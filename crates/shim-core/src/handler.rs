@@ -815,8 +815,12 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                 Ok((ResolvedKind::HostPath, _, glen)) => {
                     let rc = sc3(SYS_UNLINKAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2]);
                     if state.vfs.overlay_active {
-                        if rc == 0 || rc == -ENOENT {
-                            // Ensure lower entry stays hidden via `.wh.<name>` whiteout.
+                        if (rc == 0 || rc == -ENOENT)
+                            && state.vfs.exists_in_lower(&g1[..glen])
+                            && !state.vfs.is_whiteout_in_upper(&g1[..glen])
+                        {
+                            // Hide lower entry via `.wh.<name>` without littering whiteouts
+                            // for nonexistent upper temp files (e.g. dpkg tmp.i).
                             let _ = state.vfs.create_whiteout(&g1[..glen]);
                             0
                         } else {
@@ -844,7 +848,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                         state.vfs.clear_whiteout(&g2[..gl2]);
                     }
                     let rc = sc5(SYS_RENAMEAT2, d1, h1.as_ptr() as usize, d2, h2.as_ptr() as usize, flags);
-                    if rc == 0 && state.vfs.overlay_active && k1 == ResolvedKind::HostPath {
+                    if rc == 0 && state.vfs.overlay_active && k1 == ResolvedKind::HostPath && state.vfs.exists_in_lower(&g1[..gl1]) {
                         let _ = state.vfs.create_whiteout(&g1[..gl1]);
                     }
                     rc

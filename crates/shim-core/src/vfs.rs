@@ -525,45 +525,53 @@ impl VfsState {
             // Check symlink on host only if we need to traverse further or follow_last is true.
             if has_more || follow_last {
                 let mut probe_host = [0u8; PATH_MAX_LEN];
-                let probe_len = self.map_guest_to_host_layer(&norm[..norm_len], false, &mut probe_host)?;
-                let mut target = [0u8; PATH_MAX_LEN];
-                let rl = unsafe {
-                    sc4(
-                        SYS_READLINKAT,
-                        AT_FDCWD as usize,
-                        probe_host.as_ptr() as usize,
-                        target.as_mut_ptr() as usize,
-                        target.len() - 1,
-                    )
+                // When resolving the final component for write (e.g. O_CREAT after unlink left
+                // a `.wh.<name>` whiteout), tolerate -ENOENT so creation can clear the whiteout.
+                let probe_res = if !has_more && for_write {
+                    self.map_guest_to_host_layer(&norm[..norm_len], false, &mut probe_host).ok()
+                } else {
+                    Some(self.map_guest_to_host_layer(&norm[..norm_len], false, &mut probe_host)?)
                 };
-                if rl >= 0 && probe_len > 0 {
-                    links_followed += 1;
-                    if links_followed > MAX_SYMLINKS {
-                        return Err(-ELOOP);
+                if let Some(probe_len) = probe_res {
+                    let mut target = [0u8; PATH_MAX_LEN];
+                    let rl = unsafe {
+                        sc4(
+                            SYS_READLINKAT,
+                            AT_FDCWD as usize,
+                            probe_host.as_ptr() as usize,
+                            target.as_mut_ptr() as usize,
+                            target.len() - 1,
+                        )
+                    };
+                    if rl >= 0 && probe_len > 0 {
+                        links_followed += 1;
+                        if links_followed > MAX_SYMLINKS {
+                            return Err(-ELOOP);
+                        }
+                        let tlen = rl as usize;
+                        let rem_start = rest_idx;
+                        let rem_len = cur_len - rem_start;
+                        let mut next = [0u8; PATH_MAX_LEN];
+                        let mut pos = 0usize;
+                        if tlen > 0 && target[0] == b'/' {
+                            // Absolute symlink: re-anchor to guest root (`/`).
+                            norm_len = 1;
+                            norm[0] = b'/';
+                            pos = copy_slice(&mut next, pos, &target[..tlen]).ok_or(-ENAMETOOLONG)?;
+                        } else {
+                            // Relative symlink: keep parent directory (`saved_norm_len`).
+                            norm_len = saved_norm_len;
+                            pos = copy_slice(&mut next, pos, &target[..tlen]).ok_or(-ENAMETOOLONG)?;
+                        }
+                        if rem_len > 0 {
+                            pos = copy_slice(&mut next, pos, &cur[rem_start..cur_len])
+                                .ok_or(-ENAMETOOLONG)?;
+                        }
+                        cur[..pos].copy_from_slice(&next[..pos]);
+                        cur_len = pos;
+                        rest_idx = 0;
+                        continue;
                     }
-                    let tlen = rl as usize;
-                    let rem_start = rest_idx;
-                    let rem_len = cur_len - rem_start;
-                    let mut next = [0u8; PATH_MAX_LEN];
-                    let mut pos = 0usize;
-                    if tlen > 0 && target[0] == b'/' {
-                        // Absolute symlink: re-anchor to guest root (`/`).
-                        norm_len = 1;
-                        norm[0] = b'/';
-                        pos = copy_slice(&mut next, pos, &target[..tlen]).ok_or(-ENAMETOOLONG)?;
-                    } else {
-                        // Relative symlink: keep parent directory (`saved_norm_len`).
-                        norm_len = saved_norm_len;
-                        pos = copy_slice(&mut next, pos, &target[..tlen]).ok_or(-ENAMETOOLONG)?;
-                    }
-                    if rem_len > 0 {
-                        pos = copy_slice(&mut next, pos, &cur[rem_start..cur_len])
-                            .ok_or(-ENAMETOOLONG)?;
-                    }
-                    cur[..pos].copy_from_slice(&next[..pos]);
-                    cur_len = pos;
-                    rest_idx = 0;
-                    continue;
                 }
             }
         }
@@ -898,6 +906,34 @@ impl VfsState {
         }
         let _ = ulen;
         Ok(())
+    }
+
+    /// Returns true if `norm_guest` exists in the read-only `lower` layer.
+    pub fn exists_in_lower(&self, norm_guest: &[u8]) -> bool {
+        if !self.overlay_active || eq_bytes(norm_guest, b"/") {
+            return false;
+        }
+        let mut lower_path = [0u8; PATH_MAX_LEN];
+        if join_host_path(
+            &mut lower_path,
+            &self.lower_host[..self.lower_host_len],
+            b"",
+            norm_guest,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut st = Stat::default();
+        unsafe {
+            sc4(
+                SYS_NEWFSTATAT,
+                AT_FDCWD as usize,
+                lower_path.as_ptr() as usize,
+                &mut st as *mut Stat as usize,
+                AT_SYMLINK_NOFOLLOW,
+            ) == 0
+        }
     }
 
     /// Create `.wh.<basename>` whiteout in `upper` (OverlayFS unlink of a lower-only file).
