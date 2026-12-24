@@ -4,6 +4,7 @@
     android:layout_height="match_parent"
     android:background="#FF0D1117">
 
+    <!-- Full-bleed Wayland desktop surface -->
     <SurfaceView
         android:id="@+id/desktopSurface"
         android:layout_width="match_parent"
@@ -11,101 +12,165 @@
         android:focusable="true"
         android:focusableInTouchMode="true" />
 
+    <!-- Shown on phone screen while HDMI Presentation desktop is active -->
     <TextView
         android:id="@+id/trackpadBanner"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:gravity="center"
         android:text="@string/trackpad_hint"
-        android:textColor="#88E6EDF3"
-        android:textSize="16sp"
+        android:textColor="#99E6EDF3"
+        android:textSize="15sp"
+        android:lineSpacingExtra="6dp"
         android:visibility="gone"
-        android:background="#CC101318" />
+        android:background="#EE0D1117" />
 
+    <!-- Clean, centered startup screen (hidden once desktop launches) -->
     <LinearLayout
-        android:id="@+id/controlPanel"
+        android:id="@+id/startupOverlay"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_gravity="bottom"
+        android:layout_height="match_parent"
+        android:background="#FF0D1117"
+        android:gravity="center"
         android:orientation="vertical"
-        android:background="#DD161B22"
-        android:padding="12dp">
+        android:padding="32dp">
+
+        <TextView
+            android:layout_width="76dp"
+            android:layout_height="76dp"
+            android:background="@drawable/bg_logo_badge"
+            android:gravity="center"
+            android:text="DL"
+            android:textColor="#FFFFFFFF"
+            android:textSize="28sp"
+            android:textStyle="bold"
+            android:letterSpacing="0.04" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:text="@string/app_name"
+            android:textColor="#FFF0F6FC"
+            android:textSize="32sp"
+            android:textStyle="bold"
+            android:letterSpacing="-0.02" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="@string/app_subtitle"
+            android:textColor="#FF8B949E"
+            android:textSize="14sp" />
 
         <TextView
             android:id="@+id/statusText"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:background="@drawable/bg_status_pill"
+            android:paddingStart="18dp"
+            android:paddingEnd="18dp"
+            android:paddingTop="8dp"
+            android:paddingBottom="8dp"
+            android:gravity="center"
+            android:text="@string/status_no_rootfs"
+            android:textColor="#FFC9D1D9"
+            android:textSize="13sp" />
+
+        <LinearLayout
+            android:id="@+id/progressContainer"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:maxWidth="320dp"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <ProgressBar
+                android:id="@+id/importProgress"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:indeterminate="true" />
+
+            <TextView
+                android:id="@+id/progressDetail"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:gravity="center"
+                android:textColor="#FF8B949E"
+                android:textSize="12sp"
+                android:fontFamily="monospace" />
+        </LinearLayout>
+
+        <Button
+            android:id="@+id/btnPrimary"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:layout_marginTop="36dp"
+            android:background="@drawable/bg_primary_button"
+            android:text="@string/btn_import_rootfs"
+            android:textAllCaps="false"
+            android:textColor="#FFFFFFFF"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:stateListAnimator="@null" />
+
+        <Button
+            android:id="@+id/btnSettings"
+            android:layout_width="match_parent"
+            android:layout_height="46dp"
+            android:layout_marginTop="12dp"
+            android:background="@drawable/bg_secondary_button"
+            android:text="@string/btn_settings"
+            android:textAllCaps="false"
+            android:textColor="#FFC9D1D9"
+            android:textSize="14sp"
+            android:stateListAnimator="@null" />
+    </LinearLayout>
+
+    <!-- Minimal floating chip shown only while desktop session is running -->
+    <LinearLayout
+        android:id="@+id/floatingChip"
+        android:layout_width="wrap_content"
+        android:layout_height="36dp"
+        android:layout_gravity="top|end"
+        android:layout_margin="12dp"
+        android:background="@drawable/bg_fab_chip"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="6dp"
+        android:paddingEnd="6dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/chipMouse"
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="@string/chip_mouse"
             android:textColor="#FFE6EDF3"
-            android:textSize="12sp"
-            android:fontFamily="monospace"
-            android:paddingBottom="6dp"
-            android:text="@string/status_idle" />
+            android:textSize="12sp" />
 
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal">
+        <View
+            android:layout_width="1dp"
+            android:layout_height="16dp"
+            android:background="#33FFFFFF" />
 
-            <Button
-                android:id="@+id/btnStart"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="@string/btn_start" />
-
-            <Button
-                android:id="@+id/btnImport"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:layout_marginStart="4dp"
-                android:text="@string/btn_import" />
-
-            <Button
-                android:id="@+id/btnSaf"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:layout_marginStart="4dp"
-                android:text="@string/btn_saf" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal"
-            android:paddingTop="4dp">
-
-            <Button
-                android:id="@+id/btnCapture"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="@string/btn_capture" />
-
-            <Button
-                android:id="@+id/btnSeamless"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:layout_marginStart="4dp"
-                android:text="@string/btn_seamless" />
-
-            <Button
-                android:id="@+id/btnReset"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:layout_marginStart="4dp"
-                android:text="@string/btn_reset" />
-
-            <Button
-                android:id="@+id/btnProbe"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:layout_marginStart="4dp"
-                android:text="@string/btn_probe" />
-        </LinearLayout>
+        <TextView
+            android:id="@+id/chipMenu"
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="@string/chip_menu"
+            android:textColor="#FFE6EDF3"
+            android:textSize="12sp" />
     </LinearLayout>
 </FrameLayout>

@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.DroidLinux" parent="android:Theme.Material.NoActionBar">
-        <item name="android:statusBarColor">#FF101318</item>
-        <item name="android:navigationBarColor">#FF101318</item>
-        <item name="android:windowBackground">#FF101318</item>
+        <item name="android:statusBarColor">#FF0D1117</item>
+        <item name="android:navigationBarColor">#FF0D1117</item>
+        <item name="android:windowBackground">#FF0D1117</item>
+        <item name="android:colorAccent">#FFE95420</item>
     </style>
 </resources>

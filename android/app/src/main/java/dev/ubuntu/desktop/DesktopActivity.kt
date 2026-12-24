@@ -2,6 +2,7 @@ package dev.ubuntu.desktop
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -17,18 +18,18 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.widget.Button
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import java.util.concurrent.Executors
 
 /**
- * Main DroidLinux launcher & desktop host activity:
- *  - Hosts nested GNOME Shell (`SurfaceView` + `requestPointerCapture` + hardware keyboard + touch)
- *  - Imports prebuilt Ubuntu 26.04.1 LTS tarball + scoped SAF `~/Android` folder
- *  - Prompts battery optimization exemption for reliable background lifetime
- *  - Supports Phase 4 `< 2s` OverlayFS profile reset & Phase 5 Seamless single-app mode
- *  - Automatically projects onto external USB-C/HDMI displays via `ExternalDisplayPresentation`
- *    while turning the phone screen into a multi-touch trackpad.
+ * Clean DroidLinux launcher and full-bleed Wayland desktop host:
+ *  - Minimal startup view (logo, title, status pill, single primary action, Settings sheet)
+ *  - No unsolicited system popups on cold launch
+ *  - Pure-Rust in-process `.tar` / `.tar.gz` / `.tar.xz` rootfs deployment with live progress
+ *  - Full-bleed `SurfaceView` with unobtrusive floating `Mouse` / `Menu` chip during sessions
+ *  - Automatic external USB-C/HDMI `ExternalDisplayPresentation` + phone trackpad mode
  */
 class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.DisplayListener {
     private val io = Executors.newSingleThreadExecutor()
@@ -36,11 +37,20 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private lateinit var rootfs: RootfsManager
     private lateinit var displayManager: DisplayManager
     private lateinit var surfaceView: SurfaceView
+    private lateinit var startupOverlay: LinearLayout
+    private lateinit var floatingChip: LinearLayout
     private lateinit var statusText: TextView
+    private lateinit var progressContainer: LinearLayout
+    private lateinit var progressDetail: TextView
+    private lateinit var btnPrimary: Button
+    private lateinit var btnSettings: Button
     private lateinit var trackpadBanner: TextView
+
     private var presentation: ExternalDisplayPresentation? = null
     private var seamlessMode = false
     private var trackpadMode = false
+    private var importing = false
+    private var sessionActive = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,38 +61,47 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         displayManager = getSystemService(DisplayManager::class.java)
 
         surfaceView = findViewById(R.id.desktopSurface)
+        startupOverlay = findViewById(R.id.startupOverlay)
+        floatingChip = findViewById(R.id.floatingChip)
         statusText = findViewById(R.id.statusText)
+        progressContainer = findViewById(R.id.progressContainer)
+        progressDetail = findViewById(R.id.progressDetail)
+        btnPrimary = findViewById(R.id.btnPrimary)
+        btnSettings = findViewById(R.id.btnSettings)
         trackpadBanner = findViewById(R.id.trackpadBanner)
 
         surfaceView.holder.addCallback(this)
         surfaceView.setOnCapturedPointerListener { _, event -> inputHandler.onCapturedPointerEvent(event) }
         surfaceView.setOnTouchListener { _, event -> inputHandler.onTouchEvent(event, trackpadMode) }
 
-        findViewById<Button>(R.id.btnStart).setOnClickListener { startDesktopService() }
-        findViewById<Button>(R.id.btnImport).setOnClickListener { pickRootfsTarball() }
-        findViewById<Button>(R.id.btnSaf).setOnClickListener { pickSafAndroidFolder() }
-        findViewById<Button>(R.id.btnCapture).setOnClickListener { surfaceView.requestPointerCapture() }
-        findViewById<Button>(R.id.btnSeamless).setOnClickListener {
-            seamlessMode = !seamlessMode
-            updateStatus("Seamless mode: ${if (seamlessMode) "ON" else "OFF"}")
+        btnPrimary.setOnClickListener {
+            if (importing) return@setOnClickListener
+            if (rootfs.isRootfsReady()) {
+                startDesktopService()
+            } else {
+                pickRootfsTarball()
+            }
         }
-        findViewById<Button>(R.id.btnReset).setOnClickListener { resetOverlayProfile() }
-        findViewById<Button>(R.id.btnProbe).setOnClickListener {
-            startActivity(Intent(this, HostProbeActivity::class.java))
+        btnSettings.setOnClickListener { showSettingsDialog() }
+
+        findViewById<TextView>(R.id.chipMouse).setOnClickListener {
+            surfaceView.requestPointerCapture()
+        }
+        findViewById<TextView>(R.id.chipMenu).setOnClickListener {
+            showSettingsDialog()
         }
 
-        requestBatteryOptimizationExemption()
         syncClipboardToGuest()
         refreshExternalDisplay()
         displayManager.registerDisplayListener(this, null)
+        refreshStartupState()
+    }
 
-        updateStatus(
-            if (rootfs.isRootfsReady()) {
-                "Rootfs ready (${rootfs.activeProfileName()}). Tap Start GNOME."
-            } else {
-                "No rootfs imported yet. Tap Import Tarball (Ubuntu 26.04.1 LTS arm64)."
-            },
-        )
+    override fun onResume() {
+        super.onResume()
+        if (!importing && !sessionActive) {
+            refreshStartupState()
+        }
     }
 
     override fun onDestroy() {
@@ -125,6 +144,52 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     override fun onDisplayRemoved(displayId: Int) = refreshExternalDisplay()
     override fun onDisplayChanged(displayId: Int) = refreshExternalDisplay()
 
+    private fun refreshStartupState() {
+        val ready = rootfs.isRootfsReady()
+        btnPrimary.isEnabled = !importing
+        btnSettings.isEnabled = !importing
+        if (ready) {
+            btnPrimary.setText(R.string.btn_start_desktop)
+            val mode = if (seamlessMode) " · seamless" else ""
+            statusText.text = "Ready · ${rootfs.activeProfileName()}$mode"
+        } else {
+            btnPrimary.setText(R.string.btn_import_rootfs)
+            statusText.setText(R.string.status_no_rootfs)
+        }
+    }
+
+    private fun showSettingsDialog() {
+        val seamlessLabel = if (seamlessMode) "Seamless App Mode: ON" else "Seamless App Mode: OFF"
+        val items = arrayOf(
+            "Import Rootfs (.tar.xz / .tar.gz / .tar)",
+            "Link ~/Android Folder",
+            seamlessLabel,
+            "Reset OverlayFS Profile",
+            "Battery Optimization",
+            "Host Probe Diagnostics",
+        ) + if (sessionActive) arrayOf("Shut Down Desktop") else emptyArray()
+
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("DroidLinux")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> pickRootfsTarball()
+                    1 -> pickSafAndroidFolder()
+                    2 -> {
+                        seamlessMode = !seamlessMode
+                        refreshStartupState()
+                        Toast.makeText(this, "Seamless mode: ${if (seamlessMode) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+                    }
+                    3 -> resetOverlayProfile()
+                    4 -> requestBatteryOptimizationExemption()
+                    5 -> startActivity(Intent(this, HostProbeActivity::class.java))
+                    6 -> shutdownDesktopSession()
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
     private fun refreshExternalDisplay() {
         val extDisplay = displayManager
             .getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
@@ -132,9 +197,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
 
         if (extDisplay != null && presentation == null) {
             trackpadMode = true
-            trackpadBanner.visibility = View.VISIBLE
+            if (sessionActive) trackpadBanner.visibility = View.VISIBLE
             presentation = ExternalDisplayPresentation(this, extDisplay, inputHandler).also { it.show() }
-            updateStatus("HDMI Desktop active on ${extDisplay.name} — phone is now a trackpad")
         } else if (extDisplay == null && presentation != null) {
             presentation?.dismiss()
             presentation = null
@@ -143,7 +207,6 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             if (surfaceView.holder.surface.isValid) {
                 runCatching { NativeBridge.nativeAttachSurface(surfaceView.holder.surface) }
             }
-            updateStatus("Returned to phone display")
         }
     }
 
@@ -156,21 +219,37 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             putExtra(DesktopService.EXTRA_SEAMLESS, seamlessMode)
         }
         startForegroundService(intent)
-        findViewById<View>(R.id.controlPanel).visibility = View.GONE
-        updateStatus("Starting DroidLinux desktop...")
+        sessionActive = true
+        startupOverlay.visibility = View.GONE
+        floatingChip.visibility = View.VISIBLE
+        if (trackpadMode) {
+            trackpadBanner.visibility = View.VISIBLE
+        }
+    }
+
+    private fun shutdownDesktopSession() {
+        val intent = Intent(this, DesktopService::class.java).apply {
+            action = DesktopService.ACTION_SHUTDOWN
+        }
+        startService(intent)
+        sessionActive = false
+        floatingChip.visibility = View.GONE
+        trackpadBanner.visibility = View.GONE
+        startupOverlay.visibility = View.VISIBLE
+        refreshStartupState()
     }
 
     private fun resetOverlayProfile() {
-        updateStatus("Resetting OverlayFS upper layer...")
+        statusText.text = "Resetting profile…"
         io.execute {
             val ok = rootfs.resetActiveProfile()
             runOnUiThread {
                 Toast.makeText(
                     this,
-                    if (ok) "OverlayFS profile reset complete" else "Profile reset failed",
+                    if (ok) "Profile reset complete" else "Profile reset failed",
                     Toast.LENGTH_SHORT,
                 ).show()
-                updateStatus(if (ok) "OverlayFS profile reset cleanly" else "OverlayFS reset failed")
+                refreshStartupState()
             }
         }
     }
@@ -196,25 +275,43 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         if (resultCode != RESULT_OK || data?.data == null) return
         val uri: Uri = data.data!!
         when (requestCode) {
-            REQ_IMPORT_TARBALL -> {
-                io.execute {
-                    val res = rootfs.importRootfsTarball(uri) { msg -> updateStatus(msg) }
-                    runOnUiThread {
-                        if (res.isSuccess) {
-                            updateStatus("Ubuntu 26.04.1 LTS imported. Tap Start GNOME.")
-                        } else {
-                            updateStatus("Import failed: ${res.exceptionOrNull()?.message}")
-                        }
-                    }
-                }
-            }
+            REQ_IMPORT_TARBALL -> startTarballImport(uri)
             REQ_PICK_SAF -> {
                 contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                 )
                 rootfs.saveAndroidFolderUri(uri)
-                updateStatus("Linked ~/Android SAF folder")
+                Toast.makeText(this, "Linked ~/Android folder", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun startTarballImport(uri: Uri) {
+        importing = true
+        btnPrimary.isEnabled = false
+        btnSettings.isEnabled = false
+        progressContainer.visibility = View.VISIBLE
+        progressDetail.text = ""
+        statusText.text = "Preparing import…"
+
+        io.execute {
+            val res = rootfs.importRootfsTarball(
+                uri = uri,
+                onStatus = { msg -> runOnUiThread { statusText.text = msg } },
+                onProgress = { detail -> runOnUiThread { progressDetail.text = detail } },
+            )
+            runOnUiThread {
+                importing = false
+                progressContainer.visibility = View.GONE
+                if (res.isSuccess) {
+                    Toast.makeText(this, "Rootfs imported", Toast.LENGTH_SHORT).show()
+                    refreshStartupState()
+                } else {
+                    btnPrimary.isEnabled = true
+                    btnSettings.isEnabled = true
+                    statusText.text = "Import failed: ${res.exceptionOrNull()?.message}"
+                }
             }
         }
     }
@@ -227,6 +324,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 data = Uri.parse("package:$packageName")
             }
             runCatching { startActivity(intent) }
+        } else {
+            Toast.makeText(this, "Already exempt from battery optimization", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -238,10 +337,6 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 runCatching { NativeBridge.nativeSetClipboard(text) }
             }
         }
-    }
-
-    private fun updateStatus(msg: String) {
-        runOnUiThread { statusText.text = msg }
     }
 
     companion object {
