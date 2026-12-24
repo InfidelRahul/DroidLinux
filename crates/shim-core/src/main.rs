@@ -164,12 +164,15 @@ pub extern "C" fn main(
 
     let mut env_slices: [&[u8]; MAX_EXEC_ENVS] = [&[]; MAX_EXEC_ENVS];
     let mut env_count = 0usize;
+    let mut env_i = 0usize;
     if !envp.is_null() {
         while env_count < MAX_EXEC_ENVS {
-            let p = unsafe { *envp.add(env_count) };
+            let p = unsafe { *envp.add(env_i) };
             if p.is_null() {
                 break;
             }
+            env_i += 1;
+            // Skip oversized host-only env vars (e.g. Android BOOTCLASSPATH > 1 KiB).
             let s = cstr_slice(p);
             if !s.is_empty() {
                 env_slices[env_count] = s;

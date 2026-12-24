@@ -408,7 +408,7 @@ pub fn load_guest_exec(
 
     let mut depth = 0usize;
     let mut guest_canon = [0u8; PATH_MAX_LEN];
-    let mut guest_canon_len = 0usize;
+    let mut guest_canon_len;
 
     let main_fd = loop {
         if depth > MAX_SHEBANG_DEPTH {

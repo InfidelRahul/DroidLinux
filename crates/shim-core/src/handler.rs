@@ -274,12 +274,14 @@ fn do_execve(
     let mut env_storage = [[0u8; 512]; MAX_EXEC_ENVS];
     let mut env_slices: [&[u8]; MAX_EXEC_ENVS] = [&[]; MAX_EXEC_ENVS];
     let mut env_count = 0usize;
+    let mut env_i = 0usize;
     if !envp_ptr.is_null() {
         while env_count < MAX_EXEC_ENVS {
-            let p = unsafe { *envp_ptr.add(env_count) };
+            let p = unsafe { *envp_ptr.add(env_i) };
             if p.is_null() {
                 break;
             }
+            env_i += 1;
             match unsafe { copy_cstr(p, &mut env_storage[env_count]) } {
                 Ok(n) => {
                     env_slices[env_count] = unsafe {
@@ -287,7 +289,7 @@ fn do_execve(
                     };
                     env_count += 1;
                 }
-                Err(_) => break,
+                Err(_) => continue,
             }
         }
     }
