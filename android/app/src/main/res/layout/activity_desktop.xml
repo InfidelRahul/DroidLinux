@@ -132,6 +132,50 @@
             android:stateListAnimator="@null" />
     </LinearLayout>
 
+    <!-- Shown over SurfaceView until first Wayland frame arrives so failures are never a silent black screen -->
+    <LinearLayout
+        android:id="@+id/bootOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#EE0D1117"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:padding="24dp"
+        android:visibility="gone">
+
+        <ProgressBar
+            android:id="@+id/bootSpinner"
+            android:layout_width="36dp"
+            android:layout_height="36dp" />
+
+        <TextView
+            android:id="@+id/bootStatusText"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:text="Starting Ubuntu desktop…"
+            android:textColor="#FFF0F6FC"
+            android:textSize="15sp"
+            android:textStyle="bold" />
+
+        <ScrollView
+            android:layout_width="match_parent"
+            android:layout_height="220dp"
+            android:layout_marginTop="16dp"
+            android:background="@drawable/bg_status_pill"
+            android:padding="12dp">
+
+            <TextView
+                android:id="@+id/bootLogText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:fontFamily="monospace"
+                android:textColor="#FF9DA7B3"
+                android:textSize="11sp"
+                android:textIsSelectable="true" />
+        </ScrollView>
+    </LinearLayout>
+
     <!-- Minimal floating chip shown only while desktop session is running -->
     <LinearLayout
         android:id="@+id/floatingChip"

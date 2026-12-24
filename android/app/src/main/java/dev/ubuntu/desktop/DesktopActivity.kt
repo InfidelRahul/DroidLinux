@@ -3,12 +3,15 @@ package dev.ubuntu.desktop
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.Display
@@ -19,6 +22,8 @@ import android.view.SurfaceView
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.util.concurrent.Executors
@@ -26,18 +31,22 @@ import java.util.concurrent.Executors
 /**
  * Clean DroidLinux launcher and full-bleed Wayland desktop host:
  *  - Minimal startup view (logo, title, status pill, single primary action, Settings sheet)
- *  - No unsolicited system popups on cold launch
- *  - Pure-Rust in-process `.tar` / `.tar.gz` / `.tar.xz` rootfs deployment with live progress
- *  - Full-bleed `SurfaceView` with unobtrusive floating `Mouse` / `Menu` chip during sessions
+ *  - Live boot console overlay showing `session.log` until the first Wayland frame arrives
+ *  - One-tap Session Log viewer (with Copy) inside the floating Menu chip
  *  - Automatic external USB-C/HDMI `ExternalDisplayPresentation` + phone trackpad mode
  */
 class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.DisplayListener {
     private val io = Executors.newSingleThreadExecutor()
+    private val handler = Handler(Looper.getMainLooper())
     private val inputHandler = InputHandler()
     private lateinit var rootfs: RootfsManager
     private lateinit var displayManager: DisplayManager
     private lateinit var surfaceView: SurfaceView
     private lateinit var startupOverlay: LinearLayout
+    private lateinit var bootOverlay: LinearLayout
+    private lateinit var bootSpinner: ProgressBar
+    private lateinit var bootStatusText: TextView
+    private lateinit var bootLogText: TextView
     private lateinit var floatingChip: LinearLayout
     private lateinit var statusText: TextView
     private lateinit var progressContainer: LinearLayout
@@ -52,6 +61,32 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private var importing = false
     private var sessionActive = false
 
+    private val bootPollRunnable = object : Runnable {
+        override fun run() {
+            if (!sessionActive) return
+            val frames = runCatching { NativeBridge.nativeGetFrameCount() }.getOrDefault(0L)
+            val clients = runCatching { NativeBridge.nativeGetClientCount() }.getOrDefault(0L)
+            if (frames > 0L) {
+                bootOverlay.visibility = View.GONE
+                return
+            }
+            val tail = rootfs.readSessionLogTail(14)
+            bootLogText.text = if (tail.isNotEmpty()) tail else "Initializing runtime…"
+            val exited = tail.contains("exited with code=") || tail.contains("ERROR:")
+            if (exited) {
+                bootSpinner.visibility = View.GONE
+                bootStatusText.text = "Desktop failed to start — see log below"
+            } else if (clients > 0L) {
+                bootSpinner.visibility = View.VISIBLE
+                bootStatusText.text = "Wayland client connected · waiting for first frame…"
+            } else {
+                bootSpinner.visibility = View.VISIBLE
+                bootStatusText.text = "Starting Ubuntu desktop…"
+            }
+            handler.postDelayed(this, 400L)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_desktop)
@@ -62,6 +97,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
 
         surfaceView = findViewById(R.id.desktopSurface)
         startupOverlay = findViewById(R.id.startupOverlay)
+        bootOverlay = findViewById(R.id.bootOverlay)
+        bootSpinner = findViewById(R.id.bootSpinner)
+        bootStatusText = findViewById(R.id.bootStatusText)
+        bootLogText = findViewById(R.id.bootLogText)
         floatingChip = findViewById(R.id.floatingChip)
         statusText = findViewById(R.id.statusText)
         progressContainer = findViewById(R.id.progressContainer)
@@ -105,6 +144,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     }
 
     override fun onDestroy() {
+        handler.removeCallbacks(bootPollRunnable)
         displayManager.unregisterDisplayListener(this)
         presentation?.dismiss()
         presentation = null
@@ -158,20 +198,45 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
     }
 
+    private fun showSessionLogDialog() {
+        val logText = rootfs.readFullSessionLog()
+        val tv = TextView(this).apply {
+            text = logText
+            typeface = android.graphics.Typeface.MONOSPACE
+            textSize = 10.5f
+            setTextColor(0xFFD0D7DE.toInt())
+            setTextIsSelectable(true)
+            setPadding(32, 24, 32, 24)
+        }
+        val scroll = ScrollView(this).apply { addView(tv) }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Session Log")
+            .setView(scroll)
+            .setPositiveButton("Copy") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("DroidLinux session log", logText))
+                Toast.makeText(this, "Copied session log", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
     private fun showSettingsDialog() {
         val seamlessLabel = if (seamlessMode) "Seamless App Mode: ON" else "Seamless App Mode: OFF"
-        val items = arrayOf(
+        val items = mutableListOf(
             "Import Rootfs (.tar.xz / .tar.gz / .tar)",
             "Link ~/Android Folder",
             seamlessLabel,
             "Reset OverlayFS Profile",
             "Battery Optimization",
             "Host Probe Diagnostics",
-        ) + if (sessionActive) arrayOf("Shut Down Desktop") else emptyArray()
+            "View Session Log",
+        )
+        if (sessionActive) items.add("Shut Down Desktop")
 
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("DroidLinux")
-            .setItems(items) { _, which ->
+            .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
                     0 -> pickRootfsTarball()
                     1 -> pickSafAndroidFolder()
@@ -183,7 +248,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                     3 -> resetOverlayProfile()
                     4 -> requestBatteryOptimizationExemption()
                     5 -> startActivity(Intent(this, HostProbeActivity::class.java))
-                    6 -> shutdownDesktopSession()
+                    6 -> showSessionLogDialog()
+                    7 -> shutdownDesktopSession()
                 }
             }
             .setNegativeButton("Close", null)
@@ -221,19 +287,27 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         startForegroundService(intent)
         sessionActive = true
         startupOverlay.visibility = View.GONE
+        bootSpinner.visibility = View.VISIBLE
+        bootStatusText.text = "Starting Ubuntu desktop…"
+        bootLogText.text = "Preparing runtime…"
+        bootOverlay.visibility = View.VISIBLE
         floatingChip.visibility = View.VISIBLE
         if (trackpadMode) {
             trackpadBanner.visibility = View.VISIBLE
         }
+        handler.removeCallbacks(bootPollRunnable)
+        handler.postDelayed(bootPollRunnable, 300L)
     }
 
     private fun shutdownDesktopSession() {
+        handler.removeCallbacks(bootPollRunnable)
         val intent = Intent(this, DesktopService::class.java).apply {
             action = DesktopService.ACTION_SHUTDOWN
         }
         startService(intent)
         sessionActive = false
         floatingChip.visibility = View.GONE
+        bootOverlay.visibility = View.GONE
         trackpadBanner.visibility = View.GONE
         startupOverlay.visibility = View.VISIBLE
         refreshStartupState()
