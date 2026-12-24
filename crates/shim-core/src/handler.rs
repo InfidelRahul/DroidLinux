@@ -904,7 +904,11 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             return (rc, rc == 0);
         }
 
-        // Unknown trapped syscall: forward safely via whitelisted trampoline
+        // Unknown trapped syscall (most commonly trapped by Android Zygote's seccomp filter,
+        // e.g. set_robust_list=99, rseq=293, io_uring_setup=425, sem*/msg*, fanotify_*):
+        // handle glibc startup syscalls cleanly and return -ENOSYS for blocked kernel APIs.
+        SYS_SET_ROBUST_LIST => 0,
+        SYS_GET_ROBUST_LIST | SYS_RSEQ => -ENOSYS,
         other => sc6(other, a[0], a[1], a[2], a[3], a[4], a[5]),
     };
 
@@ -917,6 +921,16 @@ extern "C" fn sigsys_handler(_sig: i32, info: *mut u8, uctx: *mut u8) {
     }
     unsafe {
         let nr = core::ptr::read_unaligned(info.add(SIGINFO_OFF_SYSCALL) as *const i32) as usize;
+        let call_addr = core::ptr::read_unaligned(info.add(SIGINFO_OFF_CALL_ADDR) as *const usize);
+
+        // Anti-recursion guard: if Android Zygote's seccomp filter trapped our OWN
+        // whitelisted `raw_host_syscall_svc` instruction, NEVER recurse into dispatch_syscall.
+        if call_addr as u64 == whitelisted_ip() {
+            let ret: isize = if nr == SYS_SET_ROBUST_LIST { 0 } else { -ENOSYS };
+            core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_REGS) as *mut u64, ret as u64);
+            return;
+        }
+
         let st = state_mut();
         if st.trace_syscalls || st.trace_boot_remaining > 0 {
             if st.trace_boot_remaining > 0 {
