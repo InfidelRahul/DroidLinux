@@ -98,6 +98,7 @@ const XML_SEAT: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Objec
 
 struct LoginState {
     session_uid: u32,
+    auth_uid: Option<u32>,
     session_user: String,
     locked: AtomicBool,
     next_serial: AtomicU32,
@@ -346,7 +347,7 @@ fn wait_for_reply(stream: &mut UnixStream, serial: u32) -> io::Result<DBusMessag
 }
 
 fn serve_bus_connection(mut stream: UnixStream, state: Arc<LoginState>) -> io::Result<()> {
-    let uid = unsafe { geteuid() };
+    let uid = state.auth_uid.unwrap_or_else(|| unsafe { geteuid() });
     sasl_client_auth(&mut stream, uid)?;
 
     // 1. Call org.freedesktop.DBus.Hello()
@@ -435,6 +436,7 @@ fn main() {
     let mut listen_socket: Option<String> = None;
     let mut shutdown_file: Option<String> = None;
     let mut session_uid: u32 = 1000;
+    let mut auth_uid: Option<u32> = None;
     let mut session_user = String::from("ubuntu");
 
     let mut i = 1;
@@ -456,13 +458,17 @@ fn main() {
                 i += 1;
                 session_uid = args[i].parse().unwrap_or(1000);
             }
+            "--auth-uid" if i + 1 < args.len() => {
+                i += 1;
+                auth_uid = Some(args[i].parse().unwrap_or(1000));
+            }
             "--user" if i + 1 < args.len() => {
                 i += 1;
                 session_user = args[i].clone();
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: logind-shim [--bus-socket PATH | --listen PATH] [--uid N] [--user NAME] [--shutdown-file PATH]"
+                    "Usage: logind-shim [--bus-socket PATH | --listen PATH] [--uid N] [--auth-uid N] [--user NAME] [--shutdown-file PATH]"
                 );
                 return;
             }
@@ -476,6 +482,7 @@ fn main() {
 
     let state = Arc::new(LoginState {
         session_uid,
+        auth_uid,
         session_user,
         locked: AtomicBool::new(false),
         next_serial: AtomicU32::new(1),
