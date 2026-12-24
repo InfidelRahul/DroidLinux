@@ -1,0 +1,19 @@
+# DroidLinux cross-compilation configuration.
+# Override linkers via CARGO_TARGET_*_LINKER if your toolchain lives at a custom path.
+
+[target.aarch64-unknown-linux-musl]
+# Install via: rustup target add aarch64-unknown-linux-musl
+# Linux: aarch64-linux-musl-gcc (or musl-tools / zig cc)
+linker = "aarch64-linux-musl-gcc"
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=-static",
+]
+
+[target.aarch64-linux-android]
+# Works natively in Termux (clang wrapper on PATH) or when the NDK bin/ dir is on PATH
+# (e.g. aarch64-linux-android28-clang via CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER).
+linker = "aarch64-linux-android-clang"
+rustflags = [
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+]
