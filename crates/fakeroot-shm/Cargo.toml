@@ -1,0 +1,11 @@
+[package]
+name = "fakeroot-shm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "#![no_std] memfd shared metadata arena with futex lock and fakeroot.bin persistence"
+
+[lib]
+name = "fakeroot_shm"
+path = "src/lib.rs"
