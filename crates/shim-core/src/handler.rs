@@ -812,11 +812,19 @@ unsafe fn do_getdents64(state: &mut ShimState, fd: i32, dirp: *mut u8, count: us
         return sc3(SYS_GETDENTS64, fd as usize, dirp as usize, count);
     }
     let hlen = hlen as usize;
-    let upper = &state.vfs.upper_host[..state.vfs.upper_host_len];
-    if !crate::vfs::starts_with_component(&fd_host[..hlen], upper) {
+    let upper_canon = &state.vfs.upper_canon[..state.vfs.upper_canon_len];
+    let upper_host = &state.vfs.upper_host[..state.vfs.upper_host_len];
+    let rel = if !upper_canon.is_empty()
+        && crate::vfs::starts_with_component(&fd_host[..hlen], upper_canon)
+    {
+        &fd_host[upper_canon.len()..hlen]
+    } else if !upper_host.is_empty()
+        && crate::vfs::starts_with_component(&fd_host[..hlen], upper_host)
+    {
+        &fd_host[upper_host.len()..hlen]
+    } else {
         return sc3(SYS_GETDENTS64, fd as usize, dirp as usize, count);
-    }
-    let rel = &fd_host[state.vfs.upper_host_len..hlen];
+    };
 
     // Check whether an un-opaqued matching lower directory exists.
     let mut lower_path = [0u8; PATH_MAX_LEN];

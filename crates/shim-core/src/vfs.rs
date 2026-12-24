@@ -64,9 +64,13 @@ pub struct VfsState {
     pub lower_fd: i32,
     pub lower_host: [u8; PATH_MAX_LEN],
     pub lower_host_len: usize,
+    pub lower_canon: [u8; PATH_MAX_LEN],
+    pub lower_canon_len: usize,
     pub upper_fd: i32,
     pub upper_host: [u8; PATH_MAX_LEN],
     pub upper_host_len: usize,
+    pub upper_canon: [u8; PATH_MAX_LEN],
+    pub upper_canon_len: usize,
 
     // Runtime bridge/shm/user directories on Android app storage.
     pub run_dir_host: [u8; PATH_MAX_LEN],
@@ -114,9 +118,13 @@ impl VfsState {
             lower_fd: -1,
             lower_host: [0u8; PATH_MAX_LEN],
             lower_host_len: 0,
+            lower_canon: [0u8; PATH_MAX_LEN],
+            lower_canon_len: 0,
             upper_fd: -1,
             upper_host: [0u8; PATH_MAX_LEN],
             upper_host_len: 0,
+            upper_canon: [0u8; PATH_MAX_LEN],
+            upper_canon_len: 0,
             run_dir_host: [0u8; PATH_MAX_LEN],
             run_dir_len: 0,
             android_dir_host: [0u8; PATH_MAX_LEN],
@@ -148,8 +156,16 @@ impl VfsState {
         let ufd = open_dir_opath(upper)?;
         self.lower_fd = lfd;
         self.lower_host_len = copy_into_nul(&mut self.lower_host, lower)?;
+        self.lower_canon_len = readlink_dirfd(lfd, &mut self.lower_canon);
+        if self.lower_canon_len == 0 {
+            self.lower_canon_len = copy_into_nul(&mut self.lower_canon, lower)?;
+        }
         self.upper_fd = ufd;
         self.upper_host_len = copy_into_nul(&mut self.upper_host, upper)?;
+        self.upper_canon_len = readlink_dirfd(ufd, &mut self.upper_canon);
+        if self.upper_canon_len == 0 {
+            self.upper_canon_len = copy_into_nul(&mut self.upper_canon, upper)?;
+        }
         self.overlay_active = true;
         // Rootfs points at upper for default writes; reads check upper then lower.
         self.rootfs_fd = lfd;
@@ -1036,7 +1052,9 @@ impl VfsState {
     /// by `readlinkat("/proc/*/fd/*")` so the guest sees virtual paths.
     pub fn strip_host_prefix<'a>(&self, host_path: &'a [u8]) -> &'a [u8] {
         for (prefix, len) in [
+            (&self.upper_canon, self.upper_canon_len),
             (&self.upper_host, self.upper_host_len),
+            (&self.lower_canon, self.lower_canon_len),
             (&self.lower_host, self.lower_host_len),
             (&self.rootfs_host, self.rootfs_host_len),
         ] {
@@ -1046,6 +1064,39 @@ impl VfsState {
             }
         }
         host_path
+    }
+}
+
+/// Resolve the kernel-canonical path of an open directory fd (e.g. Android
+/// `/data/user/0/...` -> `/data/data/...`) so `/proc/self/fd/<fd>` comparisons match.
+fn readlink_dirfd(fd: i32, out: &mut [u8; PATH_MAX_LEN]) -> usize {
+    if fd < 0 {
+        return 0;
+    }
+    let mut fdp = [0u8; 64];
+    let mut nbuf = [0u8; 20];
+    let ds = fmt_u64(fd as u64, &mut nbuf);
+    let prefix = b"/proc/self/fd/";
+    let mut pos = 0usize;
+    fdp[..prefix.len()].copy_from_slice(prefix);
+    pos += prefix.len();
+    fdp[pos..pos + ds.len()].copy_from_slice(ds);
+    pos += ds.len();
+    fdp[pos] = 0;
+    let mut tmp = [0u8; PATH_MAX_LEN];
+    let n = unsafe {
+        sc4(
+            SYS_READLINKAT,
+            AT_FDCWD as usize,
+            fdp.as_ptr() as usize,
+            tmp.as_mut_ptr() as usize,
+            tmp.len() - 1,
+        )
+    };
+    if n > 0 {
+        copy_into_nul(out, &tmp[..n as usize]).unwrap_or(0)
+    } else {
+        0
     }
 }
 
