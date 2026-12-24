@@ -1,11 +1,13 @@
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
 }
 
 android {
     namespace = "dev.ubuntu.desktop"
-    compileSdk = 36
+    buildToolsVersion = "37.0.0"
+    compileSdk {
+        version = release(37)
+    }
 
     defaultConfig {
         applicationId = "dev.ubuntu.desktop"
@@ -28,10 +30,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = "17"
     }
 
     packaging {
