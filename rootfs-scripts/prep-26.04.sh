@@ -112,12 +112,25 @@ set -euo pipefail
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-/run/android-bridge/wayland-0}"
 export DBUS_SYSTEM_BUS_ADDRESS="${DBUS_SYSTEM_BUS_ADDRESS:-unix:path=/run/dbus/system_bus_socket}"
+export GDK_BACKEND=wayland
+export NO_AT_BRIDGE=1
+export GTK_A11Y=none
+export LIBGL_ALWAYS_SOFTWARE=1
+export GSK_RENDERER=cairo
+unset DISPLAY SESSION_MANAGER
 mkdir -p "$XDG_RUNTIME_DIR"
 chmod 0700 "$XDG_RUNTIME_DIR"
 HELP_OUT="$(gnome-shell --help 2>&1 || true)"
 if printf '%s' "$HELP_OUT" | grep -q -- '--devkit'; then
     if [[ -x /usr/libexec/mutter-devkit ]] || command -v mutter-devkit >/dev/null 2>&1; then
-        exec dbus-run-session -- gnome-shell --devkit --wayland
+        GS_ARGS=(--devkit --wayland)
+        if printf '%s' "$HELP_OUT" | grep -q -- '--no-x11'; then
+            GS_ARGS+=(--no-x11)
+        fi
+        if printf '%s' "$HELP_OUT" | grep -q -- '--wayland-display'; then
+            GS_ARGS+=(--wayland-display wayland-1)
+        fi
+        exec dbus-run-session -- gnome-shell "${GS_ARGS[@]}"
     fi
     echo "ERROR: gnome-shell supports --devkit (GNOME 49+), but mutter-devkit is missing. Install mutter-dev-bin." >&2
     if [[ -x /usr/local/bin/droidlinux-check-packages ]]; then
