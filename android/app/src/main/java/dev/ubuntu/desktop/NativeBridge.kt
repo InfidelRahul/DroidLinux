@@ -52,4 +52,8 @@ object NativeBridge {
         destDir: String,
         progressPath: String,
     ): String
+
+    external fun nativeGetFrameCount(): Long
+
+    external fun nativeGetClientCount(): Long
 }

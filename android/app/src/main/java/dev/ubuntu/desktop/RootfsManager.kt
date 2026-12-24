@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Manages DroidLinux app-private directories:
  *  - `files/lower/` (read-only Ubuntu 26.04.1 LTS base)
  *  - `files/profiles/<name>/upper/` (2-layer OverlayFS writable diff)
- *  - `files/run/` (`0700`: wayland-0, aaudio.sock, vaapi.sock, shm/, user-1000/)
+ *  - `files/run/` (`0700`: wayland-0, aaudio.sock, vaapi.sock, shm/, user-1000/, session.log)
  *  - `files/fakeroot.bin` (persisted fakeroot-shm metadata)
  *  - Scoped SAF `~/Android` folder URI preference
  */
@@ -20,6 +20,7 @@ class RootfsManager(private val context: Context) {
     val lowerDir: File = File(baseDir, "lower")
     val profilesDir: File = File(baseDir, "profiles")
     val runDir: File = File(baseDir, "run")
+    val sessionLogFile: File = File(runDir, "session.log")
     val fakerootFile: File = File(baseDir, "fakeroot.bin")
     private val prefs = context.getSharedPreferences("droidlinux", Context.MODE_PRIVATE)
 
@@ -38,12 +39,14 @@ class RootfsManager(private val context: Context) {
         runCatching { Os.chmod(xdg.absolutePath, 0x1c0) }    // 0700
     }
 
-    fun isRootfsReady(): Boolean = listOf(
-        File(lowerDir, "bin/bash"),
-        File(lowerDir, "usr/bin/bash"),
-        File(lowerDir, "bin/sh"),
-        File(lowerDir, "usr/bin/sh"),
-    ).any { it.exists() }
+    fun isRootfsReady(): Boolean = hasShellIn(lowerDir)
+
+    private fun hasShellIn(dir: File): Boolean = listOf(
+        File(dir, "bin/bash"),
+        File(dir, "usr/bin/bash"),
+        File(dir, "bin/sh"),
+        File(dir, "usr/bin/sh"),
+    ).any { it.exists() || runCatching { Os.lstat(it.absolutePath) != null }.getOrDefault(false) }
 
     fun savedAndroidFolderUri(): String? = prefs.getString(KEY_SAF_URI, null)
 
@@ -55,9 +58,6 @@ class RootfsManager(private val context: Context) {
         return File(baseDir, "shared-android").apply { mkdirs() }.absolutePath
     }
 
-    /**
-     * Atomically reset the active OverlayFS upper layer (< 2s UX; old dir reaped asynchronously).
-     */
     fun resetActiveProfile(): Boolean {
         val upper = activeUpperDir()
         return runCatching { NativeBridge.nativeResetOverlay(upper.absolutePath) }
@@ -67,10 +67,22 @@ class RootfsManager(private val context: Context) {
             }
     }
 
+    fun readSessionLogTail(maxLines: Int = 14): String {
+        if (!sessionLogFile.exists()) return ""
+        return runCatching {
+            sessionLogFile.readLines().takeLast(maxLines).joinToString("\n")
+        }.getOrDefault("")
+    }
+
+    fun readFullSessionLog(): String {
+        if (!sessionLogFile.exists()) return "No session log recorded yet."
+        return runCatching { sessionLogFile.readText() }.getOrDefault("Unable to read session.log")
+    }
+
     /**
-     * Stream-extract a user-supplied Ubuntu 26.04.1 LTS archive (`.tar`, `.tar.gz`, `.tar.xz`)
-     * completely in-process inside `libdesktop_host.so` (pure Rust `lzma-rust2`/`flate2`/`tar`),
-     * avoiding Android's `tar: exec xz: Permission denied` SELinux restriction.
+     * Stream-extract a user-supplied Ubuntu archive (`.tar`, `.tar.gz`, `.tar.xz`)
+     * in-process inside `libdesktop_host.so` (pure Rust `lzma-rust2`/`flate2`/`tar`),
+     * hoist any single top-level wrapper folder, and prepare guest runtime config.
      */
     fun importRootfsTarball(
         uri: Uri,
@@ -78,7 +90,6 @@ class RootfsManager(private val context: Context) {
         onProgress: (String) -> Unit,
     ): Result<Unit> = runCatching {
         ensureRuntimeDirs()
-        // Stage inside filesDir rather than cacheDir to avoid small ROM cache quotas.
         val stagedArchive = File(baseDir, "import-rootfs.archive.tmp")
         val progressFile = File(runDir, "extract_progress.txt").apply { delete() }
 
@@ -134,6 +145,7 @@ class RootfsManager(private val context: Context) {
             }
 
             onStatus("Configuring guest environment…")
+            hoistWrapperDirectoryIfNeeded()
             applyMinimalGuestPrep()
             onProgress("Done")
         } finally {
@@ -142,8 +154,21 @@ class RootfsManager(private val context: Context) {
         }
     }
 
-    /** Ensures required DroidLinux runtime dirs, DNS fallback, nosnap pin, and GNOME launcher exist. */
-    private fun applyMinimalGuestPrep() {
+    /** If a tarball unpacked into a single wrapper directory (e.g. `ubuntu-26.04/`), hoist it. */
+    private fun hoistWrapperDirectoryIfNeeded() {
+        if (hasShellIn(lowerDir)) return
+        val children = lowerDir.listFiles().orEmpty()
+        if (children.size == 1 && children[0].isDirectory && hasShellIn(children[0])) {
+            val wrapper = children[0]
+            wrapper.listFiles()?.forEach { child ->
+                child.renameTo(File(lowerDir, child.name))
+            }
+            wrapper.delete()
+        }
+    }
+
+    /** Ensures DroidLinux guest directories, ubuntu user, nosnap pin, DNS, and self-diagnosing session script exist. */
+    fun applyMinimalGuestPrep() {
         listOf(
             "proc",
             "sys",
@@ -152,11 +177,20 @@ class RootfsManager(private val context: Context) {
             "run/android-bridge",
             "run/user/1000",
             "tmp",
+            "home/ubuntu",
             "home/ubuntu/Android",
             "etc/apt/preferences.d",
             "usr/local/bin",
         ).forEach { File(lowerDir, it).mkdirs() }
 
+        val passwd = File(lowerDir, "etc/passwd")
+        if (passwd.exists() && !passwd.readText().contains("ubuntu:")) {
+            passwd.appendText("ubuntu:x:1000:1000:Ubuntu Desktop:/home/ubuntu:/bin/bash\n")
+        }
+        val group = File(lowerDir, "etc/group")
+        if (group.exists() && !group.readText().contains("ubuntu:")) {
+            group.appendText("ubuntu:x:1000:\n")
+        }
         val nosnap = File(lowerDir, "etc/apt/preferences.d/nosnap.pref")
         if (!nosnap.exists()) {
             nosnap.writeText("Package: snapd\nPin: release a=*\nPin-Priority: -10\n")
@@ -165,20 +199,62 @@ class RootfsManager(private val context: Context) {
         if (!resolv.exists()) {
             resolv.writeText("# Generated by DroidLinux\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n")
         }
+
+        // Always refresh the session launcher so upgrades fix previous installs cleanly.
         val launcher = File(lowerDir, "usr/local/bin/droidlinux-gnome-session")
-        if (!launcher.exists()) {
-            launcher.writeText(
-                "#!/usr/bin/env bash\n" +
-                    "set -euo pipefail\n" +
-                    "export XDG_RUNTIME_DIR=\"\${XDG_RUNTIME_DIR:-/run/user/1000}\"\n" +
-                    "export WAYLAND_DISPLAY=\"\${WAYLAND_DISPLAY:-/run/android-bridge/wayland-0}\"\n" +
-                    "export DBUS_SYSTEM_BUS_ADDRESS=\"\${DBUS_SYSTEM_BUS_ADDRESS:-unix:path=/run/dbus/system_bus_socket}\"\n" +
-                    "mkdir -p \"\$XDG_RUNTIME_DIR\"\n" +
-                    "chmod 0700 \"\$XDG_RUNTIME_DIR\"\n" +
-                    "exec dbus-run-session -- gnome-shell --nested --wayland\n",
-            )
-            runCatching { Os.chmod(launcher.absolutePath, 0x1ed) } // 0755
-        }
+        launcher.writeText(
+            """#!/bin/bash
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/home/ubuntu
+export USER=ubuntu
+export LOGNAME=ubuntu
+export XDG_RUNTIME_DIR="${'$'}{XDG_RUNTIME_DIR:-/run/user/1000}"
+export WAYLAND_DISPLAY="${'$'}{WAYLAND_DISPLAY:-/run/android-bridge/wayland-0}"
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=GNOME
+export LIBGL_ALWAYS_SOFTWARE=1
+export GSK_RENDERER=cairo
+export MUTTER_DEBUG_DUMMY_MODE_SPECS="${'$'}{MUTTER_DEBUG_DUMMY_MODE_SPECS:-1280x720}"
+export G_MESSAGES_DEBUG=
+
+echo "[session] uid=$(id -u) gid=$(id -g) wayland=$WAYLAND_DISPLAY xdg=$XDG_RUNTIME_DIR"
+mkdir -p "$XDG_RUNTIME_DIR" /run/dbus
+chmod 0700 "$XDG_RUNTIME_DIR"
+
+if [ ! -S "$WAYLAND_DISPLAY" ]; then
+    echo "[session] ERROR: Wayland socket missing at $WAYLAND_DISPLAY"
+    ls -la /run/android-bridge 2>&1 || true
+    exit 10
+fi
+
+if [ -f /etc/os-release ]; then
+    grep -E '^(PRETTY_NAME|VERSION)=' /etc/os-release || true
+fi
+
+if command -v gnome-shell >/dev/null 2>&1; then
+    echo "[session] Launching gnome-shell --nested --wayland"
+    if command -v dbus-run-session >/dev/null 2>&1; then
+        exec dbus-run-session -- gnome-shell --nested --wayland
+    else
+        echo "[session] WARNING: dbus-run-session missing; starting gnome-shell directly"
+        exec gnome-shell --nested --wayland
+    fi
+fi
+
+if command -v weston >/dev/null 2>&1; then
+    echo "[session] gnome-shell not found; launching weston fallback"
+    exec weston --backend=wayland-backend.so
+fi
+
+echo "[session] ERROR: gnome-shell is not installed in this rootfs."
+echo "[session] Found /usr/bin/bash=$(command -v bash || echo missing), dbus-run-session=$(command -v dbus-run-session || echo missing)"
+echo "[session] Install Ubuntu desktop packages (or import a desktop rootfs tarball):"
+echo "[session]   apt update && apt install -y --no-install-recommends gnome-shell dbus-x11 pipewire wireplumber"
+exit 11
+""",
+        )
+        runCatching { Os.chmod(launcher.absolutePath, 0x1ed) } // 0755
     }
 
     companion object {
