@@ -596,6 +596,119 @@ unsafe fn link_copy_fallback(
     0
 }
 
+/// Rewrite a received `struct ucred` (`pid`, `uid`, `gid`) from real host uid/gid
+/// to the guest's virtual uid/gid so D-Bus EXTERNAL auth and SO_PEERCRED match.
+#[inline]
+unsafe fn patch_ucred_recv(ucred: *mut u8, state: &ShimState) {
+    let real_euid = sc0(SYS_GETEUID) as u32;
+    let real_egid = sc0(SYS_GETEGID) as u32;
+    let uid = core::ptr::read_unaligned(ucred.add(4) as *const u32);
+    let gid = core::ptr::read_unaligned(ucred.add(8) as *const u32);
+    if uid == real_euid {
+        core::ptr::write_unaligned(ucred.add(4) as *mut u32, state.creds.euid);
+    }
+    if gid == real_egid {
+        core::ptr::write_unaligned(ucred.add(8) as *mut u32, state.creds.egid);
+    }
+}
+
+/// Rewrite outbound `SCM_CREDENTIALS` uid/gid to real host uid/gid so the kernel accepts
+/// GDBus/libdbus credential messages instead of rejecting virtual uid=1000 with -EPERM.
+unsafe fn do_sendmsg_creds(fd: usize, msg_ptr: *const u8, flags: usize) -> isize {
+    const MSG_HDR_LEN: usize = 56;
+    const MSG_OFF_CONTROL: usize = 32;
+    const MSG_OFF_CONTROLLEN: usize = 40;
+    const CMSG_HDR_LEN: usize = 16;
+    const UCRED_LEN: usize = 12;
+    const MAX_CTRL: usize = 1024;
+
+    let ctrl_ptr = core::ptr::read_unaligned(msg_ptr.add(MSG_OFF_CONTROL) as *const usize);
+    let ctrl_len = core::ptr::read_unaligned(msg_ptr.add(MSG_OFF_CONTROLLEN) as *const usize);
+    if ctrl_ptr == 0 || ctrl_len < CMSG_HDR_LEN + UCRED_LEN || ctrl_len > MAX_CTRL {
+        return sc3(SYS_SENDMSG, fd, msg_ptr as usize, flags);
+    }
+
+    let mut ctrl_aligned = [0u64; MAX_CTRL / 8];
+    let ctrl_bytes = core::slice::from_raw_parts_mut(ctrl_aligned.as_mut_ptr() as *mut u8, ctrl_len);
+    core::ptr::copy_nonoverlapping(ctrl_ptr as *const u8, ctrl_bytes.as_mut_ptr(), ctrl_len);
+
+    let real_euid = sc0(SYS_GETEUID) as u32;
+    let real_egid = sc0(SYS_GETEGID) as u32;
+    let mut patched = false;
+    let mut off = 0usize;
+    while off + CMSG_HDR_LEN <= ctrl_len {
+        let base = ctrl_bytes.as_mut_ptr().add(off);
+        let cmsg_len = core::ptr::read_unaligned(base as *const usize);
+        if cmsg_len < CMSG_HDR_LEN || off.saturating_add(cmsg_len) > ctrl_len {
+            break;
+        }
+        let level = core::ptr::read_unaligned(base.add(8) as *const u32) as usize;
+        let ctype = core::ptr::read_unaligned(base.add(12) as *const u32);
+        if level == SOL_SOCKET && ctype == SCM_CREDENTIALS && cmsg_len >= CMSG_HDR_LEN + UCRED_LEN {
+            let ucred = base.add(CMSG_HDR_LEN);
+            let uid = core::ptr::read_unaligned(ucred.add(4) as *const u32);
+            let gid = core::ptr::read_unaligned(ucred.add(8) as *const u32);
+            if uid != real_euid {
+                core::ptr::write_unaligned(ucred.add(4) as *mut u32, real_euid);
+                patched = true;
+            }
+            if gid != real_egid {
+                core::ptr::write_unaligned(ucred.add(8) as *mut u32, real_egid);
+                patched = true;
+            }
+        }
+        let step = (cmsg_len.saturating_add(7)) & !7usize;
+        if step == 0 {
+            break;
+        }
+        off = off.saturating_add(step);
+    }
+
+    if !patched {
+        return sc3(SYS_SENDMSG, fd, msg_ptr as usize, flags);
+    }
+
+    let mut msg_copy = [0u64; MSG_HDR_LEN / 8];
+    let msg_bytes = msg_copy.as_mut_ptr() as *mut u8;
+    core::ptr::copy_nonoverlapping(msg_ptr, msg_bytes, MSG_HDR_LEN);
+    core::ptr::write_unaligned(
+        msg_bytes.add(MSG_OFF_CONTROL) as *mut usize,
+        ctrl_bytes.as_ptr() as usize,
+    );
+    sc3(SYS_SENDMSG, fd, msg_bytes as usize, flags)
+}
+
+unsafe fn patch_recvmsg_creds(msg_ptr: *const u8, state: &ShimState) {
+    const MSG_OFF_CONTROL: usize = 32;
+    const MSG_OFF_CONTROLLEN: usize = 40;
+    const CMSG_HDR_LEN: usize = 16;
+    const UCRED_LEN: usize = 12;
+
+    let ctrl_ptr = core::ptr::read_unaligned(msg_ptr.add(MSG_OFF_CONTROL) as *const usize);
+    let ctrl_len = core::ptr::read_unaligned(msg_ptr.add(MSG_OFF_CONTROLLEN) as *const usize);
+    if ctrl_ptr == 0 || ctrl_len < CMSG_HDR_LEN + UCRED_LEN {
+        return;
+    }
+    let mut off = 0usize;
+    while off + CMSG_HDR_LEN <= ctrl_len {
+        let base = (ctrl_ptr as *mut u8).add(off);
+        let cmsg_len = core::ptr::read_unaligned(base as *const usize);
+        if cmsg_len < CMSG_HDR_LEN || off.saturating_add(cmsg_len) > ctrl_len {
+            break;
+        }
+        let level = core::ptr::read_unaligned(base.add(8) as *const u32) as usize;
+        let ctype = core::ptr::read_unaligned(base.add(12) as *const u32);
+        if level == SOL_SOCKET && ctype == SCM_CREDENTIALS && cmsg_len >= CMSG_HDR_LEN + UCRED_LEN {
+            patch_ucred_recv(base.add(CMSG_HDR_LEN), state);
+        }
+        let step = (cmsg_len.saturating_add(7)) & !7usize;
+        if step == 0 {
+            break;
+        }
+        off = off.saturating_add(step);
+    }
+}
+
 fn resolve_simple(
     state: &ShimState,
     dirfd: i32,
@@ -1139,6 +1252,30 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             } else {
                 sc3(SYS_CONNECT, a[0], a[1], a[2])
             }
+        }
+        SYS_GETSOCKOPT => {
+            let rc = sc5(SYS_GETSOCKOPT, a[0], a[1], a[2], a[3], a[4]);
+            if rc == 0 && a[1] == SOL_SOCKET && a[2] == SO_PEERCRED && a[3] != 0 && a[4] != 0 {
+                let optlen = core::ptr::read_unaligned(a[4] as *const u32);
+                if optlen >= 12 {
+                    patch_ucred_recv(a[3] as *mut u8, state);
+                }
+            }
+            rc
+        }
+        SYS_SENDMSG => {
+            if a[1] == 0 {
+                sc3(SYS_SENDMSG, a[0], a[1], a[2])
+            } else {
+                do_sendmsg_creds(a[0], a[1] as *const u8, a[2])
+            }
+        }
+        SYS_RECVMSG => {
+            let rc = sc3(SYS_RECVMSG, a[0], a[1], a[2]);
+            if rc >= 0 && a[1] != 0 {
+                patch_recvmsg_creds(a[1] as *const u8, state);
+            }
+            rc
         }
 
         // SysV IPC fallback (memfd-backed)

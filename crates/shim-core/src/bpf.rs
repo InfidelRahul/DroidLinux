@@ -80,6 +80,9 @@ pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
     // Network & mount
     SYS_BIND,
     SYS_CONNECT,
+    SYS_GETSOCKOPT,
+    SYS_SENDMSG,
+    SYS_RECVMSG,
     SYS_MOUNT,
     SYS_UMOUNT2,
 ];

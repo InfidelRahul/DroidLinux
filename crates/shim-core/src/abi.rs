@@ -70,6 +70,9 @@ pub const SYS_SHMAT: usize = 196;
 pub const SYS_SHMDT: usize = 197;
 pub const SYS_BIND: usize = 200;
 pub const SYS_CONNECT: usize = 203;
+pub const SYS_GETSOCKOPT: usize = 209;
+pub const SYS_SENDMSG: usize = 211;
+pub const SYS_RECVMSG: usize = 212;
 pub const SYS_MUNMAP: usize = 215;
 pub const SYS_CLONE: usize = 220;
 pub const SYS_EXECVE: usize = 221;
@@ -180,6 +183,9 @@ pub const IPC_STAT: usize = 2;
 pub const AF_UNIX: u16 = 1;
 pub const AF_INET: u16 = 2;
 pub const AF_INET6: u16 = 10;
+pub const SOL_SOCKET: usize = 1;
+pub const SCM_CREDENTIALS: u32 = 2;
+pub const SO_PEERCRED: usize = 17;
 
 // File modes
 pub const S_IFMT: u32 = 0o170000;
