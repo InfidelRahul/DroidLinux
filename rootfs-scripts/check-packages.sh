@@ -195,18 +195,49 @@ check_required_binary "/usr/bin/wireplumber" "wireplumber"
 check_required_binary "/usr/bin/ibus-daemon" "ibus"
 check_required_binary "/usr/libexec/evolution-source-registry" "evolution-data-server"
 check_required_binary "/usr/bin/gnome-control-center" "gnome-control-center"
+if [[ ! -f "${ROOTFS}/usr/share/glib-2.0/schemas/org.gnome.shell.gschema.xml" ]]; then
+    echo "[packages] MISSING SCHEMA: /usr/share/glib-2.0/schemas/org.gnome.shell.gschema.xml (package: gnome-shell-common)"
+    if is_pkg_installed "gnome-shell-common"; then
+        REINSTALL+=("gnome-shell-common")
+    else
+        add_missing_unique "gnome-shell-common"
+    fi
+fi
 if need_mutter_devkit; then
     check_required_binary "/usr/libexec/mutter-devkit" "mutter-dev-bin"
 fi
 
+has_org_gnome_shell_schema() {
+    if command -v gsettings >/dev/null 2>&1; then
+        gsettings list-schemas 2>/dev/null | grep -qx 'org.gnome.shell'
+        return $?
+    fi
+    return 1
+}
+
 repair_overlay_caches() {
-    local compiled="/usr/share/glib-2.0/schemas/gschemas.compiled"
+    local schema_dir="/usr/share/glib-2.0/schemas"
+    local compiled="${schema_dir}/gschemas.compiled"
     local repaired=0
-    if command -v glib-compile-schemas >/dev/null 2>&1 && [[ -d /usr/share/glib-2.0/schemas ]]; then
-        if [[ ! -s "$compiled" ]] || ! grep -aFq 'org.gnome.shell' "$compiled" 2>/dev/null; then
-            echo "[packages] Recompiling GLib schemas (repairing OverlayFS cache)..."
-            glib-compile-schemas /usr/share/glib-2.0/schemas || true
+    if command -v glib-compile-schemas >/dev/null 2>&1 && [[ -d "$schema_dir" ]]; then
+        local xml_count=0
+        for f in "$schema_dir"/*.gschema.xml; do
+            [[ -e "$f" ]] && xml_count=$((xml_count + 1))
+        done
+        if [[ ! -s "$compiled" ]] || ! has_org_gnome_shell_schema; then
+            echo "[packages] Recompiling GLib schemas (xml_count=${xml_count}, dir=${schema_dir})..."
+            glib-compile-schemas "$schema_dir" 2>&1 || echo "[packages] WARNING: glib-compile-schemas exited non-zero"
             repaired=1
+            local comp_bytes=0
+            [[ -f "$compiled" ]] && comp_bytes="$(wc -c < "$compiled" 2>/dev/null || echo 0)"
+            if has_org_gnome_shell_schema; then
+                echo "[packages] GLib schemas repaired (compiled=${comp_bytes} bytes, org.gnome.shell=present)."
+            else
+                echo "[packages] WARNING: org.gnome.shell still missing after glib-compile-schemas (xml_count=${xml_count}, compiled=${comp_bytes} bytes)"
+                ls -la "$schema_dir/org.gnome.shell"* "$compiled" 2>&1 || true
+            fi
+        else
+            echo "[packages] GLib schemas OK (xml_count=${xml_count}, org.gnome.shell=present)."
         fi
     fi
     if [[ "$repaired" -eq 1 ]]; then
