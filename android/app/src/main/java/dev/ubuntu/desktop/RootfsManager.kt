@@ -218,6 +218,7 @@ export GSK_RENDERER=cairo
 export MUTTER_DEBUG_DUMMY_MODE_SPECS="${'$'}{MUTTER_DEBUG_DUMMY_MODE_SPECS:-1280x720}"
 export G_MESSAGES_DEBUG=
 
+echo "[session] shell started"
 echo "[session] uid=$(id -u) gid=$(id -g) wayland=${'$'}WAYLAND_DISPLAY xdg=${'$'}XDG_RUNTIME_DIR"
 mkdir -p "${'$'}XDG_RUNTIME_DIR" /run/dbus
 chmod 0700 "${'$'}XDG_RUNTIME_DIR"
