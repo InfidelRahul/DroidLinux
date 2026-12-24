@@ -151,6 +151,7 @@ pub const MAP_ANONYMOUS: usize = 0x20;
 
 // clone flags
 pub const CLONE_VM: usize = 0x0000_0100;
+pub const CLONE_VFORK: usize = 0x0000_4000;
 pub const CLONE_THREAD: usize = 0x0001_0000;
 
 // Signal / seccomp

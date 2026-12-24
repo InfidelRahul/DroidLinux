@@ -10,6 +10,7 @@ use crate::abi::*;
 
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JEQ_K: u16 = 0x15;
+const BPF_JMP_JSET_K: u16 = 0x45;
 const BPF_RET_K: u16 = 0x06;
 
 // `struct seccomp_data` offsets on little-endian aarch64
@@ -17,6 +18,7 @@ const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
 const OFF_IP_LO: u32 = 8;
 const OFF_IP_HI: u32 = 12;
+const OFF_ARG0_LO: u32 = 16;
 
 /// Syscalls always trapped by `shim-core`.
 pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
@@ -106,17 +108,20 @@ pub fn build_filter(
         0
     };
     let nr_count = TRAPPED_SYSCALLS_CORE.len() + sysv_count;
-    // Header: 7 insns ([0..7]), comparisons: nr_count, trailer: TRAP, ALLOW, ENOSYS (3 insns)
-    let total = 7 + nr_count + 3;
+    // Header: 7 insns ([0..7]), clone3/clone special handling: 6 insns,
+    // comparisons: nr_count, trailer: ALLOW, TRAP, ENOSYS (3 insns)
+    let total = 7 + 6 + nr_count + 3;
     if total > out.len() {
         return None;
     }
 
     let ip_lo = (whitelist_ip & 0xFFFF_FFFF) as u32;
     let ip_hi = (whitelist_ip >> 32) as u32;
+    let clone_check_idx = 7 + 1;
+    let chain_idx = 7 + 6;
     // Place ALLOW immediately after the comparison chain so the final `jf=0`
     // falls through to ALLOW instead of TRAP.
-    let allow_idx = 7 + nr_count;
+    let allow_idx = chain_idx + nr_count;
     let trap_idx = allow_idx + 1;
     let enosys_idx = trap_idx + 1;
 
@@ -144,8 +149,46 @@ pub fn build_filter(
     };
     // [6] Load syscall number
     out[6] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_NR };
+    // [7] If nr == SYS_CLONE3 -> ENOSYS so glibc/bionic fall back to SYS_CLONE.
+    out[7] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (enosys_idx - 8) as u8,
+        jf: 0,
+        k: SYS_CLONE3 as u32,
+    };
+    // [8] If nr == SYS_CLONE -> inspect flags in arg0; else jump to normal syscall chain.
+    out[clone_check_idx] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: 0,
+        jf: (chain_idx - (clone_check_idx + 1)) as u8,
+        k: SYS_CLONE as u32,
+    };
+    // [9] Load clone flags (args[0] low 32 bits).
+    out[9] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_ARG0_LO };
+    // [10] If CLONE_THREAD is set (pthread_create) -> ALLOW natively.
+    out[10] = SockFilter {
+        code: BPF_JMP_JSET_K,
+        jt: (allow_idx - 11) as u8,
+        jf: 0,
+        k: CLONE_THREAD as u32,
+    };
+    // [11] If CLONE_VM or CLONE_VFORK is set without CLONE_THREAD (vfork / posix_spawn) -> TRAP
+    // so handler strips CLONE_VM|CLONE_VFORK and prevents child execve from unmapping parent.
+    out[11] = SockFilter {
+        code: BPF_JMP_JSET_K,
+        jt: (trap_idx - 12) as u8,
+        jf: 0,
+        k: (CLONE_VM | CLONE_VFORK) as u32,
+    };
+    // [12] Plain fork() -> ALLOW natively.
+    out[12] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (allow_idx - 13) as u8,
+        jf: (allow_idx - 13) as u8,
+        k: 0,
+    };
 
-    let mut idx = 7;
+    let mut idx = chain_idx;
     for &nr in TRAPPED_SYSCALLS_CORE {
         out[idx] = SockFilter {
             code: BPF_JMP_JEQ_K,

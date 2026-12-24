@@ -1050,8 +1050,29 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
         }
 
         // Process creation & execution
-        SYS_CLONE => sc5(SYS_CLONE, a[0], a[1], a[2], a[3], a[4]),
-        SYS_CLONE3 => sc2(SYS_CLONE3, a[0], a[1]),
+        SYS_CLONE => {
+            let flags = a[0];
+            let child_stack = a[1];
+            if (flags & CLONE_THREAD) == 0 && (flags & (CLONE_VM | CLONE_VFORK)) != 0 {
+                // Convert vfork / posix_spawn(CLONE_VM|CLONE_VFORK) into an isolated COW fork so
+                // child execve never unmaps parent PT_LOAD segments or mutates shared SHIM state.
+                // Pass child_stack=0 to the kernel so the child finishes rt_sigreturn on its COW
+                // sigaltstack copy, then switch ucontext SP to child_stack (when non-zero) for
+                // glibc __clone(fn, child_stack, ...).
+                let safe_flags = flags & !(CLONE_VM | CLONE_VFORK);
+                let rc = sc5(SYS_CLONE, safe_flags, 0, a[2], a[3], a[4]);
+                if rc == 0 && child_stack != 0 {
+                    core::ptr::write_unaligned(
+                        uctx.add(UCONTEXT_OFF_SP) as *mut u64,
+                        child_stack as u64,
+                    );
+                }
+                rc
+            } else {
+                sc5(SYS_CLONE, flags, child_stack, a[2], a[3], a[4])
+            }
+        }
+        SYS_CLONE3 => -ENOSYS,
         SYS_EXECVE => {
             let rc = do_execve(
                 state,
