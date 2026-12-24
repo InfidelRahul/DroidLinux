@@ -5,6 +5,7 @@ Cargo.lock
 
 # Android / Gradle build outputs
 android/.gradle/
+android/.kotlin/
 android/build/
 android/app/build/
 android/local.properties
