@@ -4,8 +4,11 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.view.View
+import android.view.WindowInsets
 import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
@@ -28,6 +31,23 @@ class HostProbeActivity : Activity() {
         setContentView(R.layout.activity_host_probe)
 
         outputText = findViewById(R.id.outputText)
+        val root = findViewById<View>(android.R.id.content)
+        val basePad = (12 * resources.displayMetrics.density).toInt()
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val sb = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                v.setPadding(basePad + sb.left, basePad + sb.top, basePad + sb.right, basePad + sb.bottom)
+            } else {
+                @Suppress("DEPRECATION")
+                v.setPadding(
+                    basePad + insets.systemWindowInsetLeft,
+                    basePad + insets.systemWindowInsetTop,
+                    basePad + insets.systemWindowInsetRight,
+                    basePad + insets.systemWindowInsetBottom,
+                )
+            }
+            insets
+        }
         findViewById<Button>(R.id.btnRerun).setOnClickListener { runProbe() }
         findViewById<Button>(R.id.btnToggleJson).setOnClickListener {
             jsonMode = !jsonMode

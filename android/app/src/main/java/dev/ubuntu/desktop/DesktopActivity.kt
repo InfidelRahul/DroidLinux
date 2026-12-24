@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.hardware.display.DisplayManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -20,6 +21,7 @@ import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.WindowInsets
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -130,6 +132,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             showSettingsDialog()
         }
 
+        applyEdgeToEdgeInsets()
         syncClipboardToGuest()
         refreshExternalDisplay()
         displayManager.registerDisplayListener(this, null)
@@ -400,6 +403,48 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             runCatching { startActivity(intent) }
         } else {
             Toast.makeText(this, "Already exempt from battery optimization", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun applyEdgeToEdgeInsets() {
+        val density = resources.displayMetrics.density
+        val basePad = (32 * density).toInt()
+        val chipMargin = (12 * density).toInt()
+        startupOverlay.setOnApplyWindowInsetsListener { v, insets ->
+            val (left, top, right, bottom) = systemBarInsets(insets)
+            v.setPadding(basePad + left, basePad + top, basePad + right, basePad + bottom)
+            insets
+        }
+        floatingChip.setOnApplyWindowInsetsListener { v, insets ->
+            val (_, top, right, _) = systemBarInsets(insets)
+            val lp = v.layoutParams as? android.widget.FrameLayout.LayoutParams
+            if (lp != null) {
+                lp.topMargin = chipMargin + top
+                lp.rightMargin = chipMargin + right
+                v.layoutParams = lp
+            }
+            insets
+        }
+        bootOverlay.setOnApplyWindowInsetsListener { v, insets ->
+            val (left, top, right, bottom) = systemBarInsets(insets)
+            val p = (24 * density).toInt()
+            v.setPadding(p + left, p + top, p + right, p + bottom)
+            insets
+        }
+    }
+
+    private fun systemBarInsets(insets: WindowInsets): IntArray {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val sb = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            intArrayOf(sb.left, sb.top, sb.right, sb.bottom)
+        } else {
+            @Suppress("DEPRECATION")
+            intArrayOf(
+                insets.systemWindowInsetLeft,
+                insets.systemWindowInsetTop,
+                insets.systemWindowInsetRight,
+                insets.systemWindowInsetBottom,
+            )
         }
     }
 
