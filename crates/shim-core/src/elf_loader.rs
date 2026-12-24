@@ -827,6 +827,18 @@ pub fn load_guest_exec(
 
     loader.commit_ranges();
     let _ = vfs.set_exe(&guest_canon[..guest_canon_len]);
+    let mut cmd_refs: [&[u8]; MAX_EXEC_ARGS] = [&[]; MAX_EXEC_ARGS];
+    let mut ci = 0usize;
+    while ci < arg_count {
+        cmd_refs[ci] = &arg_storage[ci][..arg_lens[ci]];
+        ci += 1;
+    }
+    vfs.set_cmdline(&cmd_refs[..arg_count]);
+    // Update Linux kernel task comm (PR_SET_NAME) so /proc/self/comm and multicall binaries
+    // (such as Ubuntu 26.04's Rust uutils/coreutils) see the guest tool name, not libubuntushim.
+    if vfs.comm_len > 0 {
+        unsafe { let _ = sc2(SYS_PRCTL, PR_SET_NAME, vfs.comm_guest.as_ptr() as usize); }
+    }
 
     Ok(LoadedImage {
         entry_pc,

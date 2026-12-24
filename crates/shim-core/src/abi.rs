@@ -158,6 +158,7 @@ pub const SIGSYS: usize = 31;
 pub const SA_SIGINFO: usize = 0x0000_0004;
 pub const SA_ONSTACK: usize = 0x0800_0000;
 pub const SA_NODEFER: usize = 0x4000_0000;
+pub const PR_SET_NAME: usize = 15;
 pub const PR_SET_NO_NEW_PRIVS: usize = 38;
 pub const SECCOMP_SET_MODE_FILTER: usize = 1;
 pub const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;

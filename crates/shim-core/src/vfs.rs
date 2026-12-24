@@ -39,6 +39,10 @@ pub enum ResolvedKind {
     HostPath,
     /// Virtual `/proc/self/exe` (handled by returning virtual `exe_guest`).
     ProcSelfExe,
+    /// Virtual `/proc/self/cmdline` (synthetic `memfd` with guest `argv`).
+    ProcSelfCmdline,
+    /// Virtual `/proc/self/comm` (synthetic `memfd` with guest basename).
+    ProcSelfComm,
     /// Virtual `/proc/mounts` or `/proc/self/mounts` (backed by synthetic `memfd`).
     ProcMounts,
     /// Pass-through relative path anchored at non-`AT_FDCWD` `dirfd`.
@@ -78,6 +82,14 @@ pub struct VfsState {
     // Virtual `/proc/self/exe` path inside guest.
     pub exe_guest: [u8; PATH_MAX_LEN],
     pub exe_len: usize,
+
+    // Virtual `/proc/self/cmdline` (NUL-separated guest argv).
+    pub cmdline_guest: [u8; PATH_MAX_LEN],
+    pub cmdline_len: usize,
+
+    // Virtual `/proc/self/comm` (guest basename).
+    pub comm_guest: [u8; 64],
+    pub comm_len: usize,
 }
 
 impl VfsState {
@@ -106,6 +118,10 @@ impl VfsState {
             cwd_len: 1,
             exe_guest,
             exe_len: 1,
+            cmdline_guest: [0u8; PATH_MAX_LEN],
+            cmdline_len: 0,
+            comm_guest: [0u8; 64],
+            comm_len: 0,
         }
     }
 
@@ -158,6 +174,35 @@ impl VfsState {
 
     pub fn exe(&self) -> &[u8] {
         &self.exe_guest[..self.exe_len]
+    }
+
+    pub fn set_cmdline(&mut self, argv: &[&[u8]]) {
+        let mut pos = 0usize;
+        for arg in argv {
+            if pos + arg.len() + 1 > self.cmdline_guest.len() {
+                break;
+            }
+            self.cmdline_guest[pos..pos + arg.len()].copy_from_slice(arg);
+            pos += arg.len();
+            self.cmdline_guest[pos] = 0;
+            pos += 1;
+        }
+        self.cmdline_len = pos;
+        if let Some(first) = argv.first() {
+            let (_, base) = split_parent_base(first);
+            let n = base.len().min(15);
+            self.comm_guest[..n].copy_from_slice(&base[..n]);
+            self.comm_guest[n] = 0;
+            self.comm_len = n;
+        }
+    }
+
+    pub fn cmdline(&self) -> &[u8] {
+        &self.cmdline_guest[..self.cmdline_len]
+    }
+
+    pub fn comm(&self) -> &[u8] {
+        &self.comm_guest[..self.comm_len]
     }
 
     pub fn populate_prefix_cache(&mut self) {
@@ -276,8 +321,23 @@ impl VfsState {
         }
 
         // Virtual /proc special files
-        if eq_bytes(norm, b"/proc/self/exe") || is_proc_self_exe(norm) {
+        if eq_bytes(norm, b"/proc/self/exe")
+            || eq_bytes(norm, b"/proc/thread-self/exe")
+            || is_proc_self_suffix(norm, b"/exe")
+        {
             return Ok(Some((ResolvedKind::ProcSelfExe, 0)));
+        }
+        if eq_bytes(norm, b"/proc/self/cmdline")
+            || eq_bytes(norm, b"/proc/thread-self/cmdline")
+            || is_proc_self_suffix(norm, b"/cmdline")
+        {
+            return Ok(Some((ResolvedKind::ProcSelfCmdline, 0)));
+        }
+        if eq_bytes(norm, b"/proc/self/comm")
+            || eq_bytes(norm, b"/proc/thread-self/comm")
+            || is_proc_self_suffix(norm, b"/comm")
+        {
+            return Ok(Some((ResolvedKind::ProcSelfComm, 0)));
         }
         if eq_bytes(norm, b"/proc/mounts") || eq_bytes(norm, b"/proc/self/mounts") {
             return Ok(Some((ResolvedKind::ProcMounts, 0)));
@@ -973,11 +1033,11 @@ fn has_remaining_components(rem: &[u8]) -> bool {
     false
 }
 
-fn is_proc_self_exe(norm: &[u8]) -> bool {
-    if !starts_with(norm, b"/proc/") || !norm.ends_with(b"/exe") {
+fn is_proc_self_suffix(norm: &[u8], suffix: &[u8]) -> bool {
+    if !starts_with(norm, b"/proc/") || !norm.ends_with(suffix) {
         return false;
     }
-    let mid = &norm[6..norm.len() - 4];
+    let mid = &norm[6..norm.len() - suffix.len()];
     if mid.is_empty() {
         return false;
     }
@@ -989,7 +1049,8 @@ fn is_proc_self_exe(norm: &[u8]) -> bool {
         pid = pid.saturating_mul(10).saturating_add((b - b'0') as u64);
     }
     let self_pid = unsafe { sc0(SYS_GETPID) };
-    self_pid > 0 && pid == self_pid as u64
+    let self_tid = unsafe { sc0(SYS_GETTID) };
+    (self_pid > 0 && pid == self_pid as u64) || (self_tid > 0 && pid == self_tid as u64)
 }
 
 pub fn split_parent_base(path: &[u8]) -> (&[u8], &[u8]) {
