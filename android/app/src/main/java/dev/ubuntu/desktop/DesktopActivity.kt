@@ -81,6 +81,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             } else if (clients > 0L) {
                 bootSpinner.visibility = View.VISIBLE
                 bootStatusText.text = "Wayland client connected · waiting for first frame…"
+            } else if (tail.contains("[pkg-setup]") && !tail.contains("Spawning guest:")) {
+                bootSpinner.visibility = View.VISIBLE
+                bootStatusText.text = "Installing missing Ubuntu packages…"
             } else {
                 bootSpinner.visibility = View.VISIBLE
                 bootStatusText.text = "Starting Ubuntu desktop…"

@@ -40,6 +40,14 @@ class RootfsManager(private val context: Context) {
         runCatching { Os.chmod(runDir.absolutePath, 0x1c0) } // 0700
         runCatching { Os.chmod(xdg.absolutePath, 0x1c0) }    // 0700
         runCatching { Os.chmod(upperTmp.absolutePath, 0x3ff) } // 1777
+        // Ensure OverlayFS upper dirs exist for DNS sync and apt/dpkg operations.
+        listOf(
+            "etc",
+            "var/lib/apt/lists/partial",
+            "var/cache/apt/archives/partial",
+            "var/lib/dpkg/updates",
+            "var/lib/dpkg/triggers",
+        ).forEach { File(upper, it).mkdirs() }
     }
 
     fun isRootfsReady(): Boolean = hasShellIn(lowerDir)

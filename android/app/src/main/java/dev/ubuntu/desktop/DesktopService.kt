@@ -148,6 +148,32 @@ class DesktopService : Service() {
             }
 
             if (shimBin.exists() && rootfs.isRootfsReady()) {
+                // Pre-flight check & install missing Ubuntu packages (e.g. mutter-dev-bin, dbus-x11)
+                // as virtual root before launching the non-root GNOME session.
+                val pkgScript = File(rootfs.lowerDir, "usr/local/bin/droidlinux-check-packages")
+                if (!seamless && pkgScript.exists()) {
+                    appendLog("[service] Checking required Ubuntu packages…")
+                    val pkgCmd = listOf(
+                        shimBin.absolutePath,
+                        "--root",
+                        "--overlay-lower", rootfs.lowerDir.absolutePath,
+                        "--overlay-upper", rootfs.activeUpperDir().absolutePath,
+                        "--run-dir", runDir,
+                        "--android-dir", rootfs.savedAndroidFolderPath(),
+                        "--fakeroot-file", rootfs.fakerootFile.absolutePath,
+                        "--clean-env",
+                        "--sync-dns",
+                        "--",
+                        "/bin/bash",
+                        "/usr/local/bin/droidlinux-check-packages",
+                    )
+                    val pkgRc = runBlockingProcess("pkg-setup", pkgCmd)
+                    if (!running) return@execute
+                    if (pkgRc != 0) {
+                        appendLog("[service] WARNING: droidlinux-check-packages exited with code=$pkgRc")
+                    }
+                }
+
                 val cmd = buildList {
                     add(shimBin.absolutePath)
                     add("--overlay-lower"); add(rootfs.lowerDir.absolutePath)
@@ -184,6 +210,21 @@ class DesktopService : Service() {
                 runCatching { Thread.sleep(500) }
             }
         }
+    }
+
+    private fun runBlockingProcess(tag: String, cmd: List<String>): Int {
+        return runCatching {
+            val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+            val proc = pb.start()
+            synchronized(childProcs) { childProcs.add(proc) }
+            try {
+                proc.inputStream.bufferedReader().forEachLine { appendLog("[$tag] $it") }
+                proc.waitFor()
+            } finally {
+                synchronized(childProcs) { childProcs.remove(proc) }
+            }
+        }.onFailure { appendLog("[$tag] ERROR failed to spawn: ${it.message}") }
+            .getOrDefault(-1)
     }
 
     private fun spawn(tag: String, cmd: List<String>, trackExit: Boolean = false) {
