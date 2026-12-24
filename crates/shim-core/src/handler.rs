@@ -29,7 +29,6 @@ pub struct ShimState {
     pub trace_exec: bool,
     pub trace_syscalls: bool,
     pub trace_boot_remaining: u32,
-    pub traced_coreutils: bool,
     pub alt_stack_addr: usize,
     pub initialized: bool,
 }
@@ -46,7 +45,6 @@ impl ShimState {
             trace_exec: false,
             trace_syscalls: false,
             trace_boot_remaining: 0,
-            traced_coreutils: false,
             alt_stack_addr: 0,
             initialized: false,
         }
@@ -429,10 +427,6 @@ fn do_execve(
                 log_stderr(b" comm=");
                 log_stderr(state.vfs.comm());
                 log_stderr(b"\n");
-                if !state.traced_coreutils && path_buf[..path_len].ends_with(b"/ls") {
-                    state.traced_coreutils = true;
-                    state.trace_boot_remaining = 150;
-                }
             }
             unsafe {
                 // Rewrite ucontext so rt_sigreturn jumps directly into the loaded guest image.
@@ -461,23 +455,6 @@ fn do_execve(
             e
         }
     }
-}
-
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if haystack.len() < needle.len() {
-        return false;
-    }
-    let mut i = 0usize;
-    while i + needle.len() <= haystack.len() {
-        if crate::syscall::eq_bytes(&haystack[i..i + needle.len()], needle) {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 fn resolve_simple(
@@ -617,13 +594,6 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             match resolved {
                 Ok((ResolvedKind::ProcSelfExe, _, _)) => {
                     let exe = state.vfs.exe();
-                    if state.trace_exec || state.trace_syscalls || state.trace_boot_remaining > 0 {
-                        log_stderr(b"[ubuntushim readlink exe] ");
-                        log_stderr(&raw[..raw_len]);
-                        log_stderr(b" -> ");
-                        log_stderr(exe);
-                        log_stderr(b"\n");
-                    }
                     let n = exe.len().min(bufsiz);
                     if !buf.is_null() && n > 0 {
                         core::ptr::copy_nonoverlapping(exe.as_ptr(), buf, n);
@@ -634,33 +604,14 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                     let mut tmp = [0u8; PATH_MAX_LEN];
                     let n = sc4(SYS_READLINKAT, dirfd as usize, h1.as_ptr() as usize, tmp.as_mut_ptr() as usize, tmp.len());
                     if n < 0 {
-                        if state.trace_syscalls || state.trace_boot_remaining > 0 {
-                            let mut nbuf = [0u8; 20];
-                            log_stderr(b"[ubuntushim readlink dirfd] ");
-                            log_stderr(&raw[..raw_len]);
-                            log_stderr(b" -> err=");
-                            log_stderr(fmt_u64((-n) as u64, &mut nbuf));
-                            log_stderr(b"\n");
-                        }
                         n
                     } else {
                         let raw_res = &tmp[..n as usize];
-                        let rewrote = state.vfs.is_host_exe(raw_res);
-                        let res = if rewrote {
+                        let res = if state.vfs.is_host_exe(raw_res) {
                             state.vfs.exe()
                         } else {
                             state.vfs.strip_host_prefix(raw_res)
                         };
-                        if state.trace_syscalls
-                            || state.trace_boot_remaining > 0
-                            || (state.trace_exec && (rewrote || raw[..raw_len].ends_with(b"exe") || contains_subslice(raw_res, b"ubuntushim")))
-                        {
-                            log_stderr(b"[ubuntushim readlink dirfd] ");
-                            log_stderr(&raw[..raw_len]);
-                            log_stderr(b" -> ");
-                            log_stderr(res);
-                            log_stderr(b"\n");
-                        }
                         let out_n = res.len().min(bufsiz);
                         if !buf.is_null() && out_n > 0 {
                             core::ptr::copy_nonoverlapping(res.as_ptr(), buf, out_n);
@@ -672,35 +623,16 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                     let mut tmp = [0u8; PATH_MAX_LEN];
                     let n = sc4(SYS_READLINKAT, AT_FDCWD as usize, h1.as_ptr() as usize, tmp.as_mut_ptr() as usize, tmp.len());
                     if n < 0 {
-                        if state.trace_syscalls || state.trace_boot_remaining > 0 {
-                            let mut nbuf = [0u8; 20];
-                            log_stderr(b"[ubuntushim readlink host] ");
-                            log_stderr(&raw[..raw_len]);
-                            log_stderr(b" -> err=");
-                            log_stderr(fmt_u64((-n) as u64, &mut nbuf));
-                            log_stderr(b"\n");
-                        }
                         n
                     } else {
                         let raw_res = &tmp[..n as usize];
-                        let rewrote = state.vfs.is_host_exe(raw_res);
-                        let res = if rewrote {
+                        let res = if state.vfs.is_host_exe(raw_res) {
                             state.vfs.exe()
                         } else if starts_with(&h1[..hlen], b"/proc/") {
                             state.vfs.strip_host_prefix(raw_res)
                         } else {
                             raw_res
                         };
-                        if state.trace_syscalls
-                            || state.trace_boot_remaining > 0
-                            || (state.trace_exec && (rewrote || raw[..raw_len].ends_with(b"exe") || contains_subslice(raw_res, b"ubuntushim")))
-                        {
-                            log_stderr(b"[ubuntushim readlink host] ");
-                            log_stderr(&raw[..raw_len]);
-                            log_stderr(b" -> ");
-                            log_stderr(res);
-                            log_stderr(b"\n");
-                        }
                         let out_n = res.len().min(bufsiz);
                         if !buf.is_null() && out_n > 0 {
                             core::ptr::copy_nonoverlapping(res.as_ptr(), buf, out_n);
