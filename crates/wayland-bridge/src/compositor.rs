@@ -60,7 +60,7 @@ extern "C" {
     fn geteuid() -> u32;
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
     fn syscall(nr: usize, ...) -> isize;
-    fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+    fn write(fd: i32, buf: *const core::ffi::c_void, count: usize) -> isize;
 }
 
 #[derive(Clone, Debug)]
@@ -289,7 +289,11 @@ fn send_keyboard_keymap(stream: &mut UnixStream, keyboard_id: u32) -> io::Result
     }
     let fd = fd as RawFd;
     unsafe {
-        let _ = write(fd, MINIMAL_XKB_KEYMAP.as_ptr(), MINIMAL_XKB_KEYMAP.len());
+        let _ = write(
+            fd,
+            MINIMAL_XKB_KEYMAP.as_ptr() as *const core::ffi::c_void,
+            MINIMAL_XKB_KEYMAP.len(),
+        );
     }
     // wl_keyboard.keymap (opcode 0): format = XKB_V1 (1), fd (SCM_RIGHTS), size
     let mut ev = WlEvent::new(keyboard_id, 0);
