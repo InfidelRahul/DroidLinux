@@ -93,6 +93,7 @@ class DesktopService : Service() {
             val nativeDir = File(applicationInfo.nativeLibraryDir)
             val runDir = rootfs.runDir.absolutePath
             val powerMarker = File(rootfs.runDir, "power_action").apply { delete() }
+            val systemBusSock = File(rootfs.runDir, "system_bus_socket").apply { delete() }
 
             // 1. Start in-process Wayland compositor + AAudio + VA-API bridges
             val hostOk = runCatching {
@@ -111,31 +112,7 @@ class DesktopService : Service() {
                 spawn("gpu-host", listOf(gpuBin.absolutePath, "--run-dir", runDir))
             }
 
-            // 3. Launch logind-shim (attaches to system bus socket if present, else standalone)
-            val logindBin = File(nativeDir, "liblogindshim.so")
-            if (logindBin.exists()) {
-                val busSock = File(rootfs.lowerDir, "run/dbus/system_bus_socket")
-                val args = if (busSock.exists()) {
-                    listOf(
-                        logindBin.absolutePath,
-                        "--bus-socket", busSock.absolutePath,
-                        "--uid", "1000",
-                        "--user", "ubuntu",
-                        "--shutdown-file", powerMarker.absolutePath,
-                    )
-                } else {
-                    listOf(
-                        logindBin.absolutePath,
-                        "--listen", File(rootfs.runDir, "logind.sock").absolutePath,
-                        "--uid", "1000",
-                        "--user", "ubuntu",
-                        "--shutdown-file", powerMarker.absolutePath,
-                    )
-                }
-                spawn("logind-shim", args)
-            }
-
-            // 4. Launch Ubuntu guest inside ubuntushim with clean Linux env & exec trace
+            // 3. Launch Ubuntu guest inside ubuntushim with clean Linux env & exec trace
             val shimBin = File(nativeDir, "libubuntushim.so")
             val bashExists = File(rootfs.lowerDir, "bin/bash").exists() ||
                 File(rootfs.lowerDir, "usr/bin/bash").exists()
@@ -193,6 +170,49 @@ class DesktopService : Service() {
                 appendLog("[service] ERROR: missing libubuntushim.so (${shimBin.exists()}) or rootfs (${rootfs.isRootfsReady()})")
             }
 
+            // 4. Attach logind-shim once guest dbus-daemon creates files/run/system_bus_socket
+            // (passing --auth-uid 1000 so SASL EXTERNAL matches ubuntushim's virtual SO_PEERCRED).
+            val logindBin = File(nativeDir, "liblogindshim.so")
+            if (logindBin.exists()) {
+                Thread({
+                    var attempts = 0
+                    while (running && attempts < 200) {
+                        if (systemBusSock.exists()) {
+                            runCatching { Thread.sleep(100) }
+                            if (!running) return@Thread
+                            appendLog("[service] Attaching logind-shim to ${systemBusSock.absolutePath}")
+                            spawn(
+                                "logind-shim",
+                                listOf(
+                                    logindBin.absolutePath,
+                                    "--bus-socket", systemBusSock.absolutePath,
+                                    "--uid", "1000",
+                                    "--auth-uid", "1000",
+                                    "--user", "ubuntu",
+                                    "--shutdown-file", powerMarker.absolutePath,
+                                ),
+                            )
+                            return@Thread
+                        }
+                        attempts++
+                        runCatching { Thread.sleep(100) }
+                    }
+                    if (running) {
+                        appendLog("[service] WARNING: system_bus_socket not found after 20s; starting logind-shim standalone")
+                        spawn(
+                            "logind-shim",
+                            listOf(
+                                logindBin.absolutePath,
+                                "--listen", File(rootfs.runDir, "logind.sock").absolutePath,
+                                "--uid", "1000",
+                                "--user", "ubuntu",
+                                "--shutdown-file", powerMarker.absolutePath,
+                            ),
+                        )
+                    }
+                }, "logind-watcher").start()
+            }
+
             val nm = getSystemService(NotificationManager::class.java)
             nm.notify(
                 NOTIFICATION_ID,
@@ -244,6 +264,7 @@ class DesktopService : Service() {
     }
 
     private fun spawn(tag: String, cmd: List<String>, trackExit: Boolean = false) {
+        if (!running) return
         runCatching {
             val pb = ProcessBuilder(cmd).redirectErrorStream(true)
             pb.environment()["WAYLAND_DISPLAY"] = "/run/android-bridge/wayland-0"
@@ -270,6 +291,7 @@ class DesktopService : Service() {
             childProcs.forEach { runCatching { it.destroy() } }
             childProcs.clear()
         }
+        runCatching { File(rootfs.runDir, "system_bus_socket").delete() }
         runCatching { NativeBridge.nativeStopHost() }
     }
 
