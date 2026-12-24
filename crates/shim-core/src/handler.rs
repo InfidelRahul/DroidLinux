@@ -119,6 +119,27 @@ pub unsafe fn activate_runtime(trap_sysv_ipc: bool) -> Result<usize, isize> {
     Ok(insns)
 }
 
+/// Merge a `fakeroot-shm` mode with the real kernel mode without corrupting file types
+/// (e.g. a chown() entry or recycled inode must never turn S_IFDIR/S_IFLNK into S_IFREG).
+#[inline]
+fn merge_mode(real_mode: u32, fake_mode: u32) -> u32 {
+    if fake_mode == 0 {
+        return real_mode;
+    }
+    let real_type = real_mode & S_IFMT;
+    let fake_type = fake_mode & S_IFMT;
+    if real_type == fake_type {
+        return real_type | (fake_mode & 0o7777);
+    }
+    if real_type == S_IFREG
+        && matches!(fake_type, S_IFIFO | S_IFCHR | S_IFBLK | S_IFSOCK)
+    {
+        return fake_type | (fake_mode & 0o7777);
+    }
+    // Type mismatch (stale chown 0o100644 or recycled inode): keep real kernel mode & +x bits.
+    real_mode
+}
+
 /// Patch `struct stat` fields using optional `fakeroot-shm` metadata hook.
 #[inline]
 fn patch_stat(st: &mut Stat, state: &ShimState) {
@@ -130,7 +151,7 @@ fn patch_stat(st: &mut Stat, state: &ShimState) {
         if hook(st.st_dev, st.st_ino, &mut uid, &mut gid, &mut mode, &mut rdev) == 0 {
             st.st_uid = uid;
             st.st_gid = gid;
-            st.st_mode = mode;
+            st.st_mode = merge_mode(st.st_mode, mode);
             st.st_rdev = rdev;
             return;
         }
@@ -150,7 +171,8 @@ unsafe fn patch_statx(ptr: usize, state: &ShimState) {
     let base = ptr as *mut u8;
     let mut uid = if state.creds.euid == 0 { 0 } else { state.creds.euid };
     let mut gid = if state.creds.egid == 0 { 0 } else { state.creds.egid };
-    let mut mode = core::ptr::read_unaligned(base.add(28) as *const u16) as u32;
+    let real_mode = core::ptr::read_unaligned(base.add(28) as *const u16) as u32;
+    let mut mode = real_mode;
     let mut rdev = 0u64;
     if let Some(hook) = state.stat_hook {
         let ino = core::ptr::read_unaligned(base.add(32) as *const u64);
@@ -162,7 +184,7 @@ unsafe fn patch_statx(ptr: usize, state: &ShimState) {
         if hook(dev, ino, &mut h_uid, &mut h_gid, &mut mode, &mut rdev) == 0 {
             uid = h_uid;
             gid = h_gid;
-            core::ptr::write_unaligned(base.add(28) as *mut u16, mode as u16);
+            core::ptr::write_unaligned(base.add(28) as *mut u16, merge_mode(real_mode, mode) as u16);
         }
     }
     core::ptr::write_unaligned(base.add(20) as *mut u32, uid);
@@ -475,6 +497,105 @@ fn do_execve(
     }
 }
 
+unsafe fn link_copy_fallback(
+    d1: i32,
+    h1: &[u8; PATH_MAX_LEN],
+    empty_src: bool,
+    d2: i32,
+    h2: &[u8; PATH_MAX_LEN],
+) -> isize {
+    let mut st = Stat::default();
+    let src_rc = if empty_src {
+        sc2(SYS_FSTAT, d1 as usize, &mut st as *mut Stat as usize)
+    } else {
+        sc4(SYS_NEWFSTATAT, d1 as usize, h1.as_ptr() as usize, &mut st as *mut Stat as usize, AT_SYMLINK_NOFOLLOW)
+    };
+    if src_rc < 0 {
+        return src_rc;
+    }
+    let ftype = st.st_mode & S_IFMT;
+    if ftype == S_IFDIR {
+        return -EPERM;
+    }
+    if ftype == S_IFLNK && !empty_src {
+        let mut target = [0u8; PATH_MAX_LEN];
+        let rl = sc4(SYS_READLINKAT, d1 as usize, h1.as_ptr() as usize, target.as_mut_ptr() as usize, target.len() - 1);
+        if rl < 0 {
+            return rl;
+        }
+        target[rl as usize] = 0;
+        return sc3(SYS_SYMLINKAT, target.as_ptr() as usize, d2 as usize, h2.as_ptr() as usize);
+    }
+    if ftype != S_IFREG {
+        return -EPERM;
+    }
+    let src_fd = if empty_src {
+        let mut fdp = [0u8; 64];
+        let mut nbuf = [0u8; 20];
+        let ds = fmt_u64(d1 as u64, &mut nbuf);
+        let prefix = b"/proc/self/fd/";
+        fdp[..prefix.len()].copy_from_slice(prefix);
+        fdp[prefix.len()..prefix.len() + ds.len()].copy_from_slice(ds);
+        fdp[prefix.len() + ds.len()] = 0;
+        sc4(SYS_OPENAT, AT_FDCWD as usize, fdp.as_ptr() as usize, O_RDONLY | O_CLOEXEC, 0)
+    } else {
+        sc4(SYS_OPENAT, d1 as usize, h1.as_ptr() as usize, O_RDONLY | O_CLOEXEC, 0)
+    };
+    if src_fd < 0 {
+        return src_fd;
+    }
+    let mode = (st.st_mode & 0o0777) | 0o600;
+    let dst_fd = sc4(
+        SYS_OPENAT,
+        d2 as usize,
+        h2.as_ptr() as usize,
+        O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC,
+        mode as usize,
+    );
+    if dst_fd < 0 {
+        let _ = sc1(SYS_CLOSE, src_fd as usize);
+        return dst_fd;
+    }
+    let mut buf = [0u8; 4096];
+    let mut err: isize = 0;
+    loop {
+        let n = sc3(SYS_READ, src_fd as usize, buf.as_mut_ptr() as usize, buf.len());
+        if n < 0 {
+            if n == -EINTR {
+                continue;
+            }
+            err = n;
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        let mut off = 0usize;
+        while off < n as usize {
+            let w = sc3(SYS_WRITE, dst_fd as usize, buf.as_ptr().add(off) as usize, n as usize - off);
+            if w < 0 {
+                if w == -EINTR {
+                    continue;
+                }
+                err = w;
+                break;
+            }
+            off += w as usize;
+        }
+        if err < 0 {
+            break;
+        }
+    }
+    let _ = sc1(SYS_CLOSE, src_fd as usize);
+    let _ = sc1(SYS_CLOSE, dst_fd as usize);
+    if err < 0 {
+        let _ = sc3(SYS_UNLINKAT, d2 as usize, h2.as_ptr() as usize, 0);
+        return err;
+    }
+    let _ = sc4(SYS_FCHMODAT, d2 as usize, h2.as_ptr() as usize, (st.st_mode & 0o0777) as usize, 0);
+    0
+}
+
 fn resolve_simple(
     state: &ShimState,
     dirfd: i32,
@@ -672,7 +793,17 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                         let _ = state.vfs.ensure_upper_dir(parent);
                         state.vfs.clear_whiteout(&g1[..glen]);
                     }
-                    sc3(SYS_MKDIRAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2])
+                    let rc = sc3(SYS_MKDIRAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2]);
+                    if rc == 0 {
+                        if let Some(set_hook) = state.set_hook {
+                            let mut st = Stat::default();
+                            if sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, h1.as_ptr() as usize, &mut st as *mut Stat as usize, AT_SYMLINK_NOFOLLOW) == 0 {
+                                // Overwrite any stale recycled-inode fakeroot entry with S_IFDIR.
+                                set_hook(st.st_dev, st.st_ino, state.creds.euid, state.creds.egid, st.st_mode, 0, 0b0111);
+                            }
+                        }
+                    }
+                    rc
                 }
                 Ok(_) => -EEXIST,
                 Err(e) => e,
@@ -722,13 +853,31 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             }
         }
         SYS_LINKAT => {
-            let r1 = resolve_simple(state, a[0] as i32, a[1] as *const u8, (a[4] & AT_SYMLINK_FOLLOW) != 0, false, &mut h1, &mut g1);
+            let lflags = a[4];
+            let r1 = if (lflags & AT_EMPTY_PATH) != 0 {
+                h1[0] = 0;
+                Ok((ResolvedKind::RelativeDirFd, 0, 0))
+            } else {
+                resolve_simple(state, a[0] as i32, a[1] as *const u8, (lflags & AT_SYMLINK_FOLLOW) != 0, false, &mut h1, &mut g1)
+            };
             let r2 = resolve_simple(state, a[2] as i32, a[3] as *const u8, false, true, &mut h2, &mut g2);
             match (r1, r2) {
-                (Ok((k1, _, _)), Ok((k2, _, _))) => {
+                (Ok((k1, _, _)), Ok((k2, _, gl2))) => {
                     let d1 = if k1 == ResolvedKind::RelativeDirFd { a[0] } else { AT_FDCWD as usize };
                     let d2 = if k2 == ResolvedKind::RelativeDirFd { a[2] } else { AT_FDCWD as usize };
-                    sc5(SYS_LINKAT, d1, h1.as_ptr() as usize, d2, h2.as_ptr() as usize, a[4])
+                    if state.vfs.overlay_active && k2 == ResolvedKind::HostPath {
+                        let (parent, _) = crate::vfs::split_parent_base(&g2[..gl2]);
+                        let _ = state.vfs.ensure_upper_dir(parent);
+                        state.vfs.clear_whiteout(&g2[..gl2]);
+                    }
+                    let rc = sc5(SYS_LINKAT, d1, h1.as_ptr() as usize, d2, h2.as_ptr() as usize, lflags);
+                    // Android SELinux blocks hardlinks (`linkat`) with -EACCES/-EPERM; fall back
+                    // to copying the file (or recreating symlink) so dpkg status-old & .deb hardlinks work.
+                    if rc == -EACCES || rc == -EPERM || rc == -EXDEV {
+                        link_copy_fallback(d1 as i32, &h1, (lflags & AT_EMPTY_PATH) != 0, d2 as i32, &h2)
+                    } else {
+                        rc
+                    }
                 }
                 (Err(e), _) | (_, Err(e)) => e,
             }
