@@ -199,7 +199,23 @@ class DesktopService : Service() {
                 buildNotification(if (seamless) "Ubuntu Seamless Mode running" else "Ubuntu GNOME Desktop running"),
             )
 
+            var loggedClient = false
+            var loggedFrame = false
             while (running) {
+                if (!loggedClient) {
+                    val c = runCatching { NativeBridge.nativeGetClientCount() }.getOrDefault(0L)
+                    if (c > 0L) {
+                        loggedClient = true
+                        appendLog("[service] Wayland client connected (clients=$c)")
+                    }
+                }
+                if (!loggedFrame) {
+                    val f = runCatching { NativeBridge.nativeGetFrameCount() }.getOrDefault(0L)
+                    if (f > 0L) {
+                        loggedFrame = true
+                        appendLog("[service] First Wayland frame committed (frames=$f)")
+                    }
+                }
                 if (powerMarker.exists()) {
                     val action = powerMarker.readText().trim()
                     appendLog("[service] Power action from logind-shim: $action")
