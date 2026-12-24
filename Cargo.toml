@@ -8,6 +8,7 @@ resolver = "2"
 #   Phase 4: crates/gpu-host, crates/preload-fastpath
 members = [
     "crates/host-probe",
+    "crates/shim-core",
 ]
 
 [workspace.package]

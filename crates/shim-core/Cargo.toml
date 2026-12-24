@@ -1,0 +1,15 @@
+[package]
+name = "shim-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "#![no_std] seccomp-BPF + SIGSYS runtime, VFS path walker, and arm64 ELF64 loader for DroidLinux"
+
+[lib]
+name = "shim_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ubuntushim"
+path = "src/main.rs"
