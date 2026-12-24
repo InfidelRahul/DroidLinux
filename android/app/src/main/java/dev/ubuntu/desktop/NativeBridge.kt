@@ -42,4 +42,14 @@ object NativeBridge {
     external fun nativeCommitText(text: String)
 
     external fun nativeResetOverlay(upperDir: String): Boolean
+
+    /**
+     * Pure-Rust in-process extractor for `.tar`, `.tar.gz`, and `.tar.xz`.
+     * Returns `""` on success, or a descriptive error message on failure.
+     */
+    external fun nativeExtractRootfs(
+        archivePath: String,
+        destDir: String,
+        progressPath: String,
+    ): String
 }

@@ -3,10 +3,9 @@ package dev.ubuntu.desktop
 import android.content.Context
 import android.net.Uri
 import android.system.Os
-import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.util.zip.GZIPInputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Manages DroidLinux app-private directories:
@@ -39,7 +38,12 @@ class RootfsManager(private val context: Context) {
         runCatching { Os.chmod(xdg.absolutePath, 0x1c0) }    // 0700
     }
 
-    fun isRootfsReady(): Boolean = File(lowerDir, "bin/bash").exists() || File(lowerDir, "usr/bin/bash").exists()
+    fun isRootfsReady(): Boolean = listOf(
+        File(lowerDir, "bin/bash"),
+        File(lowerDir, "usr/bin/bash"),
+        File(lowerDir, "bin/sh"),
+        File(lowerDir, "usr/bin/sh"),
+    ).any { it.exists() }
 
     fun savedAndroidFolderUri(): String? = prefs.getString(KEY_SAF_URI, null)
 
@@ -64,137 +68,117 @@ class RootfsManager(private val context: Context) {
     }
 
     /**
-     * Stream-extract a user-supplied Ubuntu 26.04.1 LTS tarball (`.tar` or `.tar.gz`).
-     * For `.tar.xz`/`.tar.zst`, invokes bundled system `tar` if available.
-     * Guards against `..` zip-slip traversal outside `lowerDir`.
+     * Stream-extract a user-supplied Ubuntu 26.04.1 LTS archive (`.tar`, `.tar.gz`, `.tar.xz`)
+     * completely in-process inside `libdesktop_host.so` (pure Rust `lzma-rust2`/`flate2`/`tar`),
+     * avoiding Android's `tar: exec xz: Permission denied` SELinux restriction.
      */
-    fun importRootfsTarball(uri: Uri, onProgress: (String) -> Unit): Result<Unit> = runCatching {
+    fun importRootfsTarball(
+        uri: Uri,
+        onStatus: (String) -> Unit,
+        onProgress: (String) -> Unit,
+    ): Result<Unit> = runCatching {
         ensureRuntimeDirs()
-        val rawName = uri.lastPathSegment?.lowercase().orEmpty()
-        val tmpArchive = File(context.cacheDir, "import-rootfs.tar.tmp")
-        onProgress("Copying tarball to staging cache...")
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(tmpArchive).use { output -> input.copyTo(output, bufferSize = 64 * 1024) }
-        } ?: error("Cannot open selected URI")
+        // Stage inside filesDir rather than cacheDir to avoid small ROM cache quotas.
+        val stagedArchive = File(baseDir, "import-rootfs.archive.tmp")
+        val progressFile = File(runDir, "extract_progress.txt").apply { delete() }
 
         try {
-            val destPath = lowerDir.canonicalPath
-            if (rawName.endsWith(".xz") || rawName.endsWith(".zst") || rawName.endsWith(".gz") || rawName.endsWith(".tar")) {
-                onProgress("Extracting rootfs into ${lowerDir.name}/...")
-                val pb = ProcessBuilder("tar", "--no-same-owner", "-xf", tmpArchive.absolutePath, "-C", destPath)
-                    .redirectErrorStream(true)
-                val proc = pb.start()
-                val log = proc.inputStream.bufferedReader().readText()
-                val exit = proc.waitFor()
-                if (exit != 0) {
-                    // Fallback pure-JVM extractor for `.tar.gz` / `.tar` when toybox tar lacks format flags.
-                    if (rawName.endsWith(".gz") || rawName.endsWith(".tar")) {
-                        extractSimpleTar(tmpArchive, lowerDir, rawName.endsWith(".gz"))
-                    } else {
-                        error("tar extraction failed (exit=$exit): $log")
+            onStatus("Copying archive…")
+            var copiedBytes = 0L
+            var lastUiMs = 0L
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(stagedArchive).use { output ->
+                    val buf = ByteArray(128 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                        copiedBytes += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastUiMs > 200L) {
+                            lastUiMs = now
+                            onProgress("Copied ${copiedBytes / (1024 * 1024)} MB")
+                        }
                     }
                 }
-            } else {
-                extractSimpleTar(tmpArchive, lowerDir, isGzip = false)
+            } ?: error("Cannot open selected archive")
+
+            onStatus("Extracting rootfs…")
+            val polling = AtomicBoolean(true)
+            val poller = Thread {
+                while (polling.get()) {
+                    if (progressFile.exists()) {
+                        val raw = runCatching { progressFile.readText().trim() }.getOrDefault("")
+                        val parts = raw.split('|')
+                        if (parts.size == 2) {
+                            onProgress("${parts[0]} files · ${parts[1]} MB")
+                        }
+                    }
+                    runCatching { Thread.sleep(250L) }
+                }
+            }.apply { start() }
+
+            val errMsg = try {
+                NativeBridge.nativeExtractRootfs(
+                    stagedArchive.absolutePath,
+                    lowerDir.absolutePath,
+                    progressFile.absolutePath,
+                )
+            } finally {
+                polling.set(false)
+                poller.join(1000L)
             }
-            onProgress("Import complete.")
+
+            if (errMsg.isNotEmpty()) {
+                error(errMsg)
+            }
+
+            onStatus("Configuring guest environment…")
+            applyMinimalGuestPrep()
+            onProgress("Done")
         } finally {
-            tmpArchive.delete()
+            stagedArchive.delete()
+            progressFile.delete()
         }
     }
 
-    private fun extractSimpleTar(archive: File, destDir: File, isGzip: Boolean) {
-        val destCanonical = destDir.canonicalFile
-        val baseIn = BufferedInputStream(archive.inputStream(), 64 * 1024)
-        val stream = if (isGzip) GZIPInputStream(baseIn) else baseIn
-        val header = ByteArray(512)
-        val copyBuf = ByteArray(32 * 1024)
+    /** Ensures required DroidLinux runtime dirs, DNS fallback, nosnap pin, and GNOME launcher exist. */
+    private fun applyMinimalGuestPrep() {
+        listOf(
+            "proc",
+            "sys",
+            "dev/shm",
+            "run/dbus",
+            "run/android-bridge",
+            "run/user/1000",
+            "tmp",
+            "home/ubuntu/Android",
+            "etc/apt/preferences.d",
+            "usr/local/bin",
+        ).forEach { File(lowerDir, it).mkdirs() }
 
-        stream.use { input ->
-            while (true) {
-                val read = readFully(input, header)
-                if (read < 512 || header.all { it == 0.toByte() }) break
-
-                val name = parseTarString(header, 0, 100)
-                val prefix = parseTarString(header, 345, 155)
-                val fullName = if (prefix.isNotEmpty()) "$prefix/$name" else name
-                val size = parseTarOctal(header, 124, 12)
-                val typeFlag = header[156].toInt().toChar()
-
-                if (fullName.isNotEmpty()) {
-                    val outFile = File(destCanonical, fullName).canonicalFile
-                    if (!outFile.path.startsWith(destCanonical.path)) {
-                        error("Blocked tar path traversal: $fullName")
-                    }
-                    when (typeFlag) {
-                        '5' -> outFile.mkdirs()
-                        '2' -> {
-                            val linkTarget = parseTarString(header, 157, 100)
-                            outFile.parentFile?.mkdirs()
-                            outFile.delete()
-                            runCatching { Os.symlink(linkTarget, outFile.path) }
-                        }
-                        '0', '\u0000' -> {
-                            outFile.parentFile?.mkdirs()
-                            FileOutputStream(outFile).use { fos ->
-                                var remaining = size
-                                while (remaining > 0) {
-                                    val chunk = minOf(remaining, copyBuf.size.toLong()).toInt()
-                                    val n = input.read(copyBuf, 0, chunk)
-                                    if (n <= 0) break
-                                    fos.write(copyBuf, 0, n)
-                                    remaining -= n
-                                }
-                            }
-                            val mode = parseTarOctal(header, 100, 8).toInt() and 0x1ff
-                            runCatching { Os.chmod(outFile.path, mode) }
-                            skipPadding(input, size)
-                            continue
-                        }
-                        else -> {}
-                    }
-                }
-                skipBytes(input, size)
-                skipPadding(input, size)
-            }
+        val nosnap = File(lowerDir, "etc/apt/preferences.d/nosnap.pref")
+        if (!nosnap.exists()) {
+            nosnap.writeText("Package: snapd\nPin: release a=*\nPin-Priority: -10\n")
         }
-    }
-
-    private fun readFully(input: java.io.InputStream, buf: ByteArray): Int {
-        var total = 0
-        while (total < buf.size) {
-            val n = input.read(buf, total, buf.size - total)
-            if (n < 0) break
-            total += n
+        val resolv = File(lowerDir, "etc/resolv.conf")
+        if (!resolv.exists()) {
+            resolv.writeText("# Generated by DroidLinux\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n")
         }
-        return total
-    }
-
-    private fun skipBytes(input: java.io.InputStream, count: Long) {
-        var rem = count
-        val sink = ByteArray(4096)
-        while (rem > 0) {
-            val n = input.read(sink, 0, minOf(rem, sink.size.toLong()).toInt())
-            if (n <= 0) break
-            rem -= n
+        val launcher = File(lowerDir, "usr/local/bin/droidlinux-gnome-session")
+        if (!launcher.exists()) {
+            launcher.writeText(
+                "#!/usr/bin/env bash\n" +
+                    "set -euo pipefail\n" +
+                    "export XDG_RUNTIME_DIR=\"\${XDG_RUNTIME_DIR:-/run/user/1000}\"\n" +
+                    "export WAYLAND_DISPLAY=\"\${WAYLAND_DISPLAY:-/run/android-bridge/wayland-0}\"\n" +
+                    "export DBUS_SYSTEM_BUS_ADDRESS=\"\${DBUS_SYSTEM_BUS_ADDRESS:-unix:path=/run/dbus/system_bus_socket}\"\n" +
+                    "mkdir -p \"\$XDG_RUNTIME_DIR\"\n" +
+                    "chmod 0700 \"\$XDG_RUNTIME_DIR\"\n" +
+                    "exec dbus-run-session -- gnome-shell --nested --wayland\n",
+            )
+            runCatching { Os.chmod(launcher.absolutePath, 0x1ed) } // 0755
         }
-    }
-
-    private fun skipPadding(input: java.io.InputStream, size: Long) {
-        val rem = (512 - (size % 512)) % 512
-        if (rem > 0) skipBytes(input, rem)
-    }
-
-    private fun parseTarString(buf: ByteArray, offset: Int, len: Int): String {
-        var end = offset
-        while (end < offset + len && buf[end] != 0.toByte()) end++
-        return String(buf, offset, end - offset, Charsets.UTF_8)
-    }
-
-    private fun parseTarOctal(buf: ByteArray, offset: Int, len: Int): Long {
-        val s = parseTarString(buf, offset, len).trim()
-        if (s.isEmpty()) return 0L
-        return s.toLongOrNull(8) ?: 0L
     }
 
     companion object {
