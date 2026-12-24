@@ -30,5 +30,11 @@ codegen-units = 1
 panic = "abort"
 strip = false # Keep symbol addresses available during Phase 0/1 debugging
 
+[profile.release.package.lzma-rust2]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
 [profile.dev]
 panic = "abort"

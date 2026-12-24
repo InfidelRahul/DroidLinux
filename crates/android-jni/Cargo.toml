@@ -13,3 +13,6 @@ path = "src/lib.rs"
 
 [dependencies]
 wayland-bridge = { path = "../wayland-bridge" }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "xz"] }
+tar = { version = "0.4.47", default-features = false }

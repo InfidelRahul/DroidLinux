@@ -5,7 +5,9 @@
 //! - Bridges pointer, keyboard, touch, clipboard, IME text, external output mode,
 //!   and fast OverlayFS profile resets.
 
-use std::ffi::{c_void, CStr};
+mod rootfs_extract;
+
+use std::ffi::{c_void, CStr, CString};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -25,6 +27,7 @@ pub type JDouble = f64;
 
 const JNI_GET_STRING_UTF_CHARS: usize = 169;
 const JNI_RELEASE_STRING_UTF_CHARS: usize = 170;
+const JNI_NEW_STRING_UTF: usize = 167;
 const RTLD_LAZY: i32 = 1;
 const WINDOW_FORMAT_RGBA_8888: i32 = 1;
 
@@ -233,6 +236,17 @@ unsafe fn jstring_to_string(env: JNIEnv, s: JString) -> String {
     let res = CStr::from_ptr(ptr as *const _).to_string_lossy().into_owned();
     rel_utf(env, s, ptr);
     res
+}
+
+unsafe fn string_to_jstring(env: JNIEnv, s: &str) -> JString {
+    if env.is_null() {
+        return core::ptr::null_mut();
+    }
+    let table = *env;
+    let new_utf: extern "C" fn(JNIEnv, *const i8) -> JString =
+        core::mem::transmute(*table.add(JNI_NEW_STRING_UTF));
+    let cs = CString::new(s).unwrap_or_else(|_| CString::new("error").unwrap());
+    new_utf(env, cs.as_ptr() as *const i8)
 }
 
 fn push_input(ev: InputEvent) {
@@ -462,4 +476,33 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeResetOverlay
         });
     }
     1
+}
+
+/// Pure-Rust in-process rootfs archive extractor (`.tar`, `.tar.gz`, `.tar.xz`).
+/// Returns `""` on success, or an error message on failure. Avoids toybox `tar`
+/// calling `execvp("xz")` which Android `untrusted_app_34` SELinux denies.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeExtractRootfs(
+    env: JNIEnv,
+    _cls: JObject,
+    archive_path_j: JString,
+    dest_dir_j: JString,
+    progress_path_j: JString,
+) -> JString {
+    let archive_path = jstring_to_string(env, archive_path_j);
+    let dest_dir = jstring_to_string(env, dest_dir_j);
+    let progress_path = jstring_to_string(env, progress_path_j);
+    let progress = if progress_path.is_empty() {
+        None
+    } else {
+        Some(Path::new(progress_path.as_str()))
+    };
+    match rootfs_extract::extract_rootfs_archive(
+        Path::new(&archive_path),
+        Path::new(&dest_dir),
+        progress,
+    ) {
+        Ok(_) => string_to_jstring(env, ""),
+        Err(err) => string_to_jstring(env, &err),
+    }
 }
