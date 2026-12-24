@@ -43,6 +43,7 @@ class RootfsManager(private val context: Context) {
         // Ensure OverlayFS upper dirs exist for DNS sync and apt/dpkg operations.
         listOf(
             "etc",
+            "var/log/apt",
             "var/lib/apt/lists/partial",
             "var/cache/apt/archives/partial",
             "var/lib/dpkg/updates",

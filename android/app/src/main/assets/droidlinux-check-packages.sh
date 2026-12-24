@@ -204,7 +204,7 @@ if [[ "${EUID:-1000}" -ne 0 ]]; then
 fi
 
 echo "[packages] Preparing apt/dpkg directories and DNS..."
-mkdir -p /tmp /var/lib/apt/lists/partial /var/cache/apt/archives/partial /var/lib/dpkg/updates /var/lib/dpkg/triggers
+mkdir -p /tmp /var/log/apt /var/lib/apt/lists/partial /var/cache/apt/archives/partial /var/lib/dpkg/updates /var/lib/dpkg/triggers
 chmod 1777 /tmp 2>/dev/null || true
 if [[ ! -s /etc/resolv.conf ]]; then
     rm -f /etc/resolv.conf
@@ -233,7 +233,7 @@ enable_universe_if_needed() {
     return 1
 }
 
-APT_OPTS=(-o APT::Sandbox::User=root -o Acquire::Retries=3)
+APT_OPTS=(-o APT::Sandbox::User=root -o Acquire::Retries=3 -o Dpkg::Use-Pty=0)
 echo "[packages] Updating apt package index..."
 "${APT_PREFIX[@]}" env DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" update
 if enable_universe_if_needed; then
