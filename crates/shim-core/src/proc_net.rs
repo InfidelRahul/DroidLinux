@@ -290,6 +290,47 @@ tmpfs /run/android-bridge tmpfs rw,nosuid,nodev,mode=0700 0 0\n";
     fd
 }
 
+/// Create a synthetic `/proc/self/cmdline` `memfd` containing the guest's NUL-separated `argv`.
+pub fn open_synthetic_proc_cmdline(vfs: &VfsState) -> isize {
+    let fd = unsafe {
+        sc2(
+            SYS_MEMFD_CREATE,
+            b"proc-cmdline\0".as_ptr() as usize,
+            MFD_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return fd;
+    }
+    let body = vfs.cmdline();
+    if !body.is_empty() {
+        let _ = unsafe { sc3(SYS_WRITE, fd as usize, body.as_ptr() as usize, body.len()) };
+    }
+    let _ = unsafe { sc3(SYS_LSEEK, fd as usize, 0, SEEK_SET) };
+    fd
+}
+
+/// Create a synthetic `/proc/self/comm` `memfd` containing the guest basename + newline.
+pub fn open_synthetic_proc_comm(vfs: &VfsState) -> isize {
+    let fd = unsafe {
+        sc2(
+            SYS_MEMFD_CREATE,
+            b"proc-comm\0".as_ptr() as usize,
+            MFD_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return fd;
+    }
+    let body = vfs.comm();
+    if !body.is_empty() {
+        let _ = unsafe { sc3(SYS_WRITE, fd as usize, body.as_ptr() as usize, body.len()) };
+    }
+    let _ = unsafe { sc3(SYS_WRITE, fd as usize, b"\n".as_ptr() as usize, 1) };
+    let _ = unsafe { sc3(SYS_LSEEK, fd as usize, 0, SEEK_SET) };
+    fd
+}
+
 /// Sync Android DNS servers into `<rootfs>/etc/resolv.conf` if writable (best effort).
 pub fn sync_dns_resolv_conf(vfs: &VfsState, nameservers: &[u8]) {
     let mut host = [0u8; PATH_MAX_LEN];
@@ -380,11 +421,16 @@ pub unsafe fn maybe_rewrite_unix_sockaddr(
     }
     let mut host = [0u8; PATH_MAX_LEN];
     let mut guest = [0u8; PATH_MAX_LEN];
-    let (kind, hlen, _) = vfs
+    let (kind, hlen, glen) = vfs
         .resolve(AT_FDCWD, &path_slice[..len], true, true, &mut host, &mut guest)
         .ok()?;
     if kind != ResolvedKind::HostPath || hlen >= 108 {
         return None;
+    }
+    // Ensure OverlayFS upper parent directory exists before AF_UNIX bind (e.g. /tmp/dbus-*).
+    if vfs.overlay_active {
+        let (parent, _) = crate::vfs::split_parent_base(&guest[..glen]);
+        let _ = vfs.ensure_upper_dir(parent);
     }
     out_buf[0] = family.to_ne_bytes()[0];
     out_buf[1] = family.to_ne_bytes()[1];

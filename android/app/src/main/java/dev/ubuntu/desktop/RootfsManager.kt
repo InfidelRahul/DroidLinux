@@ -34,9 +34,12 @@ class RootfsManager(private val context: Context) {
         val xdg = File(runDir, "user-1000")
         xdg.mkdirs()
         lowerDir.mkdirs()
-        activeUpperDir().mkdirs()
+        val upper = activeUpperDir()
+        upper.mkdirs()
+        val upperTmp = File(upper, "tmp").apply { mkdirs() }
         runCatching { Os.chmod(runDir.absolutePath, 0x1c0) } // 0700
         runCatching { Os.chmod(xdg.absolutePath, 0x1c0) }    // 0700
+        runCatching { Os.chmod(upperTmp.absolutePath, 0x3ff) } // 1777
     }
 
     fun isRootfsReady(): Boolean = hasShellIn(lowerDir)
