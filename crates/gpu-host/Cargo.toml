@@ -1,0 +1,11 @@
+[package]
+name = "gpu-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Phase 4 Vulkan proxy (Venus/PanVK) and GPU backend selector for DroidLinux"
+
+[[bin]]
+name = "gpu-host"
+path = "src/main.rs"

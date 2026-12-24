@@ -13,6 +13,7 @@ members = [
     "crates/logind-shim",
     "crates/wayland-bridge",
     "crates/android-jni",
+    "crates/gpu-host",
 ]
 
 [workspace.package]
