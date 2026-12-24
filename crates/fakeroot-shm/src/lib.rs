@@ -249,7 +249,9 @@ impl SharedArena {
                 e.ino = ino;
                 e.uid = if (mask & MASK_UID) != 0 { uid } else { self.default_uid };
                 e.gid = if (mask & MASK_GID) != 0 { gid } else { self.default_gid };
-                e.mode = if (mask & MASK_MODE) != 0 { mode } else { 0o100644 };
+                // Leave mode as 0 when MASK_MODE is unset so chown() never overwrites
+                // a directory or symlink's real kernel S_IFMT with S_IFREG (0o100644).
+                e.mode = if (mask & MASK_MODE) != 0 { mode } else { 0 };
                 e.rdev = if (mask & MASK_RDEV) != 0 { rdev } else { 0 };
                 self.count = self.count.saturating_add(1);
                 ok = true;
