@@ -94,6 +94,7 @@ class DesktopService : Service() {
             val runDir = rootfs.runDir.absolutePath
             val powerMarker = File(rootfs.runDir, "power_action").apply { delete() }
             val systemBusSock = File(rootfs.runDir, "system_bus_socket").apply { delete() }
+            val waylandTrace = File(rootfs.runDir, "wayland.log").apply { delete() }
 
             // 1. Start in-process Wayland compositor + AAudio + VA-API bridges
             val hostOk = runCatching {
@@ -221,7 +222,15 @@ class DesktopService : Service() {
 
             var loggedClient = false
             var loggedFrame = false
+            var waylandLinesSeen = 0
             while (running) {
+                if (waylandTrace.exists()) {
+                    val wlLines = runCatching { waylandTrace.readLines() }.getOrDefault(emptyList())
+                    if (wlLines.size > waylandLinesSeen) {
+                        wlLines.drop(waylandLinesSeen).forEach { appendLog("[wayland] $it") }
+                        waylandLinesSeen = wlLines.size
+                    }
+                }
                 if (!loggedClient) {
                     val c = runCatching { NativeBridge.nativeGetClientCount() }.getOrDefault(0L)
                     if (c > 0L) {
