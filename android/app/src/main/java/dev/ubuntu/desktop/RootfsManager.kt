@@ -218,12 +218,12 @@ export GSK_RENDERER=cairo
 export MUTTER_DEBUG_DUMMY_MODE_SPECS="${'$'}{MUTTER_DEBUG_DUMMY_MODE_SPECS:-1280x720}"
 export G_MESSAGES_DEBUG=
 
-echo "[session] uid=$(id -u) gid=$(id -g) wayland=$WAYLAND_DISPLAY xdg=$XDG_RUNTIME_DIR"
-mkdir -p "$XDG_RUNTIME_DIR" /run/dbus
-chmod 0700 "$XDG_RUNTIME_DIR"
+echo "[session] uid=$(id -u) gid=$(id -g) wayland=${'$'}WAYLAND_DISPLAY xdg=${'$'}XDG_RUNTIME_DIR"
+mkdir -p "${'$'}XDG_RUNTIME_DIR" /run/dbus
+chmod 0700 "${'$'}XDG_RUNTIME_DIR"
 
-if [ ! -S "$WAYLAND_DISPLAY" ]; then
-    echo "[session] ERROR: Wayland socket missing at $WAYLAND_DISPLAY"
+if [ ! -S "${'$'}WAYLAND_DISPLAY" ]; then
+    echo "[session] ERROR: Wayland socket missing at ${'$'}WAYLAND_DISPLAY"
     ls -la /run/android-bridge 2>&1 || true
     exit 10
 fi
