@@ -231,6 +231,7 @@ export HOME=/home/ubuntu
 export USER=ubuntu
 export LOGNAME=ubuntu
 export XDG_RUNTIME_DIR="${'$'}{XDG_RUNTIME_DIR:-/run/user/1000}"
+export XDG_DATA_DIRS="${'$'}{XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export WAYLAND_DISPLAY="${'$'}{WAYLAND_DISPLAY:-/run/android-bridge/wayland-0}"
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=GNOME
@@ -310,6 +311,23 @@ fi
 
 if [ -f /etc/os-release ]; then
     grep -E '^(PRETTY_NAME|VERSION)=' /etc/os-release || true
+fi
+
+if command -v gsettings >/dev/null 2>&1; then
+    if gsettings list-schemas 2>/dev/null | grep -qx 'org.gnome.shell'; then
+        echo "[session] schemas OK: org.gnome.shell present"
+    else
+        echo "[session] WARNING: org.gnome.shell schema missing; recompiling /usr/share/glib-2.0/schemas"
+        ls -la /usr/share/glib-2.0/schemas/gschemas.compiled /usr/share/glib-2.0/schemas/org.gnome.shell* 2>&1 || true
+        if command -v glib-compile-schemas >/dev/null 2>&1; then
+            glib-compile-schemas /usr/share/glib-2.0/schemas 2>&1 || true
+        fi
+        if gsettings list-schemas 2>/dev/null | grep -qx 'org.gnome.shell'; then
+            echo "[session] schemas repaired: org.gnome.shell present"
+        else
+            echo "[session] ERROR: org.gnome.shell still missing after recompile"
+        fi
+    fi
 fi
 
 if command -v gnome-shell >/dev/null 2>&1; then
