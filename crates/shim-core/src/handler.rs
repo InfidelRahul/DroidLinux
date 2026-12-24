@@ -25,6 +25,7 @@ pub struct ShimState {
     pub sysv: SysvFallback,
     pub stat_hook: Option<FakerootStatHook>,
     pub set_hook: Option<FakerootSetHook>,
+    pub trace_exec: bool,
     pub initialized: bool,
 }
 
@@ -37,6 +38,7 @@ impl ShimState {
             sysv: SysvFallback::new(),
             stat_hook: None,
             set_hook: None,
+            trace_exec: false,
             initialized: false,
         }
     }
@@ -181,7 +183,12 @@ fn do_openat(
             if state.vfs.overlay_active && for_write {
                 let (parent, _) = crate::vfs::split_parent_base(&guest[..glen]);
                 let _ = state.vfs.ensure_upper_dir(parent);
-                state.vfs.clear_whiteout(&guest[..glen]);
+                // If opening an existing lower-only file for write without O_CREAT,
+                // copy it up first so O_RDWR/O_WRONLY/O_TRUNC succeed instead of -ENOENT.
+                let _ = state.vfs.copy_up_if_needed(&guest[..glen]);
+                if (flags & O_CREAT) != 0 {
+                    state.vfs.clear_whiteout(&guest[..glen]);
+                }
             }
             // Fast path: use pre-opened O_PATH prefix cache for non-overlay reads.
             if !state.vfs.overlay_active && !for_write {
@@ -310,21 +317,38 @@ fn do_execve(
         &env_slices[..env_count],
         creds,
     ) {
-        Ok(img) => unsafe {
-            // Rewrite ucontext so rt_sigreturn jumps directly into the loaded guest image.
-            core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_PC) as *mut u64, img.entry_pc);
-            core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_SP) as *mut u64, img.stack_sp);
-            let mut r = 0usize;
-            while r < 31 {
-                core::ptr::write_unaligned(
-                    uctx.add(UCONTEXT_OFF_REGS + r * 8) as *mut u64,
-                    0,
-                );
-                r += 1;
+        Ok(img) => {
+            if state.trace_exec {
+                log_stderr(b"[ubuntushim exec ok] ");
+                log_stderr(&path_buf[..path_len]);
+                log_stderr(b"\n");
+            }
+            unsafe {
+                // Rewrite ucontext so rt_sigreturn jumps directly into the loaded guest image.
+                core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_PC) as *mut u64, img.entry_pc);
+                core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_SP) as *mut u64, img.stack_sp);
+                let mut r = 0usize;
+                while r < 31 {
+                    core::ptr::write_unaligned(
+                        uctx.add(UCONTEXT_OFF_REGS + r * 8) as *mut u64,
+                        0,
+                    );
+                    r += 1;
+                }
             }
             0
-        },
-        Err(e) => e,
+        }
+        Err(e) => {
+            if state.trace_exec {
+                let mut num = [0u8; 20];
+                log_stderr(b"[ubuntushim exec err=");
+                log_stderr(fmt_u64((-e) as u64, &mut num));
+                log_stderr(b"] ");
+                log_stderr(&path_buf[..path_len]);
+                log_stderr(b"\n");
+            }
+            e
+        }
     }
 }
 
@@ -652,7 +676,12 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
         }
         SYS_TRUNCATE => {
             match resolve_simple(state, AT_FDCWD, a[0] as *const u8, true, true, &mut h1, &mut g1) {
-                Ok((ResolvedKind::HostPath, _, _)) => sc2(SYS_TRUNCATE, h1.as_ptr() as usize, a[1]),
+                Ok((ResolvedKind::HostPath, _, glen)) => {
+                    if state.vfs.overlay_active {
+                        let _ = state.vfs.copy_up_if_needed(&g1[..glen]);
+                    }
+                    sc2(SYS_TRUNCATE, h1.as_ptr() as usize, a[1])
+                }
                 Ok(_) => -EPERM,
                 Err(e) => e,
             }

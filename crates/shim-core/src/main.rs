@@ -44,7 +44,7 @@ fn print_usage() {
         b"Usage: ubuntushim [--root] [--rootfs DIR] [--overlay-lower DIR --overlay-upper DIR]\n\
           \x20                 [--run-dir DIR] [--android-dir DIR] [--preload SO] [--box64 BIN]\n\
           \x20                 [--fakeroot-file PATH] [--fakeroot-fd FD]\n\
-          \x20                 [--no-sysv-trap] [--sync-dns] -- <guest_cmd> [args...]\n",
+          \x20                 [--clean-env] [--trace-exec] [--no-sysv-trap] [--sync-dns] -- <guest_cmd> [args...]\n",
     );
 }
 
@@ -62,6 +62,8 @@ pub extern "C" fn main(
     let mut root_mode = false;
     let mut trap_sysv = true;
     let mut do_dns_sync = false;
+    let mut clean_env = false;
+    let mut trace_exec = false;
     let mut rootfs_arg: Option<&[u8]> = None;
     let mut lower_arg: Option<&[u8]> = None;
     let mut upper_arg: Option<&[u8]> = None;
@@ -85,6 +87,10 @@ pub extern "C" fn main(
             trap_sysv = false;
         } else if eq_bytes(arg, b"--sync-dns") {
             do_dns_sync = true;
+        } else if eq_bytes(arg, b"--clean-env") {
+            clean_env = true;
+        } else if eq_bytes(arg, b"--trace-exec") {
+            trace_exec = true;
         } else if eq_bytes(arg, b"--rootfs") && (i + 1) < argc as usize {
             i += 1;
             rootfs_arg = Some(cstr_slice(unsafe { *argv.add(i) }));
@@ -136,6 +142,7 @@ pub extern "C" fn main(
 
     let state = unsafe { state_mut() };
     state.creds.set_root(root_mode);
+    state.trace_exec = trace_exec;
 
     if let (Some(lower), Some(upper)) = (lower_arg, upper_arg) {
         if state.vfs.set_overlay(lower, upper).is_err() {
@@ -187,8 +194,38 @@ pub extern "C" fn main(
 
     let mut env_slices: [&[u8]; MAX_EXEC_ENVS] = [&[]; MAX_EXEC_ENVS];
     let mut env_count = 0usize;
-    let mut env_i = 0usize;
-    if !envp.is_null() {
+    if clean_env {
+        // Provide a clean Ubuntu desktop environment free of Android LD_*/BOOTCLASSPATH vars.
+        const GUEST_ENV: &[&[u8]] = &[
+            b"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            b"HOME=/home/ubuntu",
+            b"USER=ubuntu",
+            b"LOGNAME=ubuntu",
+            b"SHELL=/bin/bash",
+            b"TERM=xterm-256color",
+            b"LANG=C.UTF-8",
+            b"XDG_RUNTIME_DIR=/run/user/1000",
+            b"XDG_SESSION_TYPE=wayland",
+            b"XDG_CURRENT_DESKTOP=GNOME",
+            b"WAYLAND_DISPLAY=/run/android-bridge/wayland-0",
+            b"DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket",
+            b"LIBGL_ALWAYS_SOFTWARE=1",
+            b"GSK_RENDERER=cairo",
+            b"MUTTER_DEBUG_DUMMY_MODE_SPECS=1280x720",
+        ];
+        let mut g = 0usize;
+        while g < GUEST_ENV.len() && env_count < MAX_EXEC_ENVS {
+            env_slices[env_count] = GUEST_ENV[g];
+            env_count += 1;
+            g += 1;
+        }
+        if root_mode {
+            env_slices[1] = b"HOME=/root";
+            env_slices[2] = b"USER=root";
+            env_slices[3] = b"LOGNAME=root";
+        }
+    } else if !envp.is_null() {
+        let mut env_i = 0usize;
         while env_count < MAX_EXEC_ENVS {
             let p = unsafe { *envp.add(env_i) };
             if p.is_null() {
