@@ -8,9 +8,9 @@ use crate::abi::*;
 use crate::bpf::install_seccomp;
 use crate::elf_loader::{load_guest_exec, CredValues, LoaderState, MAX_EXEC_ARGS, MAX_EXEC_ENVS};
 use crate::proc_net::{
-    maybe_remap_bind_port, maybe_rewrite_unix_sockaddr, open_synthetic_proc_cmdline,
-    open_synthetic_proc_comm, open_synthetic_proc_maps, open_synthetic_proc_mounts, CredState,
-    SysvFallback,
+    maybe_remap_bind_port, maybe_rewrite_unix_sockaddr, open_synthetic_proc_auxv,
+    open_synthetic_proc_cmdline, open_synthetic_proc_comm, open_synthetic_proc_maps,
+    open_synthetic_proc_mounts, CredState, SysvFallback,
 };
 use crate::syscall::*;
 use crate::vfs::{copy_into_nul, ResolvedKind, VfsState};
@@ -205,6 +205,7 @@ fn do_openat(
         ResolvedKind::ProcSelfCmdline => open_synthetic_proc_cmdline(&state.vfs),
         ResolvedKind::ProcSelfComm => open_synthetic_proc_comm(&state.vfs),
         ResolvedKind::ProcSelfMaps => open_synthetic_proc_maps(&state.vfs),
+        ResolvedKind::ProcSelfAuxv => open_synthetic_proc_auxv(state.loader.auxv_bytes()),
         ResolvedKind::ProcSelfExe => {
             // Opening /proc/self/exe resolves to the virtual guest executable path on host.
             let exe_len = state.vfs.exe_len;
@@ -220,8 +221,10 @@ fn do_openat(
             }
         }
         ResolvedKind::RelativeDirFd => {
-            // Virtualize `openat(dirfd("/proc/self"), "maps", ...)` so host_exe never leaks.
-            if (eq_bytes(&raw[..len], b"maps") || raw[..len].ends_with(b"/maps")) && dirfd >= 0 {
+            // Virtualize `openat(dirfd("/proc/self"), "maps"|"auxv", ...)` so host_exe never leaks.
+            let is_maps = eq_bytes(&raw[..len], b"maps") || raw[..len].ends_with(b"/maps");
+            let is_auxv = eq_bytes(&raw[..len], b"auxv") || raw[..len].ends_with(b"/auxv");
+            if (is_maps || is_auxv) && dirfd >= 0 {
                 let mut fdp = [0u8; 64];
                 let mut nbuf = [0u8; 20];
                 let ds = fmt_u64(dirfd as u64, &mut nbuf);
@@ -243,7 +246,11 @@ fn do_openat(
                     )
                 };
                 if dn > 0 && starts_with(&dtarget[..dn as usize], b"/proc/") {
-                    return open_synthetic_proc_maps(&state.vfs);
+                    return if is_maps {
+                        open_synthetic_proc_maps(&state.vfs)
+                    } else {
+                        open_synthetic_proc_auxv(state.loader.auxv_bytes())
+                    };
                 }
             }
             // Prevent opening host `libubuntushim.so` via `openat(dirfd("/proc/self"), "exe", ...)`.
@@ -502,7 +509,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             match resolve_simple(state, a[0] as i32, a[1] as *const u8, follow, false, &mut h1, &mut g1) {
                 Ok((ResolvedKind::RelativeDirFd, _, _)) => sc3(SYS_FACCESSAT, a[0], h1.as_ptr() as usize, a[2]),
                 Ok((ResolvedKind::HostPath, _, _)) => sc3(SYS_FACCESSAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2]),
-                Ok((ResolvedKind::ProcSelfExe | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcMounts, _, _)) => 0,
+                Ok((ResolvedKind::ProcSelfExe | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv | ResolvedKind::ProcMounts, _, _)) => 0,
                 Err(e) => e,
             }
         }
@@ -527,11 +534,12 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                         if rc == 0 && a[2] != 0 { patch_stat(&mut *(a[2] as *mut Stat), state); }
                         rc
                     }
-                    Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps, _, _)) => {
+                    Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv, _, _)) => {
                         let mfd = match resolve_simple(state, a[0] as i32, a[1] as *const u8, follow, false, &mut h1, &mut g1) {
                             Ok((ResolvedKind::ProcSelfCmdline, _, _)) => open_synthetic_proc_cmdline(&state.vfs),
                             Ok((ResolvedKind::ProcSelfComm, _, _)) => open_synthetic_proc_comm(&state.vfs),
                             Ok((ResolvedKind::ProcSelfMaps, _, _)) => open_synthetic_proc_maps(&state.vfs),
+                            Ok((ResolvedKind::ProcSelfAuxv, _, _)) => open_synthetic_proc_auxv(state.loader.auxv_bytes()),
                             _ => open_synthetic_proc_mounts(&state.vfs),
                         };
                         if mfd < 0 { mfd } else {
@@ -566,7 +574,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                     Ok((ResolvedKind::RelativeDirFd, _, _)) => sc5(SYS_STATX, a[0], h1.as_ptr() as usize, flags, a[3], a[4]),
                     Ok((ResolvedKind::HostPath, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, h1.as_ptr() as usize, flags, a[3], a[4]),
                     Ok((ResolvedKind::ProcSelfExe, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/self/exe\0".as_ptr() as usize, flags, a[3], a[4]),
-                    Ok((ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcMounts, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/mounts\0".as_ptr() as usize, flags, a[3], a[4]),
+                    Ok((ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv | ResolvedKind::ProcMounts, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/mounts\0".as_ptr() as usize, flags, a[3], a[4]),
                     Err(e) => e,
                 }
             };
@@ -640,7 +648,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                         out_n as isize
                     }
                 }
-                Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps, _, _)) => -EINVAL,
+                Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv, _, _)) => -EINVAL,
                 Err(e) => e,
             }
         }
@@ -1008,6 +1016,36 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                 sc4(SYS_RT_SIGPROCMASK, a[0], &set as *const u64 as usize, a[2], a[3])
             } else {
                 sc4(SYS_RT_SIGPROCMASK, a[0], a[1], a[2], a[3])
+            }
+        }
+
+        SYS_PRCTL => {
+            if a[0] == PR_GET_AUXV {
+                // Linux 6.4+ prctl(PR_GET_AUXV, addr, size, 0, 0): return guest saved_auxv so
+                // uutils/coreutils (via rustix) never sees host AT_EXECFN -> libubuntushim.so.
+                if a[3] != 0 || a[4] != 0 {
+                    -EINVAL
+                } else {
+                    let auxv = state.loader.auxv_bytes();
+                    if auxv.is_empty() {
+                        sc5(SYS_PRCTL, a[0], a[1], a[2], a[3], a[4])
+                    } else {
+                        let dst = a[1] as *mut u8;
+                        let copy_n = auxv.len().min(a[2]);
+                        if !dst.is_null() && copy_n > 0 {
+                            core::ptr::copy_nonoverlapping(auxv.as_ptr(), dst, copy_n);
+                        }
+                        auxv.len() as isize
+                    }
+                }
+            } else if a[0] == PR_GET_NAME && a[1] != 0 && state.vfs.comm_len > 0 {
+                let dst = a[1] as *mut u8;
+                let n = state.vfs.comm_len.min(15);
+                core::ptr::copy_nonoverlapping(state.vfs.comm_guest.as_ptr(), dst, n);
+                *dst.add(n) = 0;
+                0
+            } else {
+                sc5(SYS_PRCTL, a[0], a[1], a[2], a[3], a[4])
             }
         }
 

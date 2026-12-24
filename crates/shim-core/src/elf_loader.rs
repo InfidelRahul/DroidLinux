@@ -10,6 +10,7 @@ use crate::vfs::{copy_into_nul, ResolvedKind, VfsState};
 
 pub const MAX_EXEC_ARGS: usize = 64;
 pub const MAX_EXEC_ENVS: usize = 64;
+pub const MAX_SAVED_AUXV_BYTES: usize = 512;
 pub const MAX_SHEBANG_DEPTH: usize = 4;
 pub const GUEST_STACK_SIZE: usize = 4 * 1024 * 1024;
 pub const DEFAULT_PAGE_SIZE: usize = 4096;
@@ -32,6 +33,8 @@ pub struct LoaderState {
     pub box64_len: usize,
     pub preload_path: [u8; 256],
     pub preload_len: usize,
+    pub saved_auxv: [u8; MAX_SAVED_AUXV_BYTES],
+    pub saved_auxv_len: usize,
 }
 
 impl LoaderState {
@@ -45,7 +48,13 @@ impl LoaderState {
             box64_len: 0,
             preload_path: [0u8; 256],
             preload_len: 0,
+            saved_auxv: [0u8; MAX_SAVED_AUXV_BYTES],
+            saved_auxv_len: 0,
         }
+    }
+
+    pub fn auxv_bytes(&self) -> &[u8] {
+        &self.saved_auxv[..self.saved_auxv_len]
     }
 
     pub fn set_box64(&mut self, path: &[u8]) {
@@ -824,6 +833,23 @@ pub fn load_guest_exec(
         cursor.write(AT_NULL);
         cursor.add(1).write(0);
     }
+
+    // Save guest auxiliary vector so prctl(PR_GET_AUXV) and /proc/self/auxv return
+    // guest AT_EXECFN/AT_PHDR/AT_ENTRY/AT_UID instead of host libubuntushim.so metadata.
+    let mut aoff = 0usize;
+    for &(key, val) in &auxv {
+        if aoff + 16 > MAX_SAVED_AUXV_BYTES {
+            break;
+        }
+        loader.saved_auxv[aoff..aoff + 8].copy_from_slice(&key.to_le_bytes());
+        loader.saved_auxv[aoff + 8..aoff + 16].copy_from_slice(&val.to_le_bytes());
+        aoff += 16;
+    }
+    if aoff + 16 <= MAX_SAVED_AUXV_BYTES {
+        loader.saved_auxv[aoff..aoff + 16].copy_from_slice(&[0u8; 16]);
+        aoff += 16;
+    }
+    loader.saved_auxv_len = aoff;
 
     loader.commit_ranges();
     let _ = vfs.set_exe(&guest_canon[..guest_canon_len]);

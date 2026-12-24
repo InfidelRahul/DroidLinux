@@ -456,6 +456,26 @@ pub fn open_synthetic_proc_maps(vfs: &VfsState) -> isize {
     dst
 }
 
+/// Create a synthetic `/proc/self/auxv` `memfd` containing the guest auxiliary vector
+/// so `AT_EXECFN` and friends never leak the host `libubuntushim.so` executable.
+pub fn open_synthetic_proc_auxv(auxv: &[u8]) -> isize {
+    let fd = unsafe {
+        sc2(
+            SYS_MEMFD_CREATE,
+            b"proc-auxv\0".as_ptr() as usize,
+            MFD_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return fd;
+    }
+    if !auxv.is_empty() {
+        write_all_fd(fd as i32, auxv);
+    }
+    let _ = unsafe { sc3(SYS_LSEEK, fd as usize, 0, SEEK_SET) };
+    fd
+}
+
 /// Sync Android DNS servers into `<rootfs>/etc/resolv.conf` if writable (best effort).
 pub fn sync_dns_resolv_conf(vfs: &VfsState, nameservers: &[u8]) {
     let mut host = [0u8; PATH_MAX_LEN];

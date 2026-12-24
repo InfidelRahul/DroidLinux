@@ -45,6 +45,8 @@ pub enum ResolvedKind {
     ProcSelfComm,
     /// Virtual `/proc/self/maps` (synthetic `memfd` rewriting host_exe to guest exe).
     ProcSelfMaps,
+    /// Virtual `/proc/self/auxv` (synthetic `memfd` with guest auxiliary vector).
+    ProcSelfAuxv,
     /// Virtual `/proc/mounts` or `/proc/self/mounts` (backed by synthetic `memfd`).
     ProcMounts,
     /// Pass-through relative path anchored at non-`AT_FDCWD` `dirfd`.
@@ -388,6 +390,12 @@ impl VfsState {
             || is_proc_self_suffix(norm, b"/maps", true)
         {
             return Ok(Some((ResolvedKind::ProcSelfMaps, 0)));
+        }
+        if eq_bytes(norm, b"/proc/self/auxv")
+            || eq_bytes(norm, b"/proc/thread-self/auxv")
+            || is_proc_self_suffix(norm, b"/auxv", true)
+        {
+            return Ok(Some((ResolvedKind::ProcSelfAuxv, 0)));
         }
         if eq_bytes(norm, b"/proc/mounts") || eq_bytes(norm, b"/proc/self/mounts") {
             return Ok(Some((ResolvedKind::ProcMounts, 0)));

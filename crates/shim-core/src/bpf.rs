@@ -52,10 +52,12 @@ pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
     SYS_EXECVEAT,
     // Leave clone/clone3 native (SECCOMP_RET_ALLOW): kernel copies seccomp filter + SIGSYS
     // handler automatically, whereas trapping clone with child_stack != 0 breaks pthread_create.
-    // Protect shim-core's SIGSYS handler and 512 KiB sigaltstack from guest overrides.
+    // Protect shim-core's SIGSYS handler and 512 KiB sigaltstack from guest overrides,
+    // and virtualize prctl(PR_GET_AUXV / PR_GET_NAME) so AT_EXECFN never leaks host_exe.
     SYS_SIGALTSTACK,
     SYS_RT_SIGACTION,
     SYS_RT_SIGPROCMASK,
+    SYS_PRCTL,
     // Virtual credentials / capabilities
     SYS_GETUID,
     SYS_GETEUID,
