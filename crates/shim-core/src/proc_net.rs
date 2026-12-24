@@ -478,13 +478,23 @@ pub fn open_synthetic_proc_auxv(auxv: &[u8]) -> isize {
 
 /// Sync Android DNS servers into `<rootfs>/etc/resolv.conf` if writable (best effort).
 pub fn sync_dns_resolv_conf(vfs: &VfsState, nameservers: &[u8]) {
+    if vfs.overlay_active {
+        let _ = vfs.ensure_upper_dir(b"/etc");
+    }
     let mut host = [0u8; PATH_MAX_LEN];
     let mut guest = [0u8; PATH_MAX_LEN];
-    if vfs
-        .resolve(AT_FDCWD, b"/etc/resolv.conf", true, true, &mut host, &mut guest)
-        .is_err()
-    {
-        return;
+    let (_, _, glen) = match vfs.resolve(AT_FDCWD, b"/etc/resolv.conf", false, true, &mut host, &mut guest) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    if vfs.overlay_active {
+        let (parent, _) = crate::vfs::split_parent_base(&guest[..glen]);
+        let _ = vfs.ensure_upper_dir(parent);
+        vfs.clear_whiteout(&guest[..glen]);
+    }
+    // Unlink any dangling symlink (e.g. systemd-resolved stub) before writing a regular file.
+    unsafe {
+        let _ = sc3(SYS_UNLINKAT, AT_FDCWD as usize, host.as_ptr() as usize, 0);
     }
     let fd = unsafe {
         sc4(
