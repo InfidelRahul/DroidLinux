@@ -956,14 +956,16 @@ unsafe fn do_getdents64(state: &mut ShimState, fd: i32, dirp: *mut u8, count: us
     }
     let mut saved_off = state.dir_merges[slot_idx].lower_off;
     if saved_off != 0 {
-        if sc3(SYS_LSEEK, lower_fd as usize, saved_off as usize, SEEK_SET) < 0 {
+        let sk = sc3(SYS_LSEEK, lower_fd as usize, saved_off as usize, SEEK_SET);
+        // ext4/f2fs directory cookies use all 64 bits (bit 63 may be set); only -4095..-1 are errnos.
+        if sk < 0 && sk >= -4095 {
             let _ = sc1(SYS_CLOSE, lower_fd as usize);
             state.dir_merges[slot_idx].done = true;
             return 0;
         }
     }
 
-    let mut tmp = [0u8; 4096];
+    let mut tmp = [0u8; 8192];
     let mut out_pos = 0usize;
     loop {
         let raw_n = sc3(SYS_GETDENTS64, lower_fd as usize, tmp.as_mut_ptr() as usize, tmp.len());
