@@ -5,14 +5,14 @@ plugins {
 
 android {
     namespace = "dev.ubuntu.desktop"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "dev.ubuntu.desktop"
         minSdk = 28
-        targetSdk = 35
+        targetSdk = 37
         versionCode = 1
-        versionName = "0.1.0-phase0"
+        versionName = "0.1.0"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -37,12 +37,12 @@ android {
     packaging {
         jniLibs {
             // Guarantee lib*.so executables are extracted to nativeLibraryDir
-            // so ProcessBuilder can exec them directly across Android 9–16+.
+            // so ProcessBuilder can exec them directly across Android 9–17.
             useLegacyPackaging = true
         }
     }
 }
 
 dependencies {
-    // Phase 0 wrapper uses pure Android SDK APIs to stay tiny and dependency-free.
+    // Uses pure Android framework APIs to stay tiny and dependency-free.
 }
