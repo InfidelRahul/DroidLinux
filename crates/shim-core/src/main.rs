@@ -12,7 +12,7 @@ use shim_core::elf_loader::{load_guest_exec, CredValues, MAX_EXEC_ARGS, MAX_EXEC
 use shim_core::fakeroot_bridge::init_arena;
 use shim_core::handler::{activate_runtime, state_mut};
 use shim_core::proc_net::sync_dns_resolv_conf;
-use shim_core::syscall::{copy_cstr, cstr_len, eq_bytes, log_stderr, sc1};
+use shim_core::syscall::{copy_cstr, cstr_len, eq_bytes, fmt_hex64, log_stderr, sc1};
 
 // Link platform libc solely for CRT startup (`__libc_init`) and leaf `memcpy`/`memset`.
 // All syscalls inside `shim-core` go exclusively through `raw_host_syscall`.
@@ -64,6 +64,7 @@ pub extern "C" fn main(
     let mut do_dns_sync = false;
     let mut clean_env = false;
     let mut trace_exec = false;
+    let mut trace_syscalls = false;
     let mut rootfs_arg: Option<&[u8]> = None;
     let mut lower_arg: Option<&[u8]> = None;
     let mut upper_arg: Option<&[u8]> = None;
@@ -91,6 +92,8 @@ pub extern "C" fn main(
             clean_env = true;
         } else if eq_bytes(arg, b"--trace-exec") {
             trace_exec = true;
+        } else if eq_bytes(arg, b"--trace-syscalls") {
+            trace_syscalls = true;
         } else if eq_bytes(arg, b"--rootfs") && (i + 1) < argc as usize {
             i += 1;
             rootfs_arg = Some(cstr_slice(unsafe { *argv.add(i) }));
@@ -143,6 +146,10 @@ pub extern "C" fn main(
     let state = unsafe { state_mut() };
     state.creds.set_root(root_mode);
     state.trace_exec = trace_exec;
+    state.trace_syscalls = trace_syscalls;
+    if trace_exec {
+        state.trace_boot_remaining = 32;
+    }
 
     if let (Some(lower), Some(upper)) = (lower_arg, upper_arg) {
         if state.vfs.set_overlay(lower, upper).is_err() {
@@ -263,6 +270,12 @@ pub extern "C" fn main(
         egid: state.creds.egid,
     };
 
+    if trace_exec {
+        log_stderr(b"[ubuntushim] loading ");
+        log_stderr(&entry_path[..entry_len]);
+        log_stderr(b"\n");
+    }
+
     let img = match load_guest_exec(
         &mut state.vfs,
         &mut state.loader,
@@ -273,11 +286,25 @@ pub extern "C" fn main(
         creds,
     ) {
         Ok(img) => img,
-        Err(_) => {
-            log_stderr(b"ubuntushim: failed to load guest executable\n");
+        Err(e) => {
+            let mut hbuf = [0u8; 18];
+            log_stderr(b"ubuntushim: failed to load guest executable (errno=");
+            log_stderr(fmt_hex64((-e) as u64, &mut hbuf));
+            log_stderr(b"): ");
+            log_stderr(&entry_path[..entry_len]);
+            log_stderr(b"\n");
             return 127;
         }
     };
+
+    if trace_exec {
+        let mut hbuf = [0u8; 18];
+        log_stderr(b"[ubuntushim] jumping entry=");
+        log_stderr(fmt_hex64(img.entry_pc, &mut hbuf));
+        log_stderr(b" sp=");
+        log_stderr(fmt_hex64(img.stack_sp, &mut hbuf));
+        log_stderr(b"\n");
+    }
 
     // Transfer execution directly to loaded arm64 guest image (`_start` or `ld-linux`).
     unsafe {

@@ -26,6 +26,9 @@ pub struct ShimState {
     pub stat_hook: Option<FakerootStatHook>,
     pub set_hook: Option<FakerootSetHook>,
     pub trace_exec: bool,
+    pub trace_syscalls: bool,
+    pub trace_boot_remaining: u32,
+    pub alt_stack_addr: usize,
     pub initialized: bool,
 }
 
@@ -39,6 +42,9 @@ impl ShimState {
             stat_hook: None,
             set_hook: None,
             trace_exec: false,
+            trace_syscalls: false,
+            trace_boot_remaining: 0,
+            alt_stack_addr: 0,
             initialized: false,
         }
     }
@@ -100,10 +106,12 @@ pub unsafe fn install_sigsys_handler() -> Result<usize, isize> {
 }
 
 pub unsafe fn activate_runtime(trap_sysv_ipc: bool) -> Result<usize, isize> {
-    let _alt = install_sigsys_handler()?;
+    let alt = install_sigsys_handler()?;
     let ip = whitelisted_ip();
     let insns = install_seccomp(ip, trap_sysv_ipc)?;
-    state_mut().initialized = true;
+    let st = state_mut();
+    st.alt_stack_addr = alt;
+    st.initialized = true;
     Ok(insns)
 }
 
@@ -143,6 +151,11 @@ fn do_openat(
         Ok(n) => n,
         Err(e) => return e,
     };
+    if state.trace_syscalls || state.trace_boot_remaining > 0 {
+        log_stderr(b"  openat: ");
+        log_stderr(&raw[..len]);
+        log_stderr(b"\n");
+    }
     let follow_last = (flags & O_NOFOLLOW) == 0;
     let for_write = (flags & (O_CREAT | O_TRUNC | O_WRONLY | O_RDWR)) != 0;
 
@@ -829,6 +842,42 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
         SYS_SHMDT => state.sysv.shmdt(a[0]),
         SYS_SHMCTL => state.sysv.shmctl(a[0] as i32, a[1], a[2]),
 
+        // Protect shim-core's SIGSYS handler and 512 KiB sigaltstack from guest overrides.
+        SYS_SIGALTSTACK => {
+            if a[1] != 0 {
+                let old_ss = StackT {
+                    ss_sp: state.alt_stack_addr as *mut u8,
+                    ss_flags: 0,
+                    _pad: 0,
+                    ss_size: SIGALTSTACK_SIZE,
+                };
+                core::ptr::write_unaligned(a[1] as *mut StackT, old_ss);
+            }
+            0
+        }
+        SYS_RT_SIGACTION => {
+            if a[0] == SIGSYS {
+                // Keep shim-core's SIGSYS handler permanently installed.
+                0
+            } else {
+                sc4(SYS_RT_SIGACTION, a[0], a[1], a[2], a[3])
+            }
+        }
+        SYS_RT_SIGPROCMASK => {
+            // Clear SIGSYS (bit 30) from guest SIG_BLOCK (0) / SIG_SETMASK (2) masks so
+            // glibc/bionic signal masking (e.g. fork/posix_spawn) never turns SIGSYS fatal.
+            const SIG_BLOCK: usize = 0;
+            const SIG_SETMASK: usize = 2;
+            const SIGSYS_MASK: u64 = 1u64 << (SIGSYS - 1);
+            if a[1] != 0 && (a[0] == SIG_BLOCK || a[0] == SIG_SETMASK) && a[3] == 8 {
+                let mut set = core::ptr::read_unaligned(a[1] as *const u64);
+                set &= !SIGSYS_MASK;
+                sc4(SYS_RT_SIGPROCMASK, a[0], &set as *const u64 as usize, a[2], a[3])
+            } else {
+                sc4(SYS_RT_SIGPROCMASK, a[0], a[1], a[2], a[3])
+            }
+        }
+
         // Process creation & execution
         SYS_CLONE => sc5(SYS_CLONE, a[0], a[1], a[2], a[3], a[4]),
         SYS_CLONE3 => sc2(SYS_CLONE3, a[0], a[1]),
@@ -868,6 +917,16 @@ extern "C" fn sigsys_handler(_sig: i32, info: *mut u8, uctx: *mut u8) {
     }
     unsafe {
         let nr = core::ptr::read_unaligned(info.add(SIGINFO_OFF_SYSCALL) as *const i32) as usize;
+        let st = state_mut();
+        if st.trace_syscalls || st.trace_boot_remaining > 0 {
+            if st.trace_boot_remaining > 0 {
+                st.trace_boot_remaining -= 1;
+            }
+            let mut nbuf = [0u8; 20];
+            log_stderr(b"[sys nr=");
+            log_stderr(fmt_u64(nr as u64, &mut nbuf));
+            log_stderr(b"]\n");
+        }
         let args = [
             core::ptr::read_unaligned(uctx.add(UCONTEXT_OFF_REGS) as *const u64) as usize,
             core::ptr::read_unaligned(uctx.add(UCONTEXT_OFF_REGS + 8) as *const u64) as usize,
