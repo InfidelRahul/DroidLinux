@@ -282,6 +282,8 @@ impl VfsState {
         if eq_bytes(norm, b"/proc/mounts") || eq_bytes(norm, b"/proc/self/mounts") {
             return Ok(Some((ResolvedKind::ProcMounts, 0)));
         }
+        // Only short-circuit `/proc` and `/sys` when the full path is finalized so
+        // `/proc/self/exe` and `/proc/mounts` virtual handlers are checked first.
         if starts_with_component(norm, b"/proc") || starts_with_component(norm, b"/sys") {
             let n = copy_into_nul(out, norm)?;
             return Ok(Some((ResolvedKind::HostPath, n)));
@@ -380,7 +382,11 @@ impl VfsState {
 
             // Short-circuit virtual / pass-through mounts once reached.
             if let Some((kind, host_len)) = self.match_passthrough(&norm[..norm_len], out_host)? {
-                if !has_more || kind == ResolvedKind::HostPath {
+                let is_proc_or_sys = starts_with_component(&norm[..norm_len], b"/proc")
+                    || starts_with_component(&norm[..norm_len], b"/sys");
+                if has_more && is_proc_or_sys {
+                    // Keep walking components so /proc/self/exe and /proc/mounts match.
+                } else if !has_more || kind == ResolvedKind::HostPath {
                     // Append any remaining suffix directly to host path for HostPath binds
                     if has_more && kind == ResolvedKind::HostPath {
                         let rem = &cur[rest_idx..cur_len];
