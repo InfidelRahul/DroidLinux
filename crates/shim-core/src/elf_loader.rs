@@ -8,8 +8,10 @@ use crate::abi::*;
 use crate::syscall::*;
 use crate::vfs::{copy_into_nul, ResolvedKind, VfsState};
 
-pub const MAX_EXEC_ARGS: usize = 64;
-pub const MAX_EXEC_ENVS: usize = 64;
+pub const MAX_EXEC_ARGS: usize = 128;
+pub const MAX_EXEC_ENVS: usize = 128;
+pub const ARG_ARENA_SIZE: usize = 16 * 1024;
+pub const ENV_ARENA_SIZE: usize = 32 * 1024;
 pub const MAX_SAVED_AUXV_BYTES: usize = 512;
 pub const MAX_SHEBANG_DEPTH: usize = 4;
 pub const GUEST_STACK_SIZE: usize = 4 * 1024 * 1024;
@@ -449,6 +451,32 @@ fn push_str(sp: &mut usize, base_lo: usize, s: &[u8]) -> Result<u64, isize> {
     Ok(*sp as u64)
 }
 
+#[inline]
+fn arena_push(
+    arena: &mut [u8; ARG_ARENA_SIZE],
+    pos: &mut usize,
+    offs: &mut [usize; MAX_EXEC_ARGS],
+    lens: &mut [usize; MAX_EXEC_ARGS],
+    count: &mut usize,
+    src: &[u8],
+) -> Result<(), isize> {
+    if *count >= MAX_EXEC_ARGS {
+        return Err(-E2BIG);
+    }
+    let end = pos.checked_add(src.len()).ok_or(-E2BIG)?;
+    if end > arena.len() {
+        return Err(-E2BIG);
+    }
+    offs[*count] = *pos;
+    lens[*count] = src.len();
+    if !src.is_empty() {
+        arena[*pos..end].copy_from_slice(src);
+    }
+    *pos = end;
+    *count += 1;
+    Ok(())
+}
+
 /// Load a guest executable (handling `#!` shebangs and `EM_X86_64` Box64 dispatch),
 /// construct a 16-byte-aligned arm64 stack with full `auxv`, update `/proc/self/exe`,
 /// and unmap previous guest segments on success.
@@ -461,17 +489,14 @@ pub fn load_guest_exec(
     orig_envp: &[&[u8]],
     creds: CredValues,
 ) -> Result<LoadedImage, isize> {
-    // Fixed scratch buffers for rewritten argv (shebang / Box64).
-    let mut arg_storage = [[0u8; 256]; MAX_EXEC_ARGS];
+    // Packed flat argv arena so long shell commands (`sh -c '...'`) never truncate at 255 bytes.
+    let mut arg_arena = [0u8; ARG_ARENA_SIZE];
+    let mut arg_offs = [0usize; MAX_EXEC_ARGS];
     let mut arg_lens = [0usize; MAX_EXEC_ARGS];
-    let mut arg_count = orig_argv.len().min(MAX_EXEC_ARGS);
-    let mut a = 0;
-    while a < arg_count {
-        let src = orig_argv[a];
-        let len = src.len().min(255);
-        arg_storage[a][..len].copy_from_slice(&src[..len]);
-        arg_lens[a] = len;
-        a += 1;
+    let mut arg_count = 0usize;
+    let mut arg_pos = 0usize;
+    for &src in orig_argv {
+        arena_push(&mut arg_arena, &mut arg_pos, &mut arg_offs, &mut arg_lens, &mut arg_count, src)?;
     }
 
     let mut target_buf = [0u8; PATH_MAX_LEN];
@@ -526,41 +551,28 @@ pub fn load_guest_exec(
         if let Some((interp, opt_arg)) = parse_shebang(hdr_slice) {
             unsafe { let _ = sc1(SYS_CLOSE, fd as usize); }
             // Rebuild argv: [interp, opt_arg?, script_path, orig_argv[1..]...]
-            let prepend = if opt_arg.is_some() { 3 } else { 2 };
-            let tail = arg_count.saturating_sub(1).min(MAX_EXEC_ARGS.saturating_sub(prepend));
-            let mut new_buf = [[0u8; 256]; MAX_EXEC_ARGS];
+            let mut new_arena = [0u8; ARG_ARENA_SIZE];
+            let mut new_offs = [0usize; MAX_EXEC_ARGS];
             let mut new_lens = [0usize; MAX_EXEC_ARGS];
-            let mut k = 0;
+            let mut new_count = 0usize;
+            let mut new_pos = 0usize;
 
-            let il = interp.len().min(255);
-            new_buf[k][..il].copy_from_slice(&interp[..il]);
-            new_lens[k] = il;
-            k += 1;
-
+            arena_push(&mut new_arena, &mut new_pos, &mut new_offs, &mut new_lens, &mut new_count, interp)?;
             if let Some(opt) = opt_arg {
-                let ol = opt.len().min(255);
-                new_buf[k][..ol].copy_from_slice(&opt[..ol]);
-                new_lens[k] = ol;
-                k += 1;
+                arena_push(&mut new_arena, &mut new_pos, &mut new_offs, &mut new_lens, &mut new_count, opt)?;
             }
-
-            let sl = target_len.min(255);
-            new_buf[k][..sl].copy_from_slice(&target_buf[..sl]);
-            new_lens[k] = sl;
-            k += 1;
-
-            let mut t = 0;
-            while t < tail {
-                let len = arg_lens[1 + t];
-                new_buf[k][..len].copy_from_slice(&arg_storage[1 + t][..len]);
-                new_lens[k] = len;
-                k += 1;
+            arena_push(&mut new_arena, &mut new_pos, &mut new_offs, &mut new_lens, &mut new_count, &target_buf[..target_len])?;
+            let mut t = 1usize;
+            while t < arg_count {
+                let s = &arg_arena[arg_offs[t]..arg_offs[t] + arg_lens[t]];
+                arena_push(&mut new_arena, &mut new_pos, &mut new_offs, &mut new_lens, &mut new_count, s)?;
                 t += 1;
             }
 
-            arg_storage = new_buf;
+            arg_arena = new_arena;
+            arg_offs = new_offs;
             arg_lens = new_lens;
-            arg_count = k;
+            arg_count = new_count;
             target_len = copy_into_nul(&mut target_buf, interp)?;
             depth += 1;
             continue;
@@ -575,25 +587,24 @@ pub fn load_guest_exec(
                     return Err(-ENOEXEC);
                 }
                 // Rewrite argv -> [box64, guest_path, orig_argv[1..]...]
-                let tail = arg_count.saturating_sub(1).min(MAX_EXEC_ARGS.saturating_sub(2));
-                let mut new_buf = [[0u8; 256]; MAX_EXEC_ARGS];
+                let mut new_arena = [0u8; ARG_ARENA_SIZE];
+                let mut new_offs = [0usize; MAX_EXEC_ARGS];
                 let mut new_lens = [0usize; MAX_EXEC_ARGS];
-                let bl = loader.box64_len.min(255);
-                new_buf[0][..bl].copy_from_slice(&loader.box64_path[..bl]);
-                new_lens[0] = bl;
-                let gl = guest_canon_len.min(255);
-                new_buf[1][..gl].copy_from_slice(&guest_canon[..gl]);
-                new_lens[1] = gl;
-                let mut t = 0;
-                while t < tail {
-                    let len = arg_lens[1 + t];
-                    new_buf[2 + t][..len].copy_from_slice(&arg_storage[1 + t][..len]);
-                    new_lens[2 + t] = len;
+                let mut new_count = 0usize;
+                let mut new_pos = 0usize;
+
+                arena_push(&mut new_arena, &mut new_pos, &mut new_offs, &mut new_lens, &mut new_count, &loader.box64_path[..loader.box64_len])?;
+                arena_push(&mut new_arena, &mut new_pos, &mut new_offs, &mut new_lens, &mut new_count, &guest_canon[..guest_canon_len])?;
+                let mut t = 1usize;
+                while t < arg_count {
+                    let s = &arg_arena[arg_offs[t]..arg_offs[t] + arg_lens[t]];
+                    arena_push(&mut new_arena, &mut new_pos, &mut new_offs, &mut new_lens, &mut new_count, s)?;
                     t += 1;
                 }
-                arg_storage = new_buf;
+                arg_arena = new_arena;
+                arg_offs = new_offs;
                 arg_lens = new_lens;
-                arg_count = 2 + tail;
+                arg_count = new_count;
                 let box64_copy = loader.box64_path;
                 target_len = copy_into_nul(&mut target_buf, &box64_copy[..loader.box64_len])?;
                 depth += 1;
@@ -734,7 +745,8 @@ pub fn load_guest_exec(
     let mut idx = arg_count;
     while idx > 0 {
         idx -= 1;
-        argv_ptrs[idx] = match push_str(&mut sp, stack_lo, &arg_storage[idx][..arg_lens[idx]]) {
+        let s = &arg_arena[arg_offs[idx]..arg_offs[idx] + arg_lens[idx]];
+        argv_ptrs[idx] = match push_str(&mut sp, stack_lo, s) {
             Ok(p) => p,
             Err(e) => { loader.abort_next_ranges(); return Err(e); }
         };
@@ -856,7 +868,7 @@ pub fn load_guest_exec(
     let mut cmd_refs: [&[u8]; MAX_EXEC_ARGS] = [&[]; MAX_EXEC_ARGS];
     let mut ci = 0usize;
     while ci < arg_count {
-        cmd_refs[ci] = &arg_storage[ci][..arg_lens[ci]];
+        cmd_refs[ci] = &arg_arena[arg_offs[ci]..arg_offs[ci] + arg_lens[ci]];
         ci += 1;
     }
     vfs.set_cmdline(&cmd_refs[..arg_count]);

@@ -6,7 +6,10 @@ use core::cell::UnsafeCell;
 
 use crate::abi::*;
 use crate::bpf::install_seccomp;
-use crate::elf_loader::{load_guest_exec, CredValues, LoaderState, MAX_EXEC_ARGS, MAX_EXEC_ENVS};
+use crate::elf_loader::{
+    load_guest_exec, CredValues, LoaderState, ARG_ARENA_SIZE, ENV_ARENA_SIZE, MAX_EXEC_ARGS,
+    MAX_EXEC_ENVS,
+};
 use crate::proc_net::{
     maybe_remap_bind_port, maybe_rewrite_unix_sockaddr, open_synthetic_proc_auxv,
     open_synthetic_proc_cmdline, open_synthetic_proc_comm, open_synthetic_proc_maps,
@@ -361,43 +364,51 @@ fn do_execve(
         Err(e) => return e,
     };
 
-    let mut arg_storage = [[0u8; 256]; MAX_EXEC_ARGS];
+    let mut arg_arena = [0u8; ARG_ARENA_SIZE];
+    let mut arg_pos = 0usize;
     let mut arg_slices: [&[u8]; MAX_EXEC_ARGS] = [&[]; MAX_EXEC_ARGS];
     let mut arg_count = 0usize;
     if !argv_ptr.is_null() {
-        while arg_count < MAX_EXEC_ARGS {
+        loop {
             let p = unsafe { *argv_ptr.add(arg_count) };
             if p.is_null() {
                 break;
             }
-            match unsafe { copy_cstr(p, &mut arg_storage[arg_count]) } {
+            if arg_count >= MAX_EXEC_ARGS || arg_pos >= ARG_ARENA_SIZE {
+                return -E2BIG;
+            }
+            match unsafe { copy_cstr(p, &mut arg_arena[arg_pos..]) } {
                 Ok(n) => {
                     arg_slices[arg_count] = unsafe {
-                        core::slice::from_raw_parts(arg_storage[arg_count].as_ptr(), n)
+                        core::slice::from_raw_parts(arg_arena.as_ptr().add(arg_pos), n)
                     };
+                    arg_pos += n;
                     arg_count += 1;
                 }
+                Err(e) if e == -ENAMETOOLONG => return -E2BIG,
                 Err(e) => return e,
             }
         }
     }
 
-    let mut env_storage = [[0u8; 512]; MAX_EXEC_ENVS];
+    let mut env_arena = [0u8; ENV_ARENA_SIZE];
+    let mut env_pos = 0usize;
     let mut env_slices: [&[u8]; MAX_EXEC_ENVS] = [&[]; MAX_EXEC_ENVS];
     let mut env_count = 0usize;
     let mut env_i = 0usize;
     if !envp_ptr.is_null() {
-        while env_count < MAX_EXEC_ENVS {
+        while env_count < MAX_EXEC_ENVS && env_pos < ENV_ARENA_SIZE {
             let p = unsafe { *envp_ptr.add(env_i) };
             if p.is_null() {
                 break;
             }
             env_i += 1;
-            match unsafe { copy_cstr(p, &mut env_storage[env_count]) } {
+            match unsafe { copy_cstr(p, &mut env_arena[env_pos..]) } {
                 Ok(n) => {
                     env_slices[env_count] = unsafe {
-                        core::slice::from_raw_parts(env_storage[env_count].as_ptr(), n)
+                        core::slice::from_raw_parts(env_arena.as_ptr().add(env_pos), n)
                     };
+                    env_pos += n;
                     env_count += 1;
                 }
                 Err(_) => continue,
