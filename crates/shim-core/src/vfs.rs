@@ -1,0 +1,819 @@
+//! Symlink-safe virtual rootfs path walker with `O_PATH` prefix cache,
+//! pass-through Android device/bridge binds, and 2-layer OverlayFS support.
+//!
+//! Strictly `#![no_std]` with zero heap allocation so it is safe inside `SIGSYS`.
+
+use crate::abi::*;
+use crate::syscall::*;
+
+pub const PREFIX_CACHE_PATHS: [&[u8]; 6] = [
+    b"/usr/lib/aarch64-linux-gnu",
+    b"/usr/share",
+    b"/usr/bin",
+    b"/etc",
+    b"/lib",
+    b"/var/lib/dpkg",
+];
+
+#[derive(Clone, Copy)]
+pub struct PrefixEntry {
+    pub guest_prefix: &'static [u8],
+    pub fd: i32,
+}
+
+pub const fn empty_prefix_cache() -> [PrefixEntry; 6] {
+    [
+        PrefixEntry { guest_prefix: PREFIX_CACHE_PATHS[0], fd: -1 },
+        PrefixEntry { guest_prefix: PREFIX_CACHE_PATHS[1], fd: -1 },
+        PrefixEntry { guest_prefix: PREFIX_CACHE_PATHS[2], fd: -1 },
+        PrefixEntry { guest_prefix: PREFIX_CACHE_PATHS[3], fd: -1 },
+        PrefixEntry { guest_prefix: PREFIX_CACHE_PATHS[4], fd: -1 },
+        PrefixEntry { guest_prefix: PREFIX_CACHE_PATHS[5], fd: -1 },
+    ]
+}
+
+/// Resolution result for a guest path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedKind {
+    /// Normal host path (absolute) stored in `buf[..len]`.
+    HostPath,
+    /// Virtual `/proc/self/exe` (handled by returning virtual `exe_guest`).
+    ProcSelfExe,
+    /// Virtual `/proc/mounts` or `/proc/self/mounts` (backed by synthetic `memfd`).
+    ProcMounts,
+    /// Pass-through relative path anchored at non-`AT_FDCWD` `dirfd`.
+    RelativeDirFd,
+}
+
+/// Global VFS configuration stored in `.bss` (initialized before seccomp installs).
+pub struct VfsState {
+    pub rootfs_fd: i32,
+    pub rootfs_host: [u8; PATH_MAX_LEN],
+    pub rootfs_host_len: usize,
+
+    // Phase 4 2-layer OverlayFS (`lower` read-only base + `upper` writable diff + `.wh.<name>`).
+    pub overlay_active: bool,
+    pub lower_fd: i32,
+    pub lower_host: [u8; PATH_MAX_LEN],
+    pub lower_host_len: usize,
+    pub upper_fd: i32,
+    pub upper_host: [u8; PATH_MAX_LEN],
+    pub upper_host_len: usize,
+
+    // Runtime bridge/shm/user directories on Android app storage.
+    pub run_dir_host: [u8; PATH_MAX_LEN],
+    pub run_dir_len: usize,
+
+    // Scoped SAF folder bound to `~/Android`.
+    pub android_dir_host: [u8; PATH_MAX_LEN],
+    pub android_dir_len: usize,
+
+    // Pre-opened `O_PATH | O_DIRECTORY | O_CLOEXEC` prefix cache.
+    pub prefix_cache: [PrefixEntry; 6],
+
+    // Current virtual working directory inside guest (always starts with `/`).
+    pub cwd_guest: [u8; PATH_MAX_LEN],
+    pub cwd_len: usize,
+
+    // Virtual `/proc/self/exe` path inside guest.
+    pub exe_guest: [u8; PATH_MAX_LEN],
+    pub exe_len: usize,
+}
+
+impl VfsState {
+    pub const fn new() -> Self {
+        let mut cwd_guest = [0u8; PATH_MAX_LEN];
+        cwd_guest[0] = b'/';
+        let mut exe_guest = [0u8; PATH_MAX_LEN];
+        exe_guest[0] = b'/';
+        Self {
+            rootfs_fd: -1,
+            rootfs_host: [0u8; PATH_MAX_LEN],
+            rootfs_host_len: 0,
+            overlay_active: false,
+            lower_fd: -1,
+            lower_host: [0u8; PATH_MAX_LEN],
+            lower_host_len: 0,
+            upper_fd: -1,
+            upper_host: [0u8; PATH_MAX_LEN],
+            upper_host_len: 0,
+            run_dir_host: [0u8; PATH_MAX_LEN],
+            run_dir_len: 0,
+            android_dir_host: [0u8; PATH_MAX_LEN],
+            android_dir_len: 0,
+            prefix_cache: empty_prefix_cache(),
+            cwd_guest,
+            cwd_len: 1,
+            exe_guest,
+            exe_len: 1,
+        }
+    }
+
+    pub fn set_rootfs(&mut self, host_path: &[u8]) -> Result<(), isize> {
+        let fd = open_dir_opath(host_path)?;
+        self.rootfs_fd = fd;
+        self.rootfs_host_len = copy_into_nul(&mut self.rootfs_host, host_path)?;
+        self.populate_prefix_cache();
+        Ok(())
+    }
+
+    pub fn set_overlay(&mut self, lower: &[u8], upper: &[u8]) -> Result<(), isize> {
+        let lfd = open_dir_opath(lower)?;
+        let ufd = open_dir_opath(upper)?;
+        self.lower_fd = lfd;
+        self.lower_host_len = copy_into_nul(&mut self.lower_host, lower)?;
+        self.upper_fd = ufd;
+        self.upper_host_len = copy_into_nul(&mut self.upper_host, upper)?;
+        self.overlay_active = true;
+        // Rootfs points at upper for default writes; reads check upper then lower.
+        self.rootfs_fd = lfd;
+        self.rootfs_host_len = copy_into_nul(&mut self.rootfs_host, lower)?;
+        self.populate_prefix_cache();
+        Ok(())
+    }
+
+    pub fn set_run_dir(&mut self, host_path: &[u8]) -> Result<(), isize> {
+        self.run_dir_len = copy_into_nul(&mut self.run_dir_host, host_path)?;
+        Ok(())
+    }
+
+    pub fn set_android_dir(&mut self, host_path: &[u8]) -> Result<(), isize> {
+        self.android_dir_len = copy_into_nul(&mut self.android_dir_host, host_path)?;
+        Ok(())
+    }
+
+    pub fn set_cwd(&mut self, guest_path: &[u8]) -> Result<(), isize> {
+        self.cwd_len = copy_into_nul(&mut self.cwd_guest, guest_path)?;
+        Ok(())
+    }
+
+    pub fn set_exe(&mut self, guest_path: &[u8]) -> Result<(), isize> {
+        self.exe_len = copy_into_nul(&mut self.exe_guest, guest_path)?;
+        Ok(())
+    }
+
+    pub fn cwd(&self) -> &[u8] {
+        &self.cwd_guest[..self.cwd_len]
+    }
+
+    pub fn exe(&self) -> &[u8] {
+        &self.exe_guest[..self.exe_len]
+    }
+
+    pub fn populate_prefix_cache(&mut self) {
+        if self.rootfs_fd < 0 || self.overlay_active {
+            // Skip lower-only cache in overlay mode so upper overrides/whiteouts always take effect.
+            for entry in &mut self.prefix_cache {
+                if entry.fd >= 0 {
+                    unsafe { let _ = sc1(SYS_CLOSE, entry.fd as usize); }
+                    entry.fd = -1;
+                }
+            }
+            return;
+        }
+        for entry in &mut self.prefix_cache {
+            if entry.fd >= 0 {
+                unsafe { let _ = sc1(SYS_CLOSE, entry.fd as usize); }
+                entry.fd = -1;
+            }
+            let rel = &entry.guest_prefix[1..]; // strip leading '/'
+            let mut cbuf = [0u8; 128];
+            if copy_into_nul(&mut cbuf, rel).is_ok() {
+                let fd = unsafe {
+                    sc4(
+                        SYS_OPENAT,
+                        self.rootfs_fd as usize,
+                        cbuf.as_ptr() as usize,
+                        O_PATH | O_DIRECTORY | O_CLOEXEC,
+                        0,
+                    )
+                };
+                if fd >= 0 {
+                    entry.fd = fd as i32;
+                }
+            }
+        }
+    }
+
+    /// Look up a pre-opened `O_PATH` dirfd for a normalized absolute guest path.
+    pub fn lookup_cached_prefix(&self, norm_guest: &[u8]) -> Option<(i32, usize)> {
+        if self.overlay_active {
+            return None;
+        }
+        for entry in &self.prefix_cache {
+            if entry.fd >= 0 && starts_with_component(norm_guest, entry.guest_prefix) {
+                let rest = entry.guest_prefix.len();
+                return Some((entry.fd, rest));
+            }
+        }
+        None
+    }
+
+    /// Check pass-through bind mounts (`/dev/*`, `/run/android-bridge`, `/run/user/1000`,
+    /// `/dev/shm`, `~/Android`, `/proc/*`, `/sys/*`).
+    fn match_passthrough(
+        &self,
+        norm: &[u8],
+        out: &mut [u8; PATH_MAX_LEN],
+    ) -> Result<Option<(ResolvedKind, usize)>, isize> {
+        // Direct device nodes required for POSIX & Adreno/Mali graphics
+        const DIRECT_DEVS: [&[u8]; 7] = [
+            b"/dev/null",
+            b"/dev/zero",
+            b"/dev/urandom",
+            b"/dev/random",
+            b"/dev/ptmx",
+            b"/dev/kgsl-3d0",
+            b"/dev/mali0",
+        ];
+        for dev in DIRECT_DEVS {
+            if eq_bytes(norm, dev) {
+                let n = copy_into_nul(out, dev)?;
+                return Ok(Some((ResolvedKind::HostPath, n)));
+            }
+        }
+
+        // Virtual /dev/shm -> <run_dir>/shm
+        if self.run_dir_len > 0 && starts_with_component(norm, b"/dev/shm") {
+            let suffix = &norm[b"/dev/shm".len()..];
+            let n = join_host_path(out, &self.run_dir_host[..self.run_dir_len], b"/shm", suffix)?;
+            return Ok(Some((ResolvedKind::HostPath, n)));
+        }
+
+        // /run/android-bridge -> <run_dir>
+        if self.run_dir_len > 0 && starts_with_component(norm, b"/run/android-bridge") {
+            let suffix = &norm[b"/run/android-bridge".len()..];
+            let n = join_host_path(out, &self.run_dir_host[..self.run_dir_len], b"", suffix)?;
+            return Ok(Some((ResolvedKind::HostPath, n)));
+        }
+
+        // /run/user/1000 -> <run_dir>/user-1000 (XDG_RUNTIME_DIR)
+        if self.run_dir_len > 0 && starts_with_component(norm, b"/run/user/1000") {
+            let suffix = &norm[b"/run/user/1000".len()..];
+            let n = join_host_path(
+                out,
+                &self.run_dir_host[..self.run_dir_len],
+                b"/user-1000",
+                suffix,
+            )?;
+            return Ok(Some((ResolvedKind::HostPath, n)));
+        }
+
+        // Scoped SAF folder ~/Android (/home/ubuntu/Android or /root/Android)
+        if self.android_dir_len > 0 {
+            for prefix in [b"/home/ubuntu/Android".as_slice(), b"/root/Android".as_slice()] {
+                if starts_with_component(norm, prefix) {
+                    let suffix = &norm[prefix.len()..];
+                    let n = join_host_path(
+                        out,
+                        &self.android_dir_host[..self.android_dir_len],
+                        b"",
+                        suffix,
+                    )?;
+                    return Ok(Some((ResolvedKind::HostPath, n)));
+                }
+            }
+        }
+
+        // Virtual /proc special files
+        if eq_bytes(norm, b"/proc/self/exe") || is_proc_self_exe(norm) {
+            return Ok(Some((ResolvedKind::ProcSelfExe, 0)));
+        }
+        if eq_bytes(norm, b"/proc/mounts") || eq_bytes(norm, b"/proc/self/mounts") {
+            return Ok(Some((ResolvedKind::ProcMounts, 0)));
+        }
+        if starts_with_component(norm, b"/proc") || starts_with_component(norm, b"/sys") {
+            let n = copy_into_nul(out, norm)?;
+            return Ok(Some((ResolvedKind::HostPath, n)));
+        }
+
+        Ok(None)
+    }
+
+    /// Resolve a guest path into a host path (NUL-terminated in `out_host`) and
+    /// optionally its canonical normalized guest path (in `out_guest`).
+    ///
+    /// - Never prepends rootfs to relative paths when `dirfd != AT_FDCWD`.
+    /// - Clamps `..` at guest root (`/`).
+    /// - Re-anchors absolute symlinks to guest root (`rootfs_fd`).
+    /// - Enforces `MAX_SYMLINKS = 40` to stop symlink loops with `-ELOOP`.
+    /// - Honors 2-layer OverlayFS whiteouts (`.wh.<name>`) when `overlay_active`.
+    pub fn resolve(
+        &self,
+        dirfd: i32,
+        raw_path: &[u8],
+        follow_last: bool,
+        for_write: bool,
+        out_host: &mut [u8; PATH_MAX_LEN],
+        out_guest: &mut [u8; PATH_MAX_LEN],
+    ) -> Result<(ResolvedKind, usize, usize), isize> {
+        if raw_path.is_empty() {
+            return Err(-ENOENT);
+        }
+
+        // Non-AT_FDCWD relative paths must NOT have rootfs prepended.
+        if dirfd != AT_FDCWD && raw_path[0] != b'/' {
+            let n = copy_into_nul(out_host, raw_path)?;
+            let g = copy_into_nul(out_guest, raw_path)?;
+            return Ok((ResolvedKind::RelativeDirFd, n, g));
+        }
+
+        // Working guest path buffer (absolute, starts with '/')
+        let mut cur = [0u8; PATH_MAX_LEN];
+        let mut cur_len = if raw_path[0] == b'/' {
+            copy_into(&mut cur, raw_path)?
+        } else {
+            let mut p = copy_into(&mut cur, self.cwd())?;
+            if p > 1 {
+                p = copy_slice(&mut cur, p, b"/").ok_or(-ENAMETOOLONG)?;
+            }
+            copy_slice(&mut cur, p, raw_path).ok_or(-ENAMETOOLONG)?
+        };
+
+        // Normalized resolved guest path built component-by-component.
+        let mut norm = [0u8; PATH_MAX_LEN];
+        norm[0] = b'/';
+        let mut norm_len = 1usize;
+
+        let mut links_followed = 0usize;
+        let mut rest_idx = 0usize;
+
+        loop {
+            // Skip duplicate slashes
+            while rest_idx < cur_len && cur[rest_idx] == b'/' {
+                rest_idx += 1;
+            }
+            if rest_idx >= cur_len {
+                break;
+            }
+
+            // Extract next path component
+            let comp_start = rest_idx;
+            while rest_idx < cur_len && cur[rest_idx] != b'/' {
+                rest_idx += 1;
+            }
+            let comp = &cur[comp_start..rest_idx];
+            let has_more = has_remaining_components(&cur[rest_idx..cur_len]);
+
+            if eq_bytes(comp, b".") {
+                continue;
+            }
+            if eq_bytes(comp, b"..") {
+                // Clamp at guest root `/` so traversal can never escape rootfs.
+                if norm_len > 1 {
+                    while norm_len > 1 && norm[norm_len - 1] != b'/' {
+                        norm_len -= 1;
+                    }
+                    if norm_len > 1 {
+                        norm_len -= 1;
+                    }
+                }
+                continue;
+            }
+
+            // Tentatively append component to `norm`
+            let saved_norm_len = norm_len;
+            if norm_len > 1 {
+                norm_len = copy_slice(&mut norm, norm_len, b"/").ok_or(-ENAMETOOLONG)?;
+            }
+            norm_len = copy_slice(&mut norm, norm_len, comp).ok_or(-ENAMETOOLONG)?;
+
+            // Short-circuit virtual / pass-through mounts once reached.
+            if let Some((kind, host_len)) = self.match_passthrough(&norm[..norm_len], out_host)? {
+                if !has_more || kind == ResolvedKind::HostPath {
+                    // Append any remaining suffix directly to host path for HostPath binds
+                    if has_more && kind == ResolvedKind::HostPath {
+                        let rem = &cur[rest_idx..cur_len];
+                        let total = copy_slice(out_host, host_len, rem).ok_or(-ENAMETOOLONG)?;
+                        if total >= PATH_MAX_LEN {
+                            return Err(-ENAMETOOLONG);
+                        }
+                        out_host[total] = 0;
+                        let gn = copy_slice(&mut norm, norm_len, rem).ok_or(-ENAMETOOLONG)?;
+                        let g_out = copy_into_nul(out_guest, &norm[..gn])?;
+                        return Ok((kind, total, g_out));
+                    }
+                    let g_out = copy_into_nul(out_guest, &norm[..norm_len])?;
+                    return Ok((kind, host_len, g_out));
+                }
+            }
+
+            // Check symlink on host only if we need to traverse further or follow_last is true.
+            if has_more || follow_last {
+                let mut probe_host = [0u8; PATH_MAX_LEN];
+                let probe_len = self.map_guest_to_host_layer(&norm[..norm_len], false, &mut probe_host)?;
+                let mut target = [0u8; PATH_MAX_LEN];
+                let rl = unsafe {
+                    sc4(
+                        SYS_READLINKAT,
+                        AT_FDCWD as usize,
+                        probe_host.as_ptr() as usize,
+                        target.as_mut_ptr() as usize,
+                        target.len() - 1,
+                    )
+                };
+                if rl >= 0 && probe_len > 0 {
+                    links_followed += 1;
+                    if links_followed > MAX_SYMLINKS {
+                        return Err(-ELOOP);
+                    }
+                    let tlen = rl as usize;
+                    let rem_start = rest_idx;
+                    let rem_len = cur_len - rem_start;
+                    let mut next = [0u8; PATH_MAX_LEN];
+                    let mut pos = 0usize;
+                    if tlen > 0 && target[0] == b'/' {
+                        // Absolute symlink: re-anchor to guest root (`/`).
+                        norm_len = 1;
+                        norm[0] = b'/';
+                        pos = copy_slice(&mut next, pos, &target[..tlen]).ok_or(-ENAMETOOLONG)?;
+                    } else {
+                        // Relative symlink: keep parent directory (`saved_norm_len`).
+                        norm_len = saved_norm_len;
+                        pos = copy_slice(&mut next, pos, &target[..tlen]).ok_or(-ENAMETOOLONG)?;
+                    }
+                    if rem_len > 0 {
+                        pos = copy_slice(&mut next, pos, &cur[rem_start..cur_len])
+                            .ok_or(-ENAMETOOLONG)?;
+                    }
+                    cur[..pos].copy_from_slice(&next[..pos]);
+                    cur_len = pos;
+                    rest_idx = 0;
+                    continue;
+                }
+            }
+        }
+
+        // Check final pass-through match (e.g. exact `/dev/null` or `/proc/self/exe`).
+        if let Some((kind, host_len)) = self.match_passthrough(&norm[..norm_len], out_host)? {
+            let g_out = copy_into_nul(out_guest, &norm[..norm_len])?;
+            return Ok((kind, host_len, g_out));
+        }
+
+        let host_len = self.map_guest_to_host_layer(&norm[..norm_len], for_write, out_host)?;
+        let g_out = copy_into_nul(out_guest, &norm[..norm_len])?;
+        Ok((ResolvedKind::HostPath, host_len, g_out))
+    }
+
+    /// Map a normalized absolute guest path to either `upper` or `lower` (OverlayFS),
+    /// or `rootfs_host` when running in single-layer mode.
+    fn map_guest_to_host_layer(
+        &self,
+        norm_guest: &[u8],
+        for_write: bool,
+        out: &mut [u8; PATH_MAX_LEN],
+    ) -> Result<usize, isize> {
+        if !self.overlay_active {
+            let rel = if eq_bytes(norm_guest, b"/") {
+                b"".as_slice()
+            } else {
+                norm_guest
+            };
+            return join_host_path(out, &self.rootfs_host[..self.rootfs_host_len], b"", rel);
+        }
+
+        let rel = if eq_bytes(norm_guest, b"/") {
+            b"".as_slice()
+        } else {
+            norm_guest
+        };
+
+        // Check upper whiteout marker (`.wh.<basename>`) hiding a lower entry.
+        if !rel.is_empty() && self.is_whiteout_in_upper(rel) {
+            if for_write {
+                return join_host_path(out, &self.upper_host[..self.upper_host_len], b"", rel);
+            }
+            return Err(-ENOENT);
+        }
+
+        if for_write {
+            return join_host_path(out, &self.upper_host[..self.upper_host_len], b"", rel);
+        }
+
+        // Prefer upper layer when entry exists there.
+        let mut upper_cand = [0u8; PATH_MAX_LEN];
+        let ulen = join_host_path(
+            &mut upper_cand,
+            &self.upper_host[..self.upper_host_len],
+            b"",
+            rel,
+        )?;
+        let mut st = Stat::default();
+        let rc = unsafe {
+            sc4(
+                SYS_NEWFSTATAT,
+                AT_FDCWD as usize,
+                upper_cand.as_ptr() as usize,
+                &mut st as *mut Stat as usize,
+                AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            out[..ulen].copy_from_slice(&upper_cand[..ulen]);
+            out[ulen] = 0;
+            return Ok(ulen);
+        }
+
+        // Check if parent directory in upper is opaque (`.wh..wh..opq`).
+        if !rel.is_empty() && self.is_parent_opaque_in_upper(rel) {
+            return Err(-ENOENT);
+        }
+
+        join_host_path(out, &self.lower_host[..self.lower_host_len], b"", rel)
+    }
+
+    /// Returns true if `<upper>/<parent>/.wh.<basename>` exists.
+    pub fn is_whiteout_in_upper(&self, rel: &[u8]) -> bool {
+        let (parent, base) = split_parent_base(rel);
+        if base.is_empty() || eq_bytes(base, b".") || eq_bytes(base, b"..") {
+            return false;
+        }
+        let mut wh = [0u8; PATH_MAX_LEN];
+        let mut pos = match copy_slice(&mut wh, 0, &self.upper_host[..self.upper_host_len]) {
+            Some(p) => p,
+            None => return false,
+        };
+        pos = match copy_slice(&mut wh, pos, parent) {
+            Some(p) => p,
+            None => return false,
+        };
+        pos = match copy_slice(&mut wh, pos, b"/.wh.") {
+            Some(p) => p,
+            None => return false,
+        };
+        pos = match copy_slice(&mut wh, pos, base) {
+            Some(p) => p,
+            None => return false,
+        };
+        if pos >= PATH_MAX_LEN {
+            return false;
+        }
+        wh[pos] = 0;
+        let mut st = Stat::default();
+        unsafe {
+            sc4(
+                SYS_NEWFSTATAT,
+                AT_FDCWD as usize,
+                wh.as_ptr() as usize,
+                &mut st as *mut Stat as usize,
+                AT_SYMLINK_NOFOLLOW,
+            ) == 0
+        }
+    }
+
+    fn is_parent_opaque_in_upper(&self, rel: &[u8]) -> bool {
+        let (parent, _) = split_parent_base(rel);
+        let mut opq = [0u8; PATH_MAX_LEN];
+        let mut pos = match copy_slice(&mut opq, 0, &self.upper_host[..self.upper_host_len]) {
+            Some(p) => p,
+            None => return false,
+        };
+        pos = match copy_slice(&mut opq, pos, parent) {
+            Some(p) => p,
+            None => return false,
+        };
+        pos = match copy_slice(&mut opq, pos, b"/.wh..wh..opq") {
+            Some(p) => p,
+            None => return false,
+        };
+        if pos >= PATH_MAX_LEN {
+            return false;
+        }
+        opq[pos] = 0;
+        let mut st = Stat::default();
+        unsafe {
+            sc4(
+                SYS_NEWFSTATAT,
+                AT_FDCWD as usize,
+                opq.as_ptr() as usize,
+                &mut st as *mut Stat as usize,
+                AT_SYMLINK_NOFOLLOW,
+            ) == 0
+        }
+    }
+
+    /// Create `.wh.<basename>` whiteout in `upper` (OverlayFS unlink of a lower-only file).
+    pub fn create_whiteout(&self, norm_guest: &[u8]) -> Result<(), isize> {
+        if !self.overlay_active || eq_bytes(norm_guest, b"/") {
+            return Ok(());
+        }
+        let (parent, base) = split_parent_base(norm_guest);
+        self.ensure_upper_dir(parent)?;
+        let mut wh = [0u8; PATH_MAX_LEN];
+        let mut pos = copy_slice(&mut wh, 0, &self.upper_host[..self.upper_host_len])
+            .ok_or(-ENAMETOOLONG)?;
+        pos = copy_slice(&mut wh, pos, parent).ok_or(-ENAMETOOLONG)?;
+        pos = copy_slice(&mut wh, pos, b"/.wh.").ok_or(-ENAMETOOLONG)?;
+        pos = copy_slice(&mut wh, pos, base).ok_or(-ENAMETOOLONG)?;
+        if pos >= PATH_MAX_LEN {
+            return Err(-ENAMETOOLONG);
+        }
+        wh[pos] = 0;
+        let fd = unsafe {
+            sc4(
+                SYS_OPENAT,
+                AT_FDCWD as usize,
+                wh.as_ptr() as usize,
+                O_CREAT | O_WRONLY | O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(fd);
+        }
+        unsafe { let _ = sc1(SYS_CLOSE, fd as usize); }
+        Ok(())
+    }
+
+    /// Remove `.wh.<basename>` in `upper` when creating/renaming over a previously deleted file.
+    pub fn clear_whiteout(&self, norm_guest: &[u8]) {
+        if !self.overlay_active || eq_bytes(norm_guest, b"/") {
+            return;
+        }
+        let (parent, base) = split_parent_base(norm_guest);
+        let mut wh = [0u8; PATH_MAX_LEN];
+        let mut pos = match copy_slice(&mut wh, 0, &self.upper_host[..self.upper_host_len]) {
+            Some(p) => p,
+            None => return,
+        };
+        pos = match copy_slice(&mut wh, pos, parent) {
+            Some(p) => p,
+            None => return,
+        };
+        pos = match copy_slice(&mut wh, pos, b"/.wh.") {
+            Some(p) => p,
+            None => return,
+        };
+        pos = match copy_slice(&mut wh, pos, base) {
+            Some(p) => p,
+            None => return,
+        };
+        if pos < PATH_MAX_LEN {
+            wh[pos] = 0;
+            unsafe { let _ = sc3(SYS_UNLINKAT, AT_FDCWD as usize, wh.as_ptr() as usize, 0); }
+        }
+    }
+
+    /// Create missing parent directories inside `upper` for copy-up / whiteout placement.
+    pub fn ensure_upper_dir(&self, rel_dir: &[u8]) -> Result<(), isize> {
+        if !self.overlay_active || rel_dir.is_empty() {
+            return Ok(());
+        }
+        let mut path = [0u8; PATH_MAX_LEN];
+        let mut pos = copy_slice(&mut path, 0, &self.upper_host[..self.upper_host_len])
+            .ok_or(-ENAMETOOLONG)?;
+        let mut i = 0;
+        while i < rel_dir.len() {
+            while i < rel_dir.len() && rel_dir[i] == b'/' {
+                i += 1;
+            }
+            if i >= rel_dir.len() {
+                break;
+            }
+            let start = i;
+            while i < rel_dir.len() && rel_dir[i] != b'/' {
+                i += 1;
+            }
+            pos = copy_slice(&mut path, pos, b"/").ok_or(-ENAMETOOLONG)?;
+            pos = copy_slice(&mut path, pos, &rel_dir[start..i]).ok_or(-ENAMETOOLONG)?;
+            if pos >= PATH_MAX_LEN {
+                return Err(-ENAMETOOLONG);
+            }
+            path[pos] = 0;
+            let rc = unsafe { sc3(SYS_MKDIRAT, AT_FDCWD as usize, path.as_ptr() as usize, 0o755) };
+            if rc < 0 && rc != -EEXIST {
+                return Err(rc);
+            }
+        }
+        Ok(())
+    }
+
+    /// Strip the host rootfs (or overlay lower/upper) prefix from a host path returned
+    /// by `readlinkat("/proc/*/fd/*")` so the guest sees virtual paths.
+    pub fn strip_host_prefix<'a>(&self, host_path: &'a [u8]) -> &'a [u8] {
+        for (prefix, len) in [
+            (&self.upper_host, self.upper_host_len),
+            (&self.lower_host, self.lower_host_len),
+            (&self.rootfs_host, self.rootfs_host_len),
+        ] {
+            if len > 0 && starts_with_component(host_path, &prefix[..len]) {
+                let rest = &host_path[len..];
+                return if rest.is_empty() { b"/" } else { rest };
+            }
+        }
+        host_path
+    }
+}
+
+fn open_dir_opath(path: &[u8]) -> Result<i32, isize> {
+    let mut cbuf = [0u8; PATH_MAX_LEN];
+    let _ = copy_into_nul(&mut cbuf, path)?;
+    let fd = unsafe {
+        sc4(
+            SYS_OPENAT,
+            AT_FDCWD as usize,
+            cbuf.as_ptr() as usize,
+            O_PATH | O_DIRECTORY | O_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        Err(fd)
+    } else {
+        Ok(fd as i32)
+    }
+}
+
+pub fn copy_into(dst: &mut [u8; PATH_MAX_LEN], src: &[u8]) -> Result<usize, isize> {
+    if src.len() >= PATH_MAX_LEN {
+        return Err(-ENAMETOOLONG);
+    }
+    dst[..src.len()].copy_from_slice(src);
+    Ok(src.len())
+}
+
+pub fn copy_into_nul<const N: usize>(dst: &mut [u8; N], src: &[u8]) -> Result<usize, isize> {
+    if src.len() >= N {
+        return Err(-ENAMETOOLONG);
+    }
+    dst[..src.len()].copy_from_slice(src);
+    dst[src.len()] = 0;
+    Ok(src.len())
+}
+
+fn join_host_path(
+    out: &mut [u8; PATH_MAX_LEN],
+    base: &[u8],
+    mid: &[u8],
+    suffix: &[u8],
+) -> Result<usize, isize> {
+    let mut pos = copy_slice(out, 0, base).ok_or(-ENAMETOOLONG)?;
+    // Avoid trailing double slash when joining base + mid + suffix
+    while pos > 1 && out[pos - 1] == b'/' {
+        pos -= 1;
+    }
+    pos = copy_slice(out, pos, mid).ok_or(-ENAMETOOLONG)?;
+    pos = copy_slice(out, pos, suffix).ok_or(-ENAMETOOLONG)?;
+    if pos == 0 {
+        out[0] = b'/';
+        pos = 1;
+    }
+    if pos >= PATH_MAX_LEN {
+        return Err(-ENAMETOOLONG);
+    }
+    out[pos] = 0;
+    Ok(pos)
+}
+
+pub fn starts_with_component(path: &[u8], prefix: &[u8]) -> bool {
+    if !starts_with(path, prefix) {
+        return false;
+    }
+    path.len() == prefix.len() || path[prefix.len()] == b'/'
+}
+
+fn has_remaining_components(rem: &[u8]) -> bool {
+    let mut i = 0;
+    while i < rem.len() {
+        if rem[i] != b'/' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_proc_self_exe(norm: &[u8]) -> bool {
+    if !starts_with(norm, b"/proc/") || !norm.ends_with(b"/exe") {
+        return false;
+    }
+    let mid = &norm[6..norm.len() - 4];
+    if mid.is_empty() {
+        return false;
+    }
+    let mut pid = 0u64;
+    for &b in mid {
+        if !b.is_ascii_digit() {
+            return false;
+        }
+        pid = pid.saturating_mul(10).saturating_add((b - b'0') as u64);
+    }
+    let self_pid = unsafe { sc0(SYS_GETPID) };
+    self_pid > 0 && pid == self_pid as u64
+}
+
+pub fn split_parent_base(path: &[u8]) -> (&[u8], &[u8]) {
+    let mut end = path.len();
+    while end > 1 && path[end - 1] == b'/' {
+        end -= 1;
+    }
+    let trimmed = &path[..end];
+    let mut i = trimmed.len();
+    while i > 0 {
+        i -= 1;
+        if trimmed[i] == b'/' {
+            return (&trimmed[..i], &trimmed[i + 1..]);
+        }
+    }
+    (b"", trimmed)
+}
