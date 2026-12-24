@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 use std::collections::{HashMap, VecDeque};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -177,6 +177,7 @@ pub struct CompositorShared {
     pub toplevels: Vec<ToplevelInfo>,
     pub frames_committed: u64,
     pub clients_connected: u64,
+    pub trace_path: Option<String>,
 }
 
 impl CompositorShared {
@@ -190,7 +191,22 @@ impl CompositorShared {
             toplevels: Vec::new(),
             frames_committed: 0,
             clients_connected: 0,
+            trace_path: None,
         }
+    }
+}
+
+fn wl_trace(shared: &Arc<Mutex<CompositorShared>>, count: &mut u32, msg: &str) {
+    if *count >= 200 {
+        return;
+    }
+    *count += 1;
+    let path = match shared.lock().unwrap().trace_path.clone() {
+        Some(p) => p,
+        None => return,
+    };
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{msg}");
     }
 }
 
@@ -205,9 +221,13 @@ impl WaylandCompositor {
         fs::create_dir_all(run_dir)?;
         fs::set_permissions(run_dir, fs::Permissions::from_mode(0o700))?;
         let socket_path = format!("{run_dir}/wayland-0");
+        let trace_path = format!("{run_dir}/wayland.log");
+        let _ = fs::write(&trace_path, "");
         let allowed_uid = unsafe { geteuid() };
+        let mut sh = CompositorShared::new(config);
+        sh.trace_path = Some(trace_path);
         Ok(Self {
-            shared: Arc::new(Mutex::new(CompositorShared::new(config))),
+            shared: Arc::new(Mutex::new(sh)),
             socket_path,
             allowed_uid,
         })
@@ -264,7 +284,12 @@ impl WaylandCompositor {
             }
             let shared = Arc::clone(&self.shared);
             thread::spawn(move || {
-                let _ = handle_client(stream, shared);
+                let mut tc = 0u32;
+                wl_trace(&shared, &mut tc, "client connected");
+                match handle_client(stream, Arc::clone(&shared), &mut tc) {
+                    Ok(()) => wl_trace(&shared, &mut tc, "client closed cleanly"),
+                    Err(e) => wl_trace(&shared, &mut tc, &format!("client error: {e}")),
+                }
             });
         }
         Ok(())
@@ -349,6 +374,14 @@ fn emit_output_info(stream: &mut UnixStream, output_id: u32, cfg: DisplayConfig)
     let mut scale = WlEvent::new(output_id, 3);
     scale.i32(cfg.scale as i32);
     send_event(stream, scale)?;
+
+    // wl_output.name (opcode 4) & description (opcode 5) for v4 clients (GTK4/Mutter)
+    let mut oname = WlEvent::new(output_id, 4);
+    oname.str("DroidLinux-0");
+    send_event(stream, oname)?;
+    let mut odesc = WlEvent::new(output_id, 5);
+    odesc.str("Android Display");
+    send_event(stream, odesc)?;
 
     // wl_output.done (opcode 2)
     send_event(stream, WlEvent::new(output_id, 2))
@@ -445,7 +478,11 @@ fn flush_inputs(
     }
 }
 
-fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<CompositorShared>>) -> io::Result<()> {
+fn handle_client(
+    mut stream: UnixStream,
+    shared: Arc<Mutex<CompositorShared>>,
+    trace_count: &mut u32,
+) -> io::Result<()> {
     let mut objects: HashMap<u32, ObjectKind> = HashMap::new();
     objects.insert(WL_DISPLAY_ID, ObjectKind::Display);
 
@@ -527,9 +564,10 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<CompositorShared>>) -
                 // wl_registry.bind(name, iface, version, new_id)
                 (ObjectKind::Registry, 0) => {
                     let name = r.u32().unwrap_or(0);
-                    let _iface = r.str().unwrap_or_default();
-                    let _ver = r.u32().unwrap_or(1);
+                    let iface = r.str().unwrap_or_default();
+                    let ver = r.u32().unwrap_or(1);
                     if let Some(new_id) = r.u32() {
+                        wl_trace(&shared, trace_count, &format!("bind name={name} iface={iface} ver={ver} -> id={new_id}"));
                         match name {
                             GLOBAL_COMPOSITOR => { objects.insert(new_id, ObjectKind::Compositor); }
                             GLOBAL_SUBCOMPOSITOR => { objects.insert(new_id, ObjectKind::Subcompositor); }
@@ -593,6 +631,7 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<CompositorShared>>) -
                 (ObjectKind::Shm, 0) => {
                     if let (Some(pid), Some(size)) = (r.u32(), r.i32()) {
                         let fd = fd_queue.pop_front().unwrap_or(-1);
+                        wl_trace(&shared, trace_count, &format!("shm.create_pool id={pid} fd={fd} size={size}"));
                         objects.insert(pid, ObjectKind::ShmPool { fd, size: size.max(0) as usize });
                     }
                 }
@@ -601,6 +640,7 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<CompositorShared>>) -
                     if let (Some(bid), Some(off), Some(w), Some(h), Some(stride), Some(fmt)) =
                         (r.u32(), r.i32(), r.i32(), r.i32(), r.i32(), r.u32())
                     {
+                        wl_trace(&shared, trace_count, &format!("shm_pool.create_buffer id={bid} pool={obj_id} {w}x{h} stride={stride} fmt={fmt}"));
                         objects.insert(
                             bid,
                             ObjectKind::BufferShm {
@@ -677,6 +717,7 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<CompositorShared>>) -
                     };
 
                     if let Some(frame) = payload {
+                        wl_trace(&shared, trace_count, &format!("surface.commit surf={obj_id} buf={attached_buffer} -> FRAME"));
                         let cb_opt = {
                             let mut st = shared.lock().unwrap();
                             st.frames_committed += 1;
@@ -689,6 +730,10 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<CompositorShared>>) -
                         if attached_buffer != 0 {
                             let _ = send_event(&mut stream, WlEvent::new(attached_buffer, 0));
                         }
+                    } else if attached_buffer != 0 {
+                        wl_trace(&shared, trace_count, &format!("surface.commit surf={obj_id} buf={attached_buffer} -> NULL payload"));
+                    } else {
+                        wl_trace(&shared, trace_count, &format!("surface.commit surf={obj_id} (no buffer)"));
                     }
                 }
                 // xdg_wm_base
@@ -716,6 +761,7 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<CompositorShared>>) -
                         );
                         let cfg = shared.lock().unwrap().config;
                         serial = serial.wrapping_add(1);
+                        wl_trace(&shared, trace_count, &format!("xdg.get_toplevel id={tid} xdg={obj_id} surf={surface_id} configure={}x{} serial={serial}", cfg.width, cfg.height));
                         emit_toplevel_configure(&mut stream, tid, obj_id, cfg.width, cfg.height, serial)?;
                     }
                 }
@@ -862,7 +908,9 @@ fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<CompositorShared>>) -
                         objects.insert(id, ObjectKind::TextInput);
                     }
                 }
-                _ => {}
+                (other, op) => {
+                    wl_trace(&shared, trace_count, &format!("unhandled {other:?} id={obj_id} op={op}"));
+                }
             }
         }
 
