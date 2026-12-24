@@ -237,6 +237,9 @@ export XDG_CURRENT_DESKTOP=GNOME
 export GDK_BACKEND=wayland
 export NO_AT_BRIDGE=1
 export GTK_A11Y=none
+export GTK_USE_PORTAL=0
+export ADW_DISABLE_PORTAL=1
+export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/android-bridge/system_bus_socket"
 export LIBGL_ALWAYS_SOFTWARE=1
 export GSK_RENDERER=cairo
 export MUTTER_DEBUG_DUMMY_MODE_SPECS="${'$'}{MUTTER_DEBUG_DUMMY_MODE_SPECS:-1280x720}"
@@ -250,8 +253,53 @@ echo "[session] uid=${'$'}UID_VAL gid=${'$'}GID_VAL wayland=${'$'}WAYLAND_DISPLA
 if [ -z "${'$'}UID_VAL" ]; then
     ls -la /usr/bin/id /usr/lib/cargo/bin/coreutils/id 2>&1 || true
 fi
-mkdir -p "${'$'}XDG_RUNTIME_DIR" /run/dbus
+mkdir -p "${'$'}XDG_RUNTIME_DIR" /run/dbus /run/android-bridge
 chmod 0700 "${'$'}XDG_RUNTIME_DIR"
+
+SYS_BUS_PID=""
+cleanup_session() {
+    if [ -n "${'$'}SYS_BUS_PID" ]; then
+        kill "${'$'}SYS_BUS_PID" 2>/dev/null || true
+    fi
+}
+trap cleanup_session EXIT INT TERM
+
+SYS_BUS_SOCK="/run/android-bridge/system_bus_socket"
+SYS_BUS_CONF="/run/android-bridge/system-bus.conf"
+rm -f "${'$'}SYS_BUS_SOCK" /run/dbus/system_bus_socket
+if command -v dbus-daemon >/dev/null 2>&1; then
+    cat > "${'$'}SYS_BUS_CONF" <<'DBUS_EOF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>system</type>
+  <listen>unix:path=/run/android-bridge/system_bus_socket</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow user="*"/>
+    <allow own="*"/>
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+  </policy>
+</busconfig>
+DBUS_EOF
+    dbus-daemon --nofork --nopidfile --config-file="${'$'}SYS_BUS_CONF" &
+    SYS_BUS_PID=${'$'}!
+    i=0
+    while [ "${'$'}i" -lt 40 ]; do
+        [ -S "${'$'}SYS_BUS_SOCK" ] && break
+        sleep 0.05
+        i=${'$'}((i + 1))
+    done
+    if [ -S "${'$'}SYS_BUS_SOCK" ]; then
+        ln -sf "${'$'}SYS_BUS_SOCK" /run/dbus/system_bus_socket 2>/dev/null || true
+        echo "[session] system dbus-daemon ready at ${'$'}SYS_BUS_SOCK (pid=${'$'}SYS_BUS_PID)"
+    else
+        echo "[session] WARNING: system dbus-daemon socket did not appear at ${'$'}SYS_BUS_SOCK"
+    fi
+else
+    echo "[session] WARNING: dbus-daemon missing; system bus unavailable"
+fi
 
 if [ ! -S "${'$'}WAYLAND_DISPLAY" ]; then
     echo "[session] ERROR: Wayland socket missing at ${'$'}WAYLAND_DISPLAY"
@@ -294,11 +342,12 @@ if command -v gnome-shell >/dev/null 2>&1; then
     if [ -n "${'$'}GS_ARGS" ]; then
         echo "[session] Launching gnome-shell ${'$'}GS_ARGS"
         if command -v dbus-run-session >/dev/null 2>&1; then
-            exec dbus-run-session -- gnome-shell ${'$'}GS_ARGS
+            dbus-run-session -- gnome-shell ${'$'}GS_ARGS
         else
             echo "[session] WARNING: dbus-run-session missing; starting gnome-shell directly"
-            exec gnome-shell ${'$'}GS_ARGS
+            gnome-shell ${'$'}GS_ARGS
         fi
+        exit ${'$'}?
     fi
 
     echo "[session] Supported gnome-shell flags:"
