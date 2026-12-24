@@ -1,0 +1,45 @@
+package dev.ubuntu.desktop
+
+import android.view.Surface
+
+/**
+ * JNI interface to `crates/android-jni` (`libdesktop_host.so`).
+ * Method names and signatures must stay strictly aligned with the Rust exports.
+ */
+object NativeBridge {
+    init {
+        System.loadLibrary("desktop_host")
+    }
+
+    external fun nativeStartHost(
+        runDir: String,
+        width: Int,
+        height: Int,
+        refreshHz: Int,
+        seamless: Boolean,
+    ): Boolean
+
+    external fun nativeStopHost()
+
+    external fun nativeAttachSurface(surface: Surface)
+
+    external fun nativeDetachSurface()
+
+    external fun nativeUpdateOutput(width: Int, height: Int, refreshHz: Int)
+
+    external fun nativePointerMotion(x: Double, y: Double)
+
+    external fun nativePointerButton(button: Int, pressed: Boolean)
+
+    external fun nativePointerAxis(vertical: Double, horizontal: Double)
+
+    external fun nativeKey(keycode: Int, pressed: Boolean)
+
+    external fun nativeTouch(id: Int, action: Int, x: Double, y: Double)
+
+    external fun nativeSetClipboard(text: String)
+
+    external fun nativeCommitText(text: String)
+
+    external fun nativeResetOverlay(upperDir: String): Boolean
+}
