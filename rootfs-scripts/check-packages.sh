@@ -199,7 +199,32 @@ if need_mutter_devkit; then
     check_required_binary "/usr/libexec/mutter-devkit" "mutter-dev-bin"
 fi
 
+repair_overlay_caches() {
+    local compiled="/usr/share/glib-2.0/schemas/gschemas.compiled"
+    local repaired=0
+    if command -v glib-compile-schemas >/dev/null 2>&1 && [[ -d /usr/share/glib-2.0/schemas ]]; then
+        if [[ ! -s "$compiled" ]] || ! grep -aFq 'org.gnome.shell' "$compiled" 2>/dev/null; then
+            echo "[packages] Recompiling GLib schemas (repairing OverlayFS cache)..."
+            glib-compile-schemas /usr/share/glib-2.0/schemas || true
+            repaired=1
+        fi
+    fi
+    if [[ "$repaired" -eq 1 ]]; then
+        if command -v update-desktop-database >/dev/null 2>&1 && [[ -d /usr/share/applications ]]; then
+            echo "[packages] Refreshing desktop database..."
+            update-desktop-database /usr/share/applications || true
+        fi
+        if command -v gio-querymodules >/dev/null 2>&1 && [[ -d /usr/lib/aarch64-linux-gnu/gio/modules ]]; then
+            echo "[packages] Refreshing GIO module cache..."
+            gio-querymodules /usr/lib/aarch64-linux-gnu/gio/modules || true
+        fi
+    fi
+}
+
 if [[ ${#MISSING[@]} -eq 0 && ${#REINSTALL[@]} -eq 0 ]]; then
+    if [[ "$CHECK_ONLY" -eq 0 ]]; then
+        repair_overlay_caches
+    fi
     echo "[packages] OK: all ${INSTALLED_COUNT} required packages and binaries are installed."
     exit 0
 fi
@@ -299,4 +324,5 @@ if [[ ${#STILL_MISSING[@]} -gt 0 ]]; then
     exit 1
 fi
 
+repair_overlay_caches
 echo "[packages] OK: all required DroidLinux packages are now installed."
