@@ -141,6 +141,7 @@ pub const MFD_CLOEXEC: usize = 0x1;
 pub const F_GETFL: usize = 3;
 pub const F_DUPFD_CLOEXEC: usize = 1030;
 pub const SEEK_SET: usize = 0;
+pub const SEEK_CUR: usize = 1;
 
 // mmap / mprotect
 pub const PROT_NONE: usize = 0x0;

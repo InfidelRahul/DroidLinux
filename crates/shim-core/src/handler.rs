@@ -22,11 +22,36 @@ use crate::vfs::{copy_into_nul, ResolvedKind, VfsState};
 pub type FakerootStatHook = extern "C" fn(dev: u64, ino: u64, uid: *mut u32, gid: *mut u32, mode: *mut u32, rdev: *mut u64) -> i32;
 pub type FakerootSetHook = extern "C" fn(dev: u64, ino: u64, uid: u32, gid: u32, mode: u32, rdev: u64, mask: u32) -> i32;
 
+const MAX_DIR_MERGES: usize = 16;
+
+#[derive(Clone, Copy)]
+pub struct DirMergeEntry {
+    pub active: bool,
+    pub fd: i32,
+    pub dev: u64,
+    pub ino: u64,
+    pub in_lower: bool,
+    pub done: bool,
+    pub lower_off: i64,
+}
+
+const EMPTY_DIR_MERGE: DirMergeEntry = DirMergeEntry {
+    active: false,
+    fd: -1,
+    dev: 0,
+    ino: 0,
+    in_lower: false,
+    done: false,
+    lower_off: 0,
+};
+
 pub struct ShimState {
     pub vfs: VfsState,
     pub loader: LoaderState,
     pub creds: CredState,
     pub sysv: SysvFallback,
+    pub dir_merges: [DirMergeEntry; MAX_DIR_MERGES],
+    pub next_dir_merge: usize,
     pub stat_hook: Option<FakerootStatHook>,
     pub set_hook: Option<FakerootSetHook>,
     pub trace_exec: bool,
@@ -43,6 +68,8 @@ impl ShimState {
             loader: LoaderState::new(),
             creds: CredState::new_user(),
             sysv: SysvFallback::new(),
+            dir_merges: [EMPTY_DIR_MERGE; MAX_DIR_MERGES],
+            next_dir_merge: 0,
             stat_hook: None,
             set_hook: None,
             trace_exec: false,
@@ -725,6 +752,319 @@ fn resolve_simple(
         .resolve(dirfd, &raw[..len], follow_last, for_write, out_host, out_guest)
 }
 
+/// Remove `.wh.*` whiteout entries in-place from a `getdents64` buffer.
+unsafe fn strip_whiteouts_in_place(dirp: *mut u8, raw_n: usize) -> usize {
+    let mut src = 0usize;
+    let mut dst = 0usize;
+    while src + 20 <= raw_n {
+        let p = dirp.add(src);
+        let reclen = u16::from_ne_bytes([*p.add(16), *p.add(17)]) as usize;
+        if reclen < 20 || src + reclen > raw_n {
+            break;
+        }
+        let name_max = reclen - 19;
+        let name_ptr = p.add(19);
+        let mut nlen = 0usize;
+        while nlen < name_max && *name_ptr.add(nlen) != 0 {
+            nlen += 1;
+        }
+        let name = core::slice::from_raw_parts(name_ptr, nlen);
+        if !starts_with(name, b".wh.") {
+            if dst != src {
+                core::ptr::copy(p, dirp.add(dst), reclen);
+            }
+            dst += reclen;
+        }
+        src += reclen;
+    }
+    dst
+}
+
+/// OverlayFS-aware `getdents64`: hides `.wh.*` entries in `upper` and merges unshadowed
+/// entries from the matching `lower` directory (skipping duplicates and whiteouts).
+/// Fixes `glib-compile-schemas`, `update-desktop-database`, `gio-querymodules`, and any
+/// directory scan when `upper` shadows a directory that also exists in `lower`.
+unsafe fn do_getdents64(state: &mut ShimState, fd: i32, dirp: *mut u8, count: usize) -> isize {
+    if !state.vfs.overlay_active || dirp.is_null() || count == 0 || fd < 0 {
+        return sc3(SYS_GETDENTS64, fd as usize, dirp as usize, count);
+    }
+
+    let mut fdp = [0u8; 64];
+    let mut nbuf = [0u8; 20];
+    let ds = fmt_u64(fd as u64, &mut nbuf);
+    let prefix = b"/proc/self/fd/";
+    let mut ppos = 0usize;
+    fdp[..prefix.len()].copy_from_slice(prefix);
+    ppos += prefix.len();
+    fdp[ppos..ppos + ds.len()].copy_from_slice(ds);
+    ppos += ds.len();
+    fdp[ppos] = 0;
+
+    let mut fd_host = [0u8; PATH_MAX_LEN];
+    let hlen = sc4(
+        SYS_READLINKAT,
+        AT_FDCWD as usize,
+        fdp.as_ptr() as usize,
+        fd_host.as_mut_ptr() as usize,
+        fd_host.len() - 1,
+    );
+    if hlen <= 0 {
+        return sc3(SYS_GETDENTS64, fd as usize, dirp as usize, count);
+    }
+    let hlen = hlen as usize;
+    let upper = &state.vfs.upper_host[..state.vfs.upper_host_len];
+    if !crate::vfs::starts_with_component(&fd_host[..hlen], upper) {
+        return sc3(SYS_GETDENTS64, fd as usize, dirp as usize, count);
+    }
+    let rel = &fd_host[state.vfs.upper_host_len..hlen];
+
+    // Check whether an un-opaqued matching lower directory exists.
+    let mut lower_path = [0u8; PATH_MAX_LEN];
+    let mut has_lower_dir = false;
+    if let Some(lp1) = copy_slice(&mut lower_path, 0, &state.vfs.lower_host[..state.vfs.lower_host_len]) {
+        if let Some(lp2) = copy_slice(&mut lower_path, lp1, rel) {
+            if lp2 < PATH_MAX_LEN {
+                lower_path[lp2] = 0;
+                let mut lst = Stat::default();
+                if sc4(
+                    SYS_NEWFSTATAT,
+                    AT_FDCWD as usize,
+                    lower_path.as_ptr() as usize,
+                    &mut lst as *mut Stat as usize,
+                    0,
+                ) == 0
+                    && (lst.st_mode & S_IFMT) == S_IFDIR
+                {
+                    let mut opq = [0u8; PATH_MAX_LEN];
+                    let is_opaque = copy_slice(&mut opq, 0, &fd_host[..hlen])
+                        .and_then(|p| copy_slice(&mut opq, p, b"/.wh..wh..opq"))
+                        .map(|p| {
+                            if p >= PATH_MAX_LEN {
+                                false
+                            } else {
+                                opq[p] = 0;
+                                let mut ost = Stat::default();
+                                sc4(
+                                    SYS_NEWFSTATAT,
+                                    AT_FDCWD as usize,
+                                    opq.as_ptr() as usize,
+                                    &mut ost as *mut Stat as usize,
+                                    AT_SYMLINK_NOFOLLOW,
+                                ) == 0
+                            }
+                        })
+                        .unwrap_or(false);
+                    has_lower_dir = !is_opaque;
+                }
+            }
+        }
+    }
+
+    if !has_lower_dir {
+        loop {
+            let raw_n = sc3(SYS_GETDENTS64, fd as usize, dirp as usize, count);
+            if raw_n <= 0 {
+                return raw_n;
+            }
+            let out_n = strip_whiteouts_in_place(dirp, raw_n as usize);
+            if out_n > 0 {
+                return out_n as isize;
+            }
+        }
+    }
+
+    let mut ust = Stat::default();
+    if sc2(SYS_FSTAT, fd as usize, &mut ust as *mut Stat as usize) < 0 {
+        return sc3(SYS_GETDENTS64, fd as usize, dirp as usize, count);
+    }
+    let cur_off = sc3(SYS_LSEEK, fd as usize, 0, SEEK_CUR);
+
+    let mut slot_idx = MAX_DIR_MERGES;
+    let mut i = 0usize;
+    while i < MAX_DIR_MERGES {
+        let s = &state.dir_merges[i];
+        if s.active && s.fd == fd && s.dev == ust.st_dev && s.ino == ust.st_ino {
+            slot_idx = i;
+            break;
+        }
+        i += 1;
+    }
+    if slot_idx == MAX_DIR_MERGES {
+        let mut free = MAX_DIR_MERGES;
+        let mut j = 0usize;
+        while j < MAX_DIR_MERGES {
+            if !state.dir_merges[j].active {
+                free = j;
+                break;
+            }
+            j += 1;
+        }
+        slot_idx = if free < MAX_DIR_MERGES {
+            free
+        } else {
+            let idx = state.next_dir_merge % MAX_DIR_MERGES;
+            state.next_dir_merge = state.next_dir_merge.wrapping_add(1);
+            idx
+        };
+        state.dir_merges[slot_idx] = DirMergeEntry {
+            active: true,
+            fd,
+            dev: ust.st_dev,
+            ino: ust.st_ino,
+            in_lower: false,
+            done: false,
+            lower_off: 0,
+        };
+    } else if cur_off == 0 {
+        state.dir_merges[slot_idx].in_lower = false;
+        state.dir_merges[slot_idx].done = false;
+        state.dir_merges[slot_idx].lower_off = 0;
+    }
+
+    // Phase 1: stream upper directory entries, hiding `.wh.*` markers.
+    while !state.dir_merges[slot_idx].in_lower {
+        let raw_n = sc3(SYS_GETDENTS64, fd as usize, dirp as usize, count);
+        if raw_n < 0 {
+            return raw_n;
+        }
+        if raw_n > 0 {
+            let out_n = strip_whiteouts_in_place(dirp, raw_n as usize);
+            if out_n > 0 {
+                return out_n as isize;
+            }
+            continue;
+        }
+        state.dir_merges[slot_idx].in_lower = true;
+        state.dir_merges[slot_idx].lower_off = 0;
+    }
+
+    if state.dir_merges[slot_idx].done {
+        return 0;
+    }
+
+    // Phase 2: stream lower directory entries not shadowed by upper or `.wh.<name>`.
+    let lower_fd = sc4(
+        SYS_OPENAT,
+        AT_FDCWD as usize,
+        lower_path.as_ptr() as usize,
+        O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+        0,
+    );
+    if lower_fd < 0 {
+        state.dir_merges[slot_idx].done = true;
+        return 0;
+    }
+    let mut saved_off = state.dir_merges[slot_idx].lower_off;
+    if saved_off != 0 {
+        if sc3(SYS_LSEEK, lower_fd as usize, saved_off as usize, SEEK_SET) < 0 {
+            let _ = sc1(SYS_CLOSE, lower_fd as usize);
+            state.dir_merges[slot_idx].done = true;
+            return 0;
+        }
+    }
+
+    let mut tmp = [0u8; 4096];
+    let mut out_pos = 0usize;
+    loop {
+        let raw_n = sc3(SYS_GETDENTS64, lower_fd as usize, tmp.as_mut_ptr() as usize, tmp.len());
+        if raw_n < 0 {
+            let _ = sc1(SYS_CLOSE, lower_fd as usize);
+            state.dir_merges[slot_idx].lower_off = saved_off;
+            return if out_pos > 0 { out_pos as isize } else { raw_n };
+        }
+        if raw_n == 0 {
+            let _ = sc1(SYS_CLOSE, lower_fd as usize);
+            state.dir_merges[slot_idx].done = true;
+            state.dir_merges[slot_idx].lower_off = saved_off;
+            return out_pos as isize;
+        }
+        let raw_len = raw_n as usize;
+        let mut pos = 0usize;
+        while pos + 20 <= raw_len {
+            let reclen = u16::from_ne_bytes([tmp[pos + 16], tmp[pos + 17]]) as usize;
+            if reclen < 20 || pos + reclen > raw_len {
+                break;
+            }
+            let next_off = i64::from_ne_bytes([
+                tmp[pos + 8], tmp[pos + 9], tmp[pos + 10], tmp[pos + 11],
+                tmp[pos + 12], tmp[pos + 13], tmp[pos + 14], tmp[pos + 15],
+            ]);
+            let name_max = reclen - 19;
+            let mut nlen = 0usize;
+            while nlen < name_max && tmp[pos + 19 + nlen] != 0 {
+                nlen += 1;
+            }
+            let name = &tmp[pos + 19..pos + 19 + nlen];
+
+            let mut skip = nlen == 0
+                || eq_bytes(name, b".")
+                || eq_bytes(name, b"..")
+                || starts_with(name, b".wh.");
+
+            if !skip {
+                let mut name_nul = [0u8; PATH_MAX_LEN];
+                if copy_into_nul(&mut name_nul, name).is_ok() {
+                    let mut tst = Stat::default();
+                    if sc4(
+                        SYS_NEWFSTATAT,
+                        fd as usize,
+                        name_nul.as_ptr() as usize,
+                        &mut tst as *mut Stat as usize,
+                        AT_SYMLINK_NOFOLLOW,
+                    ) == 0
+                    {
+                        skip = true;
+                    }
+                }
+            }
+            if !skip {
+                let mut wh_nul = [0u8; PATH_MAX_LEN];
+                if let Some(p1) = copy_slice(&mut wh_nul, 0, b".wh.") {
+                    if let Some(p2) = copy_slice(&mut wh_nul, p1, name) {
+                        if p2 < PATH_MAX_LEN {
+                            wh_nul[p2] = 0;
+                            let mut wst = Stat::default();
+                            if sc4(
+                                SYS_NEWFSTATAT,
+                                fd as usize,
+                                wh_nul.as_ptr() as usize,
+                                &mut wst as *mut Stat as usize,
+                                AT_SYMLINK_NOFOLLOW,
+                            ) == 0
+                            {
+                                skip = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if skip {
+                saved_off = next_off;
+                pos += reclen;
+                continue;
+            }
+
+            if out_pos + reclen > count {
+                let _ = sc1(SYS_CLOSE, lower_fd as usize);
+                state.dir_merges[slot_idx].lower_off = saved_off;
+                return if out_pos == 0 { -EINVAL } else { out_pos as isize };
+            }
+
+            core::ptr::copy_nonoverlapping(tmp.as_ptr().add(pos), dirp.add(out_pos), reclen);
+            out_pos += reclen;
+            saved_off = next_off;
+            pos += reclen;
+        }
+
+        if out_pos > 0 {
+            let _ = sc1(SYS_CLOSE, lower_fd as usize);
+            state.dir_merges[slot_idx].lower_off = saved_off;
+            return out_pos as isize;
+        }
+    }
+}
+
 unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, bool) {
     let state = state_mut();
     let mut h1 = [0u8; PATH_MAX_LEN];
@@ -809,6 +1149,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             }
             rc
         }
+        SYS_GETDENTS64 => do_getdents64(state, a[0] as i32, a[1] as *mut u8, a[2]),
         SYS_STATX => {
             let flags = a[2];
             let rc = if (flags & AT_EMPTY_PATH) != 0 {
