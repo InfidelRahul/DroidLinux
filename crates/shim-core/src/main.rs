@@ -9,6 +9,7 @@ use core::panic::PanicInfo;
 
 use shim_core::abi::*;
 use shim_core::elf_loader::{load_guest_exec, CredValues, MAX_EXEC_ARGS, MAX_EXEC_ENVS};
+use shim_core::fakeroot_bridge::init_arena;
 use shim_core::handler::{activate_runtime, state_mut};
 use shim_core::proc_net::sync_dns_resolv_conf;
 use shim_core::syscall::{copy_cstr, cstr_len, eq_bytes, log_stderr, sc1};
@@ -42,6 +43,7 @@ fn print_usage() {
     log_stderr(
         b"Usage: ubuntushim [--root] [--rootfs DIR] [--overlay-lower DIR --overlay-upper DIR]\n\
           \x20                 [--run-dir DIR] [--android-dir DIR] [--preload SO] [--box64 BIN]\n\
+          \x20                 [--fakeroot-file PATH] [--fakeroot-fd FD]\n\
           \x20                 [--no-sysv-trap] [--sync-dns] -- <guest_cmd> [args...]\n",
     );
 }
@@ -67,6 +69,8 @@ pub extern "C" fn main(
     let mut android_dir_arg: Option<&[u8]> = None;
     let mut preload_arg: Option<&[u8]> = None;
     let mut box64_arg: Option<&[u8]> = None;
+    let mut fakeroot_file: Option<&[u8]> = None;
+    let mut fakeroot_fd: Option<i32> = None;
     let mut guest_idx = 0usize;
 
     let mut i = 1usize;
@@ -102,6 +106,19 @@ pub extern "C" fn main(
         } else if eq_bytes(arg, b"--box64") && (i + 1) < argc as usize {
             i += 1;
             box64_arg = Some(cstr_slice(unsafe { *argv.add(i) }));
+        } else if eq_bytes(arg, b"--fakeroot-file") && (i + 1) < argc as usize {
+            i += 1;
+            fakeroot_file = Some(cstr_slice(unsafe { *argv.add(i) }));
+        } else if eq_bytes(arg, b"--fakeroot-fd") && (i + 1) < argc as usize {
+            i += 1;
+            let raw_fd = cstr_slice(unsafe { *argv.add(i) });
+            let mut val: i32 = 0;
+            for &b in raw_fd {
+                if b.is_ascii_digit() {
+                    val = val.saturating_mul(10).saturating_add((b - b'0') as i32);
+                }
+            }
+            fakeroot_fd = Some(val);
         } else if eq_bytes(arg, b"-h") || eq_bytes(arg, b"--help") {
             print_usage();
             return 0;
@@ -146,6 +163,12 @@ pub extern "C" fn main(
     }
     if let Some(b64) = box64_arg {
         state.loader.set_box64(b64);
+    }
+    if fakeroot_fd.is_some() || fakeroot_file.is_some() {
+        if init_arena(state, fakeroot_fd, fakeroot_file).is_err() {
+            log_stderr(b"ubuntushim: failed to initialize fakeroot-shm arena\n");
+            return 3;
+        }
     }
 
     if do_dns_sync {

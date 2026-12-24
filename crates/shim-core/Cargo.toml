@@ -13,3 +13,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "ubuntushim"
 path = "src/main.rs"
+
+[dependencies]
+fakeroot-shm = { path = "../fakeroot-shm" }
