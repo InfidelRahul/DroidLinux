@@ -1,0 +1,465 @@
+//! JNI bridge (`libdesktop_host.so`) for DroidLinux Kotlin Android shell.
+//!
+//! - Phase 3: blits committed `wl_shm` frames to `SurfaceView` via `ANativeWindow_lock`.
+//! - Phase 4: submits `AHardwareBuffer` + acquire fence via `ASurfaceTransaction_setBuffer`.
+//! - Bridges pointer, keyboard, touch, clipboard, IME text, external output mode,
+//!   and fast OverlayFS profile resets.
+
+use std::ffi::{c_void, CStr};
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use wayland_bridge::audio_bridge::run_audio_bridge;
+use wayland_bridge::vaapi_bridge::run_vaapi_bridge;
+use wayland_bridge::{DisplayConfig, FramePayload, InputEvent, WaylandCompositor};
+
+// Minimal JNI types with verified table indices (`GetStringUTFChars=169`, `ReleaseStringUTFChars=170`).
+pub type JNIEnv = *mut *const *const c_void;
+pub type JObject = *mut c_void;
+pub type JString = *mut c_void;
+pub type JBoolean = u8;
+pub type JInt = i32;
+pub type JDouble = f64;
+
+const JNI_GET_STRING_UTF_CHARS: usize = 169;
+const JNI_RELEASE_STRING_UTF_CHARS: usize = 170;
+const RTLD_LAZY: i32 = 1;
+const WINDOW_FORMAT_RGBA_8888: i32 = 1;
+
+#[repr(C)]
+struct ANativeWindowBuffer {
+    width: i32,
+    height: i32,
+    stride: i32,
+    format: i32,
+    bits: *mut u8,
+    reserved: [u32; 6],
+}
+
+extern "C" {
+    fn dlopen(filename: *const u8, flag: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+}
+
+struct AndroidGfxApi {
+    from_surface: extern "C" fn(JNIEnv, JObject) -> *mut c_void,
+    release_window: extern "C" fn(*mut c_void),
+    set_geometry: extern "C" fn(*mut c_void, i32, i32, i32) -> i32,
+    lock: extern "C" fn(*mut c_void, *mut ANativeWindowBuffer, *mut c_void) -> i32,
+    unlock_and_post: extern "C" fn(*mut c_void) -> i32,
+    sc_create_from_window: Option<extern "C" fn(*mut c_void, *const u8) -> *mut c_void>,
+    sc_release: Option<extern "C" fn(*mut c_void)>,
+    tx_create: Option<extern "C" fn() -> *mut c_void>,
+    tx_delete: Option<extern "C" fn(*mut c_void)>,
+    tx_set_buffer: Option<extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32)>,
+    tx_apply: Option<extern "C" fn(*mut c_void)>,
+    ahb_recv: Option<extern "C" fn(i32, *mut *mut c_void) -> i32>,
+    ahb_release: Option<extern "C" fn(*mut c_void)>,
+}
+
+impl AndroidGfxApi {
+    fn load() -> Option<Self> {
+        unsafe {
+            let h = dlopen(b"libandroid.so\0".as_ptr(), RTLD_LAZY);
+            if h.is_null() {
+                return None;
+            }
+            macro_rules! req {
+                ($s:expr) => {{
+                    let p = dlsym(h, $s.as_ptr());
+                    if p.is_null() {
+                        return None;
+                    }
+                    core::mem::transmute(p)
+                }};
+            }
+            macro_rules! opt {
+                ($s:expr) => {{
+                    let p = dlsym(h, $s.as_ptr());
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(core::mem::transmute(p))
+                    }
+                }};
+            }
+            Some(Self {
+                from_surface: req!(b"ANativeWindow_fromSurface\0"),
+                release_window: req!(b"ANativeWindow_release\0"),
+                set_geometry: req!(b"ANativeWindow_setBuffersGeometry\0"),
+                lock: req!(b"ANativeWindow_lock\0"),
+                unlock_and_post: req!(b"ANativeWindow_unlockAndPost\0"),
+                sc_create_from_window: opt!(b"ASurfaceControl_createFromWindow\0"),
+                sc_release: opt!(b"ASurfaceControl_release\0"),
+                tx_create: opt!(b"ASurfaceTransaction_create\0"),
+                tx_delete: opt!(b"ASurfaceTransaction_delete\0"),
+                tx_set_buffer: opt!(b"ASurfaceTransaction_setBuffer\0"),
+                tx_apply: opt!(b"ASurfaceTransaction_apply\0"),
+                ahb_recv: opt!(b"AHardwareBuffer_recvHandleFromUnixSocket\0"),
+                ahb_release: opt!(b"AHardwareBuffer_release\0"),
+            })
+        }
+    }
+}
+
+struct SurfaceTarget {
+    api: AndroidGfxApi,
+    window: *mut c_void,
+    control: *mut c_void,
+}
+
+unsafe impl Send for SurfaceTarget {}
+
+impl SurfaceTarget {
+    fn from_surface(env: JNIEnv, surface: JObject) -> Option<Self> {
+        let api = AndroidGfxApi::load()?;
+        let window = (api.from_surface)(env, surface);
+        if window.is_null() {
+            return None;
+        }
+        let control = api
+            .sc_create_from_window
+            .map(|f| f(window, b"DroidLinux\0".as_ptr()))
+            .unwrap_or(core::ptr::null_mut());
+        Some(Self { api, window, control })
+    }
+
+    fn blit_shm(&self, width: u32, height: u32, stride: u32, pixels: &[u8]) {
+        let _ = (self.api.set_geometry)(
+            self.window,
+            width as i32,
+            height as i32,
+            WINDOW_FORMAT_RGBA_8888,
+        );
+        let mut buf = ANativeWindowBuffer {
+            width: 0,
+            height: 0,
+            stride: 0,
+            format: 0,
+            bits: core::ptr::null_mut(),
+            reserved: [0; 6],
+        };
+        if (self.api.lock)(self.window, &mut buf, core::ptr::null_mut()) != 0 || buf.bits.is_null() {
+            return;
+        }
+        let rows = (height as usize).min(buf.height.max(0) as usize);
+        let cols = (width as usize).min(buf.width.max(0) as usize);
+        let dst_stride_bytes = buf.stride.max(0) as usize * 4;
+        for y in 0..rows {
+            let src_row = y * stride as usize;
+            let dst_row = y * dst_stride_bytes;
+            for x in 0..cols {
+                let si = src_row + x * 4;
+                if si + 3 >= pixels.len() {
+                    break;
+                }
+                // Wayland ARGB8888 little-endian is [B, G, R, A]; Android RGBA_8888 is [R, G, B, A].
+                unsafe {
+                    let dp = buf.bits.add(dst_row + x * 4);
+                    *dp = pixels[si + 2];
+                    *dp.add(1) = pixels[si + 1];
+                    *dp.add(2) = pixels[si];
+                    *dp.add(3) = pixels[si + 3];
+                }
+            }
+        }
+        let _ = (self.api.unlock_and_post)(self.window);
+    }
+
+    fn submit_dmabuf(&self, fd: i32, acquire_fence_fd: i32) {
+        if self.control.is_null() {
+            return;
+        }
+        let (Some(tx_create), Some(tx_set), Some(tx_apply), Some(tx_del), Some(ahb_recv)) = (
+            self.api.tx_create,
+            self.api.tx_set_buffer,
+            self.api.tx_apply,
+            self.api.tx_delete,
+            self.api.ahb_recv,
+        ) else {
+            return;
+        };
+        let mut ahb: *mut c_void = core::ptr::null_mut();
+        if ahb_recv(fd, &mut ahb) != 0 || ahb.is_null() {
+            return;
+        }
+        let tx = tx_create();
+        if !tx.is_null() {
+            tx_set(tx, self.control, ahb, acquire_fence_fd);
+            tx_apply(tx);
+            tx_del(tx);
+        }
+        if let Some(rel) = self.api.ahb_release {
+            rel(ahb);
+        }
+    }
+}
+
+impl Drop for SurfaceTarget {
+    fn drop(&mut self) {
+        if !self.control.is_null() {
+            if let Some(rel) = self.api.sc_release {
+                rel(self.control);
+            }
+        }
+        if !self.window.is_null() {
+            (self.api.release_window)(self.window);
+        }
+    }
+}
+
+struct HostState {
+    compositor: Option<Arc<WaylandCompositor>>,
+    target: Arc<Mutex<Option<SurfaceTarget>>>,
+}
+
+static HOST: Mutex<Option<HostState>> = Mutex::new(None);
+
+unsafe fn jstring_to_string(env: JNIEnv, s: JString) -> String {
+    if env.is_null() || s.is_null() {
+        return String::new();
+    }
+    let table = *env;
+    let get_utf: extern "C" fn(JNIEnv, JString, *mut JBoolean) -> *const i8 =
+        core::mem::transmute(*table.add(JNI_GET_STRING_UTF_CHARS));
+    let rel_utf: extern "C" fn(JNIEnv, JString, *const i8) =
+        core::mem::transmute(*table.add(JNI_RELEASE_STRING_UTF_CHARS));
+    let ptr = get_utf(env, s, core::ptr::null_mut());
+    if ptr.is_null() {
+        return String::new();
+    }
+    let res = CStr::from_ptr(ptr as *const _).to_string_lossy().into_owned();
+    rel_utf(env, s, ptr);
+    res
+}
+
+fn push_input(ev: InputEvent) {
+    if let Ok(guard) = HOST.lock() {
+        if let Some(ref st) = *guard {
+            if let Some(ref comp) = st.compositor {
+                comp.push_input(ev);
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStartHost(
+    env: JNIEnv,
+    _cls: JObject,
+    run_dir_j: JString,
+    width: JInt,
+    height: JInt,
+    refresh_hz: JInt,
+    seamless: JBoolean,
+) -> JBoolean {
+    let run_dir = jstring_to_string(env, run_dir_j);
+    let cfg = DisplayConfig {
+        width: width.max(320) as u32,
+        height: height.max(240) as u32,
+        refresh_mhz: refresh_hz.max(30) as u32 * 1000,
+        scale: 1,
+        seamless_mode: seamless != 0,
+    };
+    let comp = match WaylandCompositor::new(&run_dir, cfg) {
+        Ok(c) => Arc::new(c),
+        Err(_) => return 0,
+    };
+    let target = Arc::new(Mutex::new(None::<SurfaceTarget>));
+    let cb_target = Arc::clone(&target);
+    comp.set_frame_callback(Arc::new(move |frame| {
+        if let Ok(guard) = cb_target.lock() {
+            if let Some(ref surf) = *guard {
+                match frame {
+                    FramePayload::Shm { width, height, stride, pixels, .. } => {
+                        surf.blit_shm(width, height, stride, &pixels);
+                    }
+                    FramePayload::DmaBuf { fd, acquire_fence_fd, .. } => {
+                        surf.submit_dmabuf(fd, acquire_fence_fd);
+                    }
+                }
+            }
+        }
+    }));
+
+    let c_run = Arc::clone(&comp);
+    thread::spawn(move || {
+        let _ = c_run.run();
+    });
+    let a_dir = run_dir.clone();
+    thread::spawn(move || {
+        let _ = run_audio_bridge(&a_dir);
+    });
+    let v_dir = run_dir.clone();
+    thread::spawn(move || {
+        let _ = run_vaapi_bridge(&v_dir);
+    });
+
+    if let Ok(mut guard) = HOST.lock() {
+        *guard = Some(HostState { compositor: Some(comp), target });
+    }
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStopHost(
+    _env: JNIEnv,
+    _cls: JObject,
+) {
+    if let Ok(mut guard) = HOST.lock() {
+        *guard = None;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeAttachSurface(
+    env: JNIEnv,
+    _cls: JObject,
+    surface: JObject,
+) {
+    if let Some(tgt) = SurfaceTarget::from_surface(env, surface) {
+        if let Ok(guard) = HOST.lock() {
+            if let Some(ref st) = *guard {
+                *st.target.lock().unwrap() = Some(tgt);
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeDetachSurface(
+    _env: JNIEnv,
+    _cls: JObject,
+) {
+    if let Ok(guard) = HOST.lock() {
+        if let Some(ref st) = *guard {
+            *st.target.lock().unwrap() = None;
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeUpdateOutput(
+    _env: JNIEnv,
+    _cls: JObject,
+    width: JInt,
+    height: JInt,
+    refresh_hz: JInt,
+) {
+    if let Ok(guard) = HOST.lock() {
+        if let Some(ref st) = *guard {
+            if let Some(ref comp) = st.compositor {
+                comp.update_output_mode(
+                    width.max(320) as u32,
+                    height.max(240) as u32,
+                    refresh_hz.max(30) as u32 * 1000,
+                );
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePointerMotion(
+    _env: JNIEnv,
+    _cls: JObject,
+    x: JDouble,
+    y: JDouble,
+) {
+    push_input(InputEvent::PointerMotion { x, y });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePointerButton(
+    _env: JNIEnv,
+    _cls: JObject,
+    button: JInt,
+    pressed: JBoolean,
+) {
+    push_input(InputEvent::PointerButton { button: button as u32, pressed: pressed != 0 });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePointerAxis(
+    _env: JNIEnv,
+    _cls: JObject,
+    vertical: JDouble,
+    horizontal: JDouble,
+) {
+    push_input(InputEvent::PointerAxis { vertical, horizontal });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeKey(
+    _env: JNIEnv,
+    _cls: JObject,
+    keycode: JInt,
+    pressed: JBoolean,
+) {
+    push_input(InputEvent::Key { keycode: keycode as u32, pressed: pressed != 0 });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeTouch(
+    _env: JNIEnv,
+    _cls: JObject,
+    id: JInt,
+    action: JInt,
+    x: JDouble,
+    y: JDouble,
+) {
+    let ev = match action {
+        0 => InputEvent::TouchDown { id, x, y },
+        1 => InputEvent::TouchUp { id },
+        _ => InputEvent::TouchMotion { id, x, y },
+    };
+    push_input(ev);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeSetClipboard(
+    env: JNIEnv,
+    _cls: JObject,
+    text_j: JString,
+) {
+    push_input(InputEvent::ClipboardSet { text: jstring_to_string(env, text_j) });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeCommitText(
+    env: JNIEnv,
+    _cls: JObject,
+    text_j: JString,
+) {
+    push_input(InputEvent::TextCommit { text: jstring_to_string(env, text_j) });
+}
+
+/// Fast `< 2s` OverlayFS profile reset: wipes `upperDir` atomically and recreates it empty.
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeResetOverlay(
+    env: JNIEnv,
+    _cls: JObject,
+    upper_dir_j: JString,
+) -> JBoolean {
+    let upper = jstring_to_string(env, upper_dir_j);
+    if upper.is_empty() {
+        return 0;
+    }
+    let path = Path::new(&upper);
+    let trash = format!("{upper}.reset-tmp");
+    let trash_path = Path::new(&trash);
+    let _ = fs::remove_dir_all(trash_path);
+    let renamed = path.exists() && fs::rename(path, trash_path).is_ok();
+    if fs::create_dir_all(path).is_err() {
+        return 0;
+    }
+    if renamed {
+        // Reap old upper dir asynchronously so UI reset returns immediately (< 50 ms).
+        thread::spawn(move || {
+            let _ = fs::remove_dir_all(&trash);
+        });
+    }
+    1
+}

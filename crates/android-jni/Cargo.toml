@@ -1,0 +1,15 @@
+[package]
+name = "android-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "JNI bridge (libdesktop_host.so) connecting Kotlin shell to wayland-bridge, ANativeWindow, and AHardwareBuffer"
+
+[lib]
+name = "desktop_host"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+wayland-bridge = { path = "../wayland-bridge" }

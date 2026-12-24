@@ -12,6 +12,7 @@ members = [
     "crates/fakeroot-shm",
     "crates/logind-shim",
     "crates/wayland-bridge",
+    "crates/android-jni",
 ]
 
 [workspace.package]
