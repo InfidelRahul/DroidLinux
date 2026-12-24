@@ -222,7 +222,12 @@ export MUTTER_DEBUG_DUMMY_MODE_SPECS="${'$'}{MUTTER_DEBUG_DUMMY_MODE_SPECS:-1280
 export G_MESSAGES_DEBUG=
 
 echo "[session] shell started"
-echo "[session] uid=$(id -u) gid=$(id -g) wayland=${'$'}WAYLAND_DISPLAY xdg=${'$'}XDG_RUNTIME_DIR"
+UID_VAL="$(id -u 2>/dev/null || true)"
+GID_VAL="$(id -g 2>/dev/null || true)"
+echo "[session] uid=${'$'}UID_VAL gid=${'$'}GID_VAL wayland=${'$'}WAYLAND_DISPLAY xdg=${'$'}XDG_RUNTIME_DIR"
+if [ -z "${'$'}UID_VAL" ]; then
+    ls -la /usr/bin/id /usr/lib/cargo/bin/coreutils/id 2>&1 || true
+fi
 mkdir -p "${'$'}XDG_RUNTIME_DIR" /run/dbus
 chmod 0700 "${'$'}XDG_RUNTIME_DIR"
 
@@ -237,13 +242,42 @@ if [ -f /etc/os-release ]; then
 fi
 
 if command -v gnome-shell >/dev/null 2>&1; then
-    echo "[session] Launching gnome-shell --nested --wayland"
-    if command -v dbus-run-session >/dev/null 2>&1; then
-        exec dbus-run-session -- gnome-shell --nested --wayland
-    else
-        echo "[session] WARNING: dbus-run-session missing; starting gnome-shell directly"
-        exec gnome-shell --nested --wayland
+    echo "[session] $(gnome-shell --version 2>&1 || echo 'gnome-shell version unknown')"
+    HELP_OUT="$(gnome-shell --help 2>&1 || true)"
+    GS_ARGS=""
+    if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--devkit'; then
+        if [ -x /usr/libexec/mutter-devkit ] || command -v mutter-devkit >/dev/null 2>&1; then
+            GS_ARGS="--devkit --wayland"
+        else
+            echo "[session] WARNING: gnome-shell supports --devkit (GNOME 49+), but mutter-devkit is missing."
+            echo "[session] Install with: apt update && apt install -y mutter-dev-bin"
+            ls -la /usr/libexec/mutter* 2>&1 || true
+            if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--nested'; then
+                GS_ARGS="--nested --wayland"
+            fi
+        fi
+    elif printf '%s' "${'$'}HELP_OUT" | grep -q -- '--nested'; then
+        GS_ARGS="--nested --wayland"
     fi
+
+    if [ -n "${'$'}GS_ARGS" ]; then
+        echo "[session] Launching gnome-shell ${'$'}GS_ARGS"
+        if command -v dbus-run-session >/dev/null 2>&1; then
+            exec dbus-run-session -- gnome-shell ${'$'}GS_ARGS
+        else
+            echo "[session] WARNING: dbus-run-session missing; starting gnome-shell directly"
+            exec gnome-shell ${'$'}GS_ARGS
+        fi
+    fi
+
+    echo "[session] Supported gnome-shell flags:"
+    printf '%s\n' "${'$'}HELP_OUT"
+    if command -v weston >/dev/null 2>&1; then
+        echo "[session] Falling back to weston --backend=wayland-backend.so"
+        exec weston --backend=wayland-backend.so
+    fi
+    echo "[session] ERROR: No supported nested GNOME backend available (install mutter-dev-bin for Ubuntu 26.04)."
+    exit 12
 fi
 
 if command -v weston >/dev/null 2>&1; then

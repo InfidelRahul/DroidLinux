@@ -18,7 +18,7 @@ import java.util.concurrent.Executors
  *  - `wayland-bridge` + `aaudio.sock` + `vaapi.sock` (hosted via `NativeBridge`)
  *  - `liblogindshim.so` (`org.freedesktop.login1`)
  *  - `libgpuhost.so` (Vulkan Venus/PanVK proxy & GPU selector)
- *  - `libubuntushim.so` (`--clean-env --trace-exec`, nested `gnome-shell --nested --wayland`)
+ *  - `libubuntushim.so` (`--clean-env --trace-exec`, nested `gnome-shell --devkit/--nested --wayland`)
  *
  * Streams all stdout/stderr into `files/run/session.log` so boot issues are immediately visible.
  */
