@@ -235,6 +235,7 @@ export WAYLAND_DISPLAY="${'$'}{WAYLAND_DISPLAY:-/run/android-bridge/wayland-0}"
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=GNOME
 export GDK_BACKEND=wayland
+export GDK_DEBUG=no-portals
 export NO_AT_BRIDGE=1
 export GTK_A11Y=none
 export GTK_USE_PORTAL=0
@@ -342,7 +343,43 @@ if command -v gnome-shell >/dev/null 2>&1; then
     if [ -n "${'$'}GS_ARGS" ]; then
         echo "[session] Launching gnome-shell ${'$'}GS_ARGS"
         if command -v dbus-run-session >/dev/null 2>&1; then
-            dbus-run-session -- gnome-shell ${'$'}GS_ARGS
+            dbus-run-session -- /bin/bash -c '
+                PW_PID=""
+                WP_PID=""
+                cleanup_pw() {
+                    if [ -n "${'$'}WP_PID" ]; then kill "${'$'}WP_PID" 2>/dev/null || true; fi
+                    if [ -n "${'$'}PW_PID" ]; then kill "${'$'}PW_PID" 2>/dev/null || true; fi
+                }
+                trap cleanup_pw EXIT INT TERM
+                rm -f "${'$'}XDG_RUNTIME_DIR/pipewire-0" "${'$'}XDG_RUNTIME_DIR/pipewire-0.lock" \
+                      "${'$'}XDG_RUNTIME_DIR/pipewire-0-manager" "${'$'}XDG_RUNTIME_DIR/pipewire-0-manager.lock"
+                if command -v pipewire >/dev/null 2>&1; then
+                    pipewire &
+                    PW_PID=${'$'}!
+                    j=0
+                    while [ "${'$'}j" -lt 40 ]; do
+                        [ -S "${'$'}XDG_RUNTIME_DIR/pipewire-0" ] && break
+                        sleep 0.05
+                        j=${'$'}((j + 1))
+                    done
+                    if [ -S "${'$'}XDG_RUNTIME_DIR/pipewire-0" ]; then
+                        echo "[session] pipewire ready at ${'$'}XDG_RUNTIME_DIR/pipewire-0 (pid=${'$'}PW_PID)"
+                    else
+                        echo "[session] WARNING: pipewire-0 socket did not appear"
+                    fi
+                    if command -v wireplumber >/dev/null 2>&1; then
+                        wireplumber &
+                        WP_PID=${'$'}!
+                        sleep 0.1
+                        echo "[session] wireplumber started (pid=${'$'}WP_PID)"
+                    fi
+                else
+                    echo "[session] WARNING: pipewire binary missing"
+                fi
+                GS_RC=0
+                gnome-shell "${'$'}@" || GS_RC=${'$'}?
+                exit "${'$'}GS_RC"
+            ' droidlinux-session ${'$'}GS_ARGS
         else
             echo "[session] WARNING: dbus-run-session missing; starting gnome-shell directly"
             gnome-shell ${'$'}GS_ARGS
