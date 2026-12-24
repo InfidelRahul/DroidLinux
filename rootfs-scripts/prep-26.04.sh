@@ -113,6 +113,7 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-/run/android-bridge/wayland-0}"
 export DBUS_SYSTEM_BUS_ADDRESS="${DBUS_SYSTEM_BUS_ADDRESS:-unix:path=/run/dbus/system_bus_socket}"
 export GDK_BACKEND=wayland
+export GDK_DEBUG=no-portals
 export NO_AT_BRIDGE=1
 export GTK_A11Y=none
 export GTK_USE_PORTAL=0
@@ -174,7 +175,35 @@ if printf '%s' "$HELP_OUT" | grep -q -- '--devkit'; then
         if printf '%s' "$HELP_OUT" | grep -q -- '--wayland-display'; then
             GS_ARGS+=(--wayland-display wayland-1)
         fi
-        dbus-run-session -- gnome-shell "${GS_ARGS[@]}"
+        dbus-run-session -- /bin/bash -c '
+            PW_PID=""
+            WP_PID=""
+            cleanup_pw() {
+                [[ -n "$WP_PID" ]] && kill "$WP_PID" 2>/dev/null || true
+                [[ -n "$PW_PID" ]] && kill "$PW_PID" 2>/dev/null || true
+            }
+            trap cleanup_pw EXIT INT TERM
+            rm -f "$XDG_RUNTIME_DIR/pipewire-0" "$XDG_RUNTIME_DIR/pipewire-0.lock" \
+                  "$XDG_RUNTIME_DIR/pipewire-0-manager" "$XDG_RUNTIME_DIR/pipewire-0-manager.lock"
+            if command -v pipewire >/dev/null 2>&1; then
+                pipewire &
+                PW_PID=$!
+                j=0
+                while [[ "$j" -lt 40 ]]; do
+                    [[ -S "$XDG_RUNTIME_DIR/pipewire-0" ]] && break
+                    sleep 0.05
+                    j=$((j + 1))
+                done
+                if command -v wireplumber >/dev/null 2>&1; then
+                    wireplumber &
+                    WP_PID=$!
+                    sleep 0.1
+                fi
+            fi
+            GS_RC=0
+            gnome-shell "$@" || GS_RC=$?
+            exit "$GS_RC"
+        ' droidlinux-session "${GS_ARGS[@]}"
         exit $?
     fi
     echo "ERROR: gnome-shell supports --devkit (GNOME 49+), but mutter-devkit is missing. Install mutter-dev-bin." >&2
