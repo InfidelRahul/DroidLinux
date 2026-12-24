@@ -257,7 +257,10 @@ pub extern "C" fn main(
         }
     };
 
-    // Install SIGSYS handler on 64 KiB sigaltstack + seccomp-BPF filter BEFORE entering guest.
+    // Capture host binary path (e.g. `.../libubuntushim.so`) before seccomp intercepts readlinkat.
+    state.vfs.capture_host_exe();
+
+    // Install SIGSYS handler on 512 KiB sigaltstack + seccomp-BPF filter BEFORE entering guest.
     if unsafe { activate_runtime(trap_sysv) }.is_err() {
         log_stderr(b"ubuntushim: failed to install sigaltstack/seccomp runtime\n");
         return 4;

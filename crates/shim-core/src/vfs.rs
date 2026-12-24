@@ -90,6 +90,10 @@ pub struct VfsState {
     // Virtual `/proc/self/comm` (guest basename).
     pub comm_guest: [u8; 64],
     pub comm_len: usize,
+
+    // Real host executable path (e.g. `.../libubuntushim.so`), captured before seccomp.
+    pub host_exe: [u8; PATH_MAX_LEN],
+    pub host_exe_len: usize,
 }
 
 impl VfsState {
@@ -122,6 +126,8 @@ impl VfsState {
             cmdline_len: 0,
             comm_guest: [0u8; 64],
             comm_len: 0,
+            host_exe: [0u8; PATH_MAX_LEN],
+            host_exe_len: 0,
         }
     }
 
@@ -203,6 +209,42 @@ impl VfsState {
 
     pub fn comm(&self) -> &[u8] {
         &self.comm_guest[..self.comm_len]
+    }
+
+    pub fn capture_host_exe(&mut self) {
+        let mut buf = [0u8; PATH_MAX_LEN];
+        let n = unsafe {
+            sc4(
+                SYS_READLINKAT,
+                AT_FDCWD as usize,
+                b"/proc/self/exe\0".as_ptr() as usize,
+                buf.as_mut_ptr() as usize,
+                buf.len() - 1,
+            )
+        };
+        if n > 0 {
+            if let Ok(len) = copy_into_nul(&mut self.host_exe, &buf[..n as usize]) {
+                self.host_exe_len = len;
+            }
+        }
+    }
+
+    pub fn host_exe(&self) -> &[u8] {
+        &self.host_exe[..self.host_exe_len]
+    }
+
+    pub fn is_host_exe(&self, path: &[u8]) -> bool {
+        if self.host_exe_len == 0 {
+            return false;
+        }
+        let he = &self.host_exe[..self.host_exe_len];
+        if eq_bytes(path, he) {
+            return true;
+        }
+        const DELETED: &[u8] = b" (deleted)";
+        path.len() == he.len() + DELETED.len()
+            && starts_with(path, he)
+            && path.ends_with(DELETED)
     }
 
     pub fn populate_prefix_cache(&mut self) {
@@ -320,22 +362,22 @@ impl VfsState {
             }
         }
 
-        // Virtual /proc special files
+        // Virtual /proc special files (including /proc/<pid|self|thread-self>/task/<tid>/*).
         if eq_bytes(norm, b"/proc/self/exe")
             || eq_bytes(norm, b"/proc/thread-self/exe")
-            || is_proc_self_suffix(norm, b"/exe")
+            || is_proc_self_suffix(norm, b"/exe", true)
         {
             return Ok(Some((ResolvedKind::ProcSelfExe, 0)));
         }
         if eq_bytes(norm, b"/proc/self/cmdline")
             || eq_bytes(norm, b"/proc/thread-self/cmdline")
-            || is_proc_self_suffix(norm, b"/cmdline")
+            || is_proc_self_suffix(norm, b"/cmdline", true)
         {
             return Ok(Some((ResolvedKind::ProcSelfCmdline, 0)));
         }
         if eq_bytes(norm, b"/proc/self/comm")
             || eq_bytes(norm, b"/proc/thread-self/comm")
-            || is_proc_self_suffix(norm, b"/comm")
+            || is_proc_self_suffix(norm, b"/comm", false)
         {
             return Ok(Some((ResolvedKind::ProcSelfComm, 0)));
         }
@@ -1033,7 +1075,32 @@ fn has_remaining_components(rem: &[u8]) -> bool {
     false
 }
 
-fn is_proc_self_suffix(norm: &[u8], suffix: &[u8]) -> bool {
+fn is_all_digits(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_self_pid_or_tid(bytes: &[u8]) -> bool {
+    if !is_all_digits(bytes) {
+        return false;
+    }
+    let mut pid = 0u64;
+    for &b in bytes {
+        pid = pid.saturating_mul(10).saturating_add((b - b'0') as u64);
+    }
+    let self_pid = unsafe { sc0(SYS_GETPID) };
+    let self_tid = unsafe { sc0(SYS_GETTID) };
+    (self_pid > 0 && pid == self_pid as u64) || (self_tid > 0 && pid == self_tid as u64)
+}
+
+fn is_proc_self_suffix(norm: &[u8], suffix: &[u8], allow_sibling_tid: bool) -> bool {
     if !starts_with(norm, b"/proc/") || !norm.ends_with(suffix) {
         return false;
     }
@@ -1041,16 +1108,29 @@ fn is_proc_self_suffix(norm: &[u8], suffix: &[u8]) -> bool {
     if mid.is_empty() {
         return false;
     }
-    let mut pid = 0u64;
-    for &b in mid {
-        if !b.is_ascii_digit() {
-            return false;
-        }
-        pid = pid.saturating_mul(10).saturating_add((b - b'0') as u64);
+    if is_self_pid_or_tid(mid) {
+        return true;
     }
-    let self_pid = unsafe { sc0(SYS_GETPID) };
-    let self_tid = unsafe { sc0(SYS_GETTID) };
-    (self_pid > 0 && pid == self_pid as u64) || (self_tid > 0 && pid == self_tid as u64)
+    // Match `/proc/<self|thread-self|pid|tid>/task/<tid>/<suffix>`.
+    const TASK_SEP: &[u8] = b"/task/";
+    let mut i = 0usize;
+    while i + TASK_SEP.len() < mid.len() {
+        if eq_bytes(&mid[i..i + TASK_SEP.len()], TASK_SEP) {
+            let owner = &mid[..i];
+            let tid_part = &mid[i + TASK_SEP.len()..];
+            let owner_ok = eq_bytes(owner, b"self")
+                || eq_bytes(owner, b"thread-self")
+                || is_self_pid_or_tid(owner);
+            let tid_ok = if allow_sibling_tid {
+                is_all_digits(tid_part)
+            } else {
+                is_self_pid_or_tid(tid_part)
+            };
+            return owner_ok && tid_ok;
+        }
+        i += 1;
+    }
+    false
 }
 
 pub fn split_parent_base(path: &[u8]) -> (&[u8], &[u8]) {

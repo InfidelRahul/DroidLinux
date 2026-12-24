@@ -217,9 +217,37 @@ fn do_openat(
                 _ => -ENOENT,
             }
         }
-        ResolvedKind::RelativeDirFd => unsafe {
-            sc4(SYS_OPENAT, dirfd as usize, host.as_ptr() as usize, flags, mode)
-        },
+        ResolvedKind::RelativeDirFd => {
+            // Prevent opening host `libubuntushim.so` via `openat(dirfd("/proc/self"), "exe", ...)`.
+            if eq_bytes(&raw[..len], b"exe") || raw[..len].ends_with(b"/exe") {
+                let mut probe = [0u8; PATH_MAX_LEN];
+                let pn = unsafe {
+                    sc4(
+                        SYS_READLINKAT,
+                        dirfd as usize,
+                        host.as_ptr() as usize,
+                        probe.as_mut_ptr() as usize,
+                        probe.len(),
+                    )
+                };
+                if pn > 0 && state.vfs.is_host_exe(&probe[..pn as usize]) {
+                    let exe_len = state.vfs.exe_len;
+                    let mut exe_copy = [0u8; PATH_MAX_LEN];
+                    exe_copy[..exe_len].copy_from_slice(&state.vfs.exe_guest[..exe_len]);
+                    let mut eh = [0u8; PATH_MAX_LEN];
+                    let mut eg = [0u8; PATH_MAX_LEN];
+                    return match state.vfs.resolve(AT_FDCWD, &exe_copy[..exe_len], true, false, &mut eh, &mut eg) {
+                        Ok((ResolvedKind::HostPath, _, _)) => unsafe {
+                            sc4(SYS_OPENAT, AT_FDCWD as usize, eh.as_ptr() as usize, flags, mode)
+                        },
+                        _ => -ENOENT,
+                    };
+                }
+            }
+            unsafe {
+                sc4(SYS_OPENAT, dirfd as usize, host.as_ptr() as usize, flags, mode)
+            }
+        }
         ResolvedKind::HostPath => {
             if state.vfs.overlay_active && for_write {
                 let (parent, _) = crate::vfs::split_parent_base(&guest[..glen]);
@@ -511,11 +539,31 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             rc
         }
         SYS_READLINKAT => {
+            let dirfd = a[0] as i32;
             let buf = a[2] as *mut u8;
             let bufsiz = a[3];
-            match resolve_simple(state, a[0] as i32, a[1] as *const u8, false, false, &mut h1, &mut g1) {
+            let mut raw = [0u8; PATH_MAX_LEN];
+            let raw_len = match copy_cstr(a[1] as *const u8, &mut raw) {
+                Ok(n) => n,
+                Err(e) => return (e, false),
+            };
+            let resolved = if raw_len == 0 && dirfd != AT_FDCWD {
+                // Linux allows empty pathname in readlinkat(fd, "", ...) for O_PATH symlink fds.
+                h1[0] = 0;
+                Ok((ResolvedKind::RelativeDirFd, 0, 0))
+            } else {
+                state.vfs.resolve(dirfd, &raw[..raw_len], false, false, &mut h1, &mut g1)
+            };
+            match resolved {
                 Ok((ResolvedKind::ProcSelfExe, _, _)) => {
                     let exe = state.vfs.exe();
+                    if state.trace_exec {
+                        log_stderr(b"[ubuntushim readlink exe] ");
+                        log_stderr(&raw[..raw_len]);
+                        log_stderr(b" -> ");
+                        log_stderr(exe);
+                        log_stderr(b"\n");
+                    }
                     let n = exe.len().min(bufsiz);
                     if !buf.is_null() && n > 0 {
                         core::ptr::copy_nonoverlapping(exe.as_ptr(), buf, n);
@@ -523,7 +571,31 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                     n as isize
                 }
                 Ok((ResolvedKind::RelativeDirFd, _, _)) => {
-                    sc4(SYS_READLINKAT, a[0], h1.as_ptr() as usize, a[2], bufsiz)
+                    let mut tmp = [0u8; PATH_MAX_LEN];
+                    let n = sc4(SYS_READLINKAT, dirfd as usize, h1.as_ptr() as usize, tmp.as_mut_ptr() as usize, tmp.len());
+                    if n < 0 {
+                        n
+                    } else {
+                        let raw_res = &tmp[..n as usize];
+                        let rewrote = state.vfs.is_host_exe(raw_res);
+                        let res = if rewrote {
+                            state.vfs.exe()
+                        } else {
+                            state.vfs.strip_host_prefix(raw_res)
+                        };
+                        if state.trace_exec && (rewrote || raw[..raw_len].ends_with(b"exe")) {
+                            log_stderr(b"[ubuntushim readlink dirfd] ");
+                            log_stderr(&raw[..raw_len]);
+                            log_stderr(b" -> ");
+                            log_stderr(res);
+                            log_stderr(b"\n");
+                        }
+                        let out_n = res.len().min(bufsiz);
+                        if !buf.is_null() && out_n > 0 {
+                            core::ptr::copy_nonoverlapping(res.as_ptr(), buf, out_n);
+                        }
+                        out_n as isize
+                    }
                 }
                 Ok((ResolvedKind::HostPath, hlen, _)) => {
                     let mut tmp = [0u8; PATH_MAX_LEN];
@@ -531,11 +603,22 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                     if n < 0 {
                         n
                     } else {
-                        let res = if starts_with(&h1[..hlen], b"/proc/") {
-                            state.vfs.strip_host_prefix(&tmp[..n as usize])
+                        let raw_res = &tmp[..n as usize];
+                        let rewrote = state.vfs.is_host_exe(raw_res);
+                        let res = if rewrote {
+                            state.vfs.exe()
+                        } else if starts_with(&h1[..hlen], b"/proc/") {
+                            state.vfs.strip_host_prefix(raw_res)
                         } else {
-                            &tmp[..n as usize]
+                            raw_res
                         };
+                        if state.trace_exec && (rewrote || raw[..raw_len].ends_with(b"exe")) {
+                            log_stderr(b"[ubuntushim readlink host] ");
+                            log_stderr(&raw[..raw_len]);
+                            log_stderr(b" -> ");
+                            log_stderr(res);
+                            log_stderr(b"\n");
+                        }
                         let out_n = res.len().min(bufsiz);
                         if !buf.is_null() && out_n > 0 {
                             core::ptr::copy_nonoverlapping(res.as_ptr(), buf, out_n);
