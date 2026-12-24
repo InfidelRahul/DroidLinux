@@ -8,8 +8,8 @@ use crate::abi::*;
 use crate::bpf::install_seccomp;
 use crate::elf_loader::{load_guest_exec, CredValues, LoaderState, MAX_EXEC_ARGS, MAX_EXEC_ENVS};
 use crate::proc_net::{
-    maybe_remap_bind_port, maybe_rewrite_unix_sockaddr, open_synthetic_proc_mounts, CredState,
-    SysvFallback,
+    maybe_remap_bind_port, maybe_rewrite_unix_sockaddr, open_synthetic_proc_cmdline,
+    open_synthetic_proc_comm, open_synthetic_proc_mounts, CredState, SysvFallback,
 };
 use crate::syscall::*;
 use crate::vfs::{copy_into_nul, ResolvedKind, VfsState};
@@ -128,15 +128,41 @@ fn patch_stat(st: &mut Stat, state: &ShimState) {
             st.st_gid = gid;
             st.st_mode = mode;
             st.st_rdev = rdev;
+            return;
         }
-    } else if state.creds.euid == 0 {
-        // Basic fallback when running `--root` without shared arena: present owned by 0:0.
-        st.st_uid = 0;
-        st.st_gid = 0;
-    } else {
-        st.st_uid = state.creds.euid;
-        st.st_gid = state.creds.egid;
     }
+    // Never leak real Android app UID (e.g. 10054) for unrecorded files like /run/user/1000.
+    st.st_uid = if state.creds.euid == 0 { 0 } else { state.creds.euid };
+    st.st_gid = if state.creds.egid == 0 { 0 } else { state.creds.egid };
+}
+
+/// Patch Linux aarch64 `struct statx` uid/gid/mode using verified UAPI offsets
+/// (`stx_uid=20`, `stx_gid=24`, `stx_mode=28`, `stx_ino=32`).
+#[inline]
+unsafe fn patch_statx(ptr: usize, state: &ShimState) {
+    if ptr == 0 {
+        return;
+    }
+    let base = ptr as *mut u8;
+    let mut uid = if state.creds.euid == 0 { 0 } else { state.creds.euid };
+    let mut gid = if state.creds.egid == 0 { 0 } else { state.creds.egid };
+    let mut mode = core::ptr::read_unaligned(base.add(28) as *const u16) as u32;
+    let mut rdev = 0u64;
+    if let Some(hook) = state.stat_hook {
+        let ino = core::ptr::read_unaligned(base.add(32) as *const u64);
+        let major = core::ptr::read_unaligned(base.add(136) as *const u32) as u64;
+        let minor = core::ptr::read_unaligned(base.add(140) as *const u32) as u64;
+        let dev = (major << 20) | minor;
+        let mut h_uid = core::ptr::read_unaligned(base.add(20) as *const u32);
+        let mut h_gid = core::ptr::read_unaligned(base.add(24) as *const u32);
+        if hook(dev, ino, &mut h_uid, &mut h_gid, &mut mode, &mut rdev) == 0 {
+            uid = h_uid;
+            gid = h_gid;
+            core::ptr::write_unaligned(base.add(28) as *mut u16, mode as u16);
+        }
+    }
+    core::ptr::write_unaligned(base.add(20) as *mut u32, uid);
+    core::ptr::write_unaligned(base.add(24) as *mut u32, gid);
 }
 
 fn do_openat(
@@ -175,6 +201,8 @@ fn do_openat(
 
     match kind {
         ResolvedKind::ProcMounts => open_synthetic_proc_mounts(&state.vfs),
+        ResolvedKind::ProcSelfCmdline => open_synthetic_proc_cmdline(&state.vfs),
+        ResolvedKind::ProcSelfComm => open_synthetic_proc_comm(&state.vfs),
         ResolvedKind::ProcSelfExe => {
             // Opening /proc/self/exe resolves to the virtual guest executable path on host.
             let exe_len = state.vfs.exe_len;
@@ -410,7 +438,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             match resolve_simple(state, a[0] as i32, a[1] as *const u8, follow, false, &mut h1, &mut g1) {
                 Ok((ResolvedKind::RelativeDirFd, _, _)) => sc3(SYS_FACCESSAT, a[0], h1.as_ptr() as usize, a[2]),
                 Ok((ResolvedKind::HostPath, _, _)) => sc3(SYS_FACCESSAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2]),
-                Ok((ResolvedKind::ProcSelfExe | ResolvedKind::ProcMounts, _, _)) => 0,
+                Ok((ResolvedKind::ProcSelfExe | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcMounts, _, _)) => 0,
                 Err(e) => e,
             }
         }
@@ -435,8 +463,12 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                         if rc == 0 && a[2] != 0 { patch_stat(&mut *(a[2] as *mut Stat), state); }
                         rc
                     }
-                    Ok((ResolvedKind::ProcMounts, _, _)) => {
-                        let mfd = open_synthetic_proc_mounts(&state.vfs);
+                    Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm, _, _)) => {
+                        let mfd = match resolve_simple(state, a[0] as i32, a[1] as *const u8, follow, false, &mut h1, &mut g1) {
+                            Ok((ResolvedKind::ProcSelfCmdline, _, _)) => open_synthetic_proc_cmdline(&state.vfs),
+                            Ok((ResolvedKind::ProcSelfComm, _, _)) => open_synthetic_proc_comm(&state.vfs),
+                            _ => open_synthetic_proc_mounts(&state.vfs),
+                        };
                         if mfd < 0 { mfd } else {
                             let rc = sc2(SYS_FSTAT, mfd as usize, a[2]);
                             let _ = sc1(SYS_CLOSE, mfd as usize);
@@ -461,7 +493,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
         }
         SYS_STATX => {
             let flags = a[2];
-            if (flags & AT_EMPTY_PATH) != 0 {
+            let rc = if (flags & AT_EMPTY_PATH) != 0 {
                 sc5(SYS_STATX, a[0], a[1], flags, a[3], a[4])
             } else {
                 let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
@@ -469,10 +501,14 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                     Ok((ResolvedKind::RelativeDirFd, _, _)) => sc5(SYS_STATX, a[0], h1.as_ptr() as usize, flags, a[3], a[4]),
                     Ok((ResolvedKind::HostPath, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, h1.as_ptr() as usize, flags, a[3], a[4]),
                     Ok((ResolvedKind::ProcSelfExe, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/self/exe\0".as_ptr() as usize, flags, a[3], a[4]),
-                    Ok((ResolvedKind::ProcMounts, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/mounts\0".as_ptr() as usize, flags, a[3], a[4]),
+                    Ok((ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcMounts, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/mounts\0".as_ptr() as usize, flags, a[3], a[4]),
                     Err(e) => e,
                 }
+            };
+            if rc == 0 {
+                patch_statx(a[4], state);
             }
+            rc
         }
         SYS_READLINKAT => {
             let buf = a[2] as *mut u8;
@@ -507,7 +543,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                         out_n as isize
                     }
                 }
-                Ok((ResolvedKind::ProcMounts, _, _)) => -EINVAL,
+                Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm, _, _)) => -EINVAL,
                 Err(e) => e,
             }
         }
