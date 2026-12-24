@@ -376,6 +376,48 @@ pub fn parse_shebang(header: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
     Some((interp, opt))
 }
 
+fn read_host_hwcaps() -> (u64, u64) {
+    let mut hwcap = 0u64;
+    let mut hwcap2 = 0u64;
+    let fd = unsafe {
+        sc4(
+            SYS_OPENAT,
+            AT_FDCWD as usize,
+            b"/proc/self/auxv\0".as_ptr() as usize,
+            O_RDONLY | O_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return (0, 0);
+    }
+    let mut buf = [0u8; 512];
+    let n = unsafe { sc3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len()) };
+    unsafe { let _ = sc1(SYS_CLOSE, fd as usize); }
+    if n > 0 {
+        let mut off = 0usize;
+        while off + 16 <= n as usize {
+            let k = u64::from_le_bytes([
+                buf[off], buf[off + 1], buf[off + 2], buf[off + 3],
+                buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7],
+            ]);
+            let v = u64::from_le_bytes([
+                buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11],
+                buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15],
+            ]);
+            if k == AT_HWCAP {
+                hwcap = v;
+            } else if k == AT_HWCAP2 {
+                hwcap2 = v;
+            } else if k == AT_NULL {
+                break;
+            }
+            off += 16;
+        }
+    }
+    (hwcap, hwcap2)
+}
+
 /// Push a NUL-terminated string downward on the stack buffer and return its runtime address.
 fn push_str(sp: &mut usize, base_lo: usize, s: &[u8]) -> Result<u64, isize> {
     let need = s.len() + 1;
@@ -711,7 +753,8 @@ pub fn load_guest_exec(
         }
     }
 
-    let auxv: [(u64, u64); 17] = [
+    let (hwcap, hwcap2) = read_host_hwcaps();
+    let auxv: [(u64, u64); 18] = [
         (AT_PHDR, phdr_vaddr),
         (AT_PHENT, main_ehdr.e_phentsize as u64),
         (AT_PHNUM, main_ehdr.e_phnum as u64),
@@ -725,7 +768,8 @@ pub fn load_guest_exec(
         (AT_EGID, creds.egid as u64),
         (AT_CLKTCK, 100),
         (AT_SECURE, 0),
-        (AT_HWCAP, 0),
+        (AT_HWCAP, hwcap),
+        (AT_HWCAP2, hwcap2),
         (AT_RANDOM, at_random_ptr),
         (AT_PLATFORM, platform_ptr),
         (AT_EXECFN, execfn_ptr),
