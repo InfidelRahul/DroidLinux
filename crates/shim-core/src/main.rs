@@ -5,6 +5,7 @@
 //! DroidLinux's VFS, optional OverlayFS, virtual credentials, seccomp-BPF filter,
 //! and `SIGSYS` handler, then boots a guest arm64 executable via the userland ELF64 loader.
 
+use core::fmt::Write;
 use core::panic::PanicInfo;
 
 use shim_core::abi::*;
@@ -19,9 +20,57 @@ use shim_core::syscall::{copy_cstr, cstr_len, eq_bytes, fmt_hex64, log_stderr, s
 #[link(name = "c")]
 extern "C" {}
 
+struct PanicStderr {
+    buf: [u8; 256],
+    len: usize,
+}
+
+impl PanicStderr {
+    fn new() -> Self {
+        Self { buf: [0u8; 256], len: 0 }
+    }
+
+    fn flush(&mut self) {
+        if self.len > 0 {
+            log_stderr(&self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
+}
+
+impl Write for PanicStderr {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for &b in s.as_bytes() {
+            if self.len == self.buf.len() {
+                self.flush();
+            }
+            self.buf[self.len] = b;
+            self.len += 1;
+        }
+        Ok(())
+    }
+}
+
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    log_stderr(b"ubuntushim: fatal panic in no_std runtime\n");
+fn panic(info: &PanicInfo) -> ! {
+    let mut w = PanicStderr::new();
+    let pid = unsafe { shim_core::syscall::sc0(SYS_GETPID) };
+    let st = unsafe { state_mut() };
+    let comm_len = st.vfs.comm_len.min(15);
+    let comm = &st.vfs.comm_guest[..comm_len];
+    let _ = w.write_str("ubuntushim: fatal panic in no_std runtime (comm=");
+    w.flush();
+    if !comm.is_empty() {
+        log_stderr(comm);
+    } else {
+        log_stderr(b"?");
+    }
+    let _ = write!(w, ", pid={pid})");
+    if let Some(loc) = info.location() {
+        let _ = write!(w, " at {}:{}:{}", loc.file(), loc.line(), loc.column());
+    }
+    let _ = write!(w, ": {}\n", info.message());
+    w.flush();
     unsafe {
         let _ = sc1(SYS_EXIT_GROUP, 127);
         loop {
