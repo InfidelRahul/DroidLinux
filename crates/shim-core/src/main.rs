@@ -312,6 +312,13 @@ pub extern "C" fn main(
         log_stderr(b"[ubuntushim] host_exe=");
         log_stderr(state.vfs.host_exe());
         log_stderr(b"\n");
+        if state.vfs.overlay_active {
+            log_stderr(b"[ubuntushim] upper_canon=");
+            log_stderr(&state.vfs.upper_canon[..state.vfs.upper_canon_len]);
+            log_stderr(b" lower_canon=");
+            log_stderr(&state.vfs.lower_canon[..state.vfs.lower_canon_len]);
+            log_stderr(b"\n");
+        }
     }
 
     // Install SIGSYS handler on 512 KiB sigaltstack + seccomp-BPF filter BEFORE entering guest.
