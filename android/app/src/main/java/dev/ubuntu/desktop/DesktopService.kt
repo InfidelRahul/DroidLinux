@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.Executors
 
 /**
@@ -17,13 +18,14 @@ import java.util.concurrent.Executors
  *  - `wayland-bridge` + `aaudio.sock` + `vaapi.sock` (hosted via `NativeBridge`)
  *  - `liblogindshim.so` (`org.freedesktop.login1`)
  *  - `libgpuhost.so` (Vulkan Venus/PanVK proxy & GPU selector)
- *  - `libubuntushim.so` (nested `gnome-shell --nested --wayland` or single-app Seamless mode)
+ *  - `libubuntushim.so` (`--clean-env --trace-exec`, nested `gnome-shell --nested --wayland`)
  *
- * Exposes *Open* and *Shut Down* notification actions to resist Android LMKD/Doze.
+ * Streams all stdout/stderr into `files/run/session.log` so boot issues are immediately visible.
  */
 class DesktopService : Service() {
     private val executor = Executors.newSingleThreadExecutor()
     private val childProcs = mutableListOf<Process>()
+    private val logLock = Any()
     private lateinit var rootfs: RootfsManager
     @Volatile
     private var running = false
@@ -42,12 +44,12 @@ class DesktopService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                val width = intent.getIntExtra(EXTRA_WIDTH, 1920)
-                val height = intent.getIntExtra(EXTRA_HEIGHT, 1080)
+                val width = intent.getIntExtra(EXTRA_WIDTH, 1280)
+                val height = intent.getIntExtra(EXTRA_HEIGHT, 720)
                 val refresh = intent.getIntExtra(EXTRA_REFRESH_HZ, 60)
                 val seamless = intent.getBooleanExtra(EXTRA_SEAMLESS, false)
                 val appCmd = intent.getStringExtra(EXTRA_APP_CMD)
-                startForeground(NOTIFICATION_ID, buildNotification("Starting Ubuntu 26.04.1 LTS (GNOME)..."))
+                startForeground(NOTIFICATION_ID, buildNotification("Starting Ubuntu 26.04.1 LTS…"))
                 startDesktop(width, height, refresh, seamless, appCmd)
             }
         }
@@ -62,6 +64,17 @@ class DesktopService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun appendLog(line: String) {
+        Log.i(TAG, line)
+        synchronized(logLock) {
+            runCatching {
+                FileOutputStream(rootfs.sessionLogFile, true).use {
+                    it.write("$line\n".toByteArray())
+                }
+            }
+        }
+    }
+
     private fun startDesktop(
         width: Int,
         height: Int,
@@ -73,6 +86,10 @@ class DesktopService : Service() {
         running = true
         executor.execute {
             rootfs.ensureRuntimeDirs()
+            rootfs.sessionLogFile.writeText("")
+            appendLog("[service] DroidLinux session starting (${width}x${height} @ ${refreshHz}Hz, seamless=$seamless)")
+            rootfs.applyMinimalGuestPrep()
+
             val nativeDir = File(applicationInfo.nativeLibraryDir)
             val runDir = rootfs.runDir.absolutePath
             val powerMarker = File(rootfs.runDir, "power_action").apply { delete() }
@@ -82,10 +99,11 @@ class DesktopService : Service() {
                 NativeBridge.nativeStartHost(runDir, width, height, refreshHz, seamless)
             }.getOrDefault(false)
             if (!hostOk) {
-                Log.e(TAG, "Failed to start NativeBridge host")
+                appendLog("[service] ERROR: NativeBridge.nativeStartHost failed")
                 running = false
                 return@execute
             }
+            appendLog("[service] Wayland compositor listening at $runDir/wayland-0")
 
             // 2. Launch gpu-host proxy if staged
             val gpuBin = File(nativeDir, "libgpuhost.so")
@@ -93,7 +111,7 @@ class DesktopService : Service() {
                 spawn("gpu-host", listOf(gpuBin.absolutePath, "--run-dir", runDir))
             }
 
-            // 3. Launch logind-shim when system D-Bus socket exists or standalone socket
+            // 3. Launch logind-shim (attaches to system bus socket if present, else standalone)
             val logindBin = File(nativeDir, "liblogindshim.so")
             if (logindBin.exists()) {
                 val busSock = File(rootfs.lowerDir, "run/dbus/system_bus_socket")
@@ -117,14 +135,19 @@ class DesktopService : Service() {
                 spawn("logind-shim", args)
             }
 
-            // 4. Launch Ubuntu 26.04.1 LTS desktop or single app inside ubuntushim
+            // 4. Launch Ubuntu guest inside ubuntushim with clean Linux env & exec trace
             val shimBin = File(nativeDir, "libubuntushim.so")
+            val bashExists = File(rootfs.lowerDir, "bin/bash").exists() ||
+                File(rootfs.lowerDir, "usr/bin/bash").exists()
+            val guestCmd = if (seamless && !appCmd.isNullOrBlank()) {
+                listOf("/bin/bash", "-lc", appCmd)
+            } else if (bashExists) {
+                listOf("/bin/bash", "/usr/local/bin/droidlinux-gnome-session")
+            } else {
+                listOf("/bin/sh", "/usr/local/bin/droidlinux-gnome-session")
+            }
+
             if (shimBin.exists() && rootfs.isRootfsReady()) {
-                val guestCmd = if (seamless && !appCmd.isNullOrBlank()) {
-                    listOf("/bin/bash", "-lc", appCmd)
-                } else {
-                    listOf("/usr/local/bin/droidlinux-gnome-session")
-                }
                 val cmd = buildList {
                     add(shimBin.absolutePath)
                     add("--overlay-lower"); add(rootfs.lowerDir.absolutePath)
@@ -132,13 +155,16 @@ class DesktopService : Service() {
                     add("--run-dir"); add(runDir)
                     add("--android-dir"); add(rootfs.savedAndroidFolderPath())
                     add("--fakeroot-file"); add(rootfs.fakerootFile.absolutePath)
+                    add("--clean-env")
+                    add("--trace-exec")
                     add("--sync-dns")
                     add("--")
                     addAll(guestCmd)
                 }
-                spawn("ubuntushim", cmd)
+                appendLog("[service] Spawning guest: ${guestCmd.joinToString(" ")}")
+                spawn("ubuntushim", cmd, trackExit = true)
             } else {
-                Log.w(TAG, "Rootfs or libubuntushim.so missing; Wayland host running in standby")
+                appendLog("[service] ERROR: missing libubuntushim.so (${shimBin.exists()}) or rootfs (${rootfs.isRootfsReady()})")
             }
 
             val nm = getSystemService(NotificationManager::class.java)
@@ -147,11 +173,10 @@ class DesktopService : Service() {
                 buildNotification(if (seamless) "Ubuntu Seamless Mode running" else "Ubuntu GNOME Desktop running"),
             )
 
-            // Watch GNOME PowerOff/Reboot marker written by logind-shim
             while (running) {
                 if (powerMarker.exists()) {
                     val action = powerMarker.readText().trim()
-                    Log.i(TAG, "Received power action from logind-shim: $action")
+                    appendLog("[service] Power action from logind-shim: $action")
                     stopDesktop()
                     stopSelf()
                     break
@@ -161,7 +186,7 @@ class DesktopService : Service() {
         }
     }
 
-    private fun spawn(tag: String, cmd: List<String>) {
+    private fun spawn(tag: String, cmd: List<String>, trackExit: Boolean = false) {
         runCatching {
             val pb = ProcessBuilder(cmd).redirectErrorStream(true)
             pb.environment()["WAYLAND_DISPLAY"] = "/run/android-bridge/wayland-0"
@@ -173,9 +198,13 @@ class DesktopService : Service() {
             val proc = pb.start()
             synchronized(childProcs) { childProcs.add(proc) }
             Thread {
-                proc.inputStream.bufferedReader().forEachLine { Log.i("$TAG/$tag", it) }
+                proc.inputStream.bufferedReader().forEachLine { appendLog("[$tag] $it") }
+                if (trackExit) {
+                    val code = runCatching { proc.waitFor() }.getOrDefault(-1)
+                    appendLog("[$tag] exited with code=$code")
+                }
             }.start()
-        }.onFailure { Log.e(TAG, "Failed to spawn $tag", it) }
+        }.onFailure { appendLog("[$tag] ERROR failed to spawn: ${it.message}") }
     }
 
     private fun stopDesktop() {
