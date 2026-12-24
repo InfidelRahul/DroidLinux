@@ -1,0 +1,198 @@
+//! Classic BPF seccomp filter generator for `shim-core`.
+//!
+//! Filter policy:
+//! 1. Verify `arch == AUDIT_ARCH_AARCH64` (else return `-ENOSYS`).
+//! 2. Whitelist `raw_host_syscall_svc + 4` (`SECCOMP_RET_ALLOW`).
+//! 3. Trap VFS, process, credential, mount, socket bind/connect, and optional SysV IPC syscalls.
+//! 4. Default `SECCOMP_RET_ALLOW` so ~95% of Linux syscalls run natively with zero trap cost.
+
+use crate::abi::*;
+
+const BPF_LD_W_ABS: u16 = 0x20;
+const BPF_JMP_JEQ_K: u16 = 0x15;
+const BPF_RET_K: u16 = 0x06;
+
+// `struct seccomp_data` offsets on little-endian aarch64
+const OFF_NR: u32 = 0;
+const OFF_ARCH: u32 = 4;
+const OFF_IP_LO: u32 = 8;
+const OFF_IP_HI: u32 = 12;
+
+/// Syscalls always trapped by `shim-core`.
+pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
+    // VFS / filesystem paths
+    SYS_OPENAT,
+    SYS_OPENAT2,
+    SYS_FACCESSAT,
+    SYS_FACCESSAT2,
+    SYS_NEWFSTATAT,
+    SYS_STATX,
+    SYS_FSTAT,
+    SYS_READLINKAT,
+    SYS_MKDIRAT,
+    SYS_UNLINKAT,
+    SYS_RENAMEAT,
+    SYS_RENAMEAT2,
+    SYS_LINKAT,
+    SYS_SYMLINKAT,
+    SYS_MKNODAT,
+    SYS_FCHMOD,
+    SYS_FCHMODAT,
+    SYS_FCHOWN,
+    SYS_FCHOWNAT,
+    SYS_UTIMENSAT,
+    SYS_TRUNCATE,
+    SYS_STATFS,
+    SYS_CHDIR,
+    SYS_FCHDIR,
+    SYS_GETCWD,
+    SYS_CHROOT,
+    // Process / execution
+    SYS_EXECVE,
+    SYS_EXECVEAT,
+    SYS_CLONE,
+    SYS_CLONE3,
+    // Virtual credentials / capabilities
+    SYS_GETUID,
+    SYS_GETEUID,
+    SYS_GETGID,
+    SYS_GETEGID,
+    SYS_GETRESUID,
+    SYS_GETRESGID,
+    SYS_SETUID,
+    SYS_SETGID,
+    SYS_SETREUID,
+    SYS_SETREGID,
+    SYS_SETRESUID,
+    SYS_SETRESGID,
+    SYS_SETGROUPS,
+    SYS_GETGROUPS,
+    SYS_CAPGET,
+    SYS_CAPSET,
+    // Network & mount
+    SYS_BIND,
+    SYS_CONNECT,
+    SYS_MOUNT,
+    SYS_UMOUNT2,
+];
+
+/// SysV IPC syscalls trapped when `CONFIG_SYSVIPC` is absent or blocked by Android Zygote seccomp.
+pub const TRAPPED_SYSCALLS_SYSV: &[usize] = &[
+    SYS_SHMGET,
+    SYS_SHMAT,
+    SYS_SHMDT,
+    SYS_SHMCTL,
+];
+
+/// Maximum BPF program capacity required for `build_filter`.
+pub const MAX_BPF_INSNS: usize = 128;
+
+/// Build the seccomp-BPF instruction array into `out` and return the instruction count.
+/// Returns `None` if `out` is too small.
+pub fn build_filter(
+    whitelist_ip: u64,
+    trap_sysv_ipc: bool,
+    out: &mut [SockFilter; MAX_BPF_INSNS],
+) -> Option<usize> {
+    let sysv_count = if trap_sysv_ipc {
+        TRAPPED_SYSCALLS_SYSV.len()
+    } else {
+        0
+    };
+    let nr_count = TRAPPED_SYSCALLS_CORE.len() + sysv_count;
+    // Header: 7 insns ([0..7]), comparisons: nr_count, trailer: TRAP, ALLOW, ENOSYS (3 insns)
+    let total = 7 + nr_count + 3;
+    if total > out.len() {
+        return None;
+    }
+
+    let ip_lo = (whitelist_ip & 0xFFFF_FFFF) as u32;
+    let ip_hi = (whitelist_ip >> 32) as u32;
+    let trap_idx = 7 + nr_count;
+    let allow_idx = trap_idx + 1;
+    let enosys_idx = allow_idx + 1;
+
+    // [0] Load arch
+    out[0] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_ARCH };
+    // [1] If arch != AUDIT_ARCH_AARCH64 -> ENOSYS
+    out[1] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: 0,
+        jf: (enosys_idx - 2) as u8,
+        k: AUDIT_ARCH_AARCH64,
+    };
+    // [2] Load instruction_pointer low 32
+    out[2] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_IP_LO };
+    // [3] If ip_lo == expected -> check ip_hi ([4]), else -> load nr ([6])
+    out[3] = SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 2, k: ip_lo };
+    // [4] Load instruction_pointer high 32
+    out[4] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_IP_HI };
+    // [5] If ip_hi == expected -> ALLOW, else -> load nr ([6])
+    out[5] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (allow_idx - 6) as u8,
+        jf: 0,
+        k: ip_hi,
+    };
+    // [6] Load syscall number
+    out[6] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_NR };
+
+    let mut idx = 7;
+    for &nr in TRAPPED_SYSCALLS_CORE {
+        out[idx] = SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: (trap_idx - (idx + 1)) as u8,
+            jf: 0,
+            k: nr as u32,
+        };
+        idx += 1;
+    }
+    if trap_sysv_ipc {
+        for &nr in TRAPPED_SYSCALLS_SYSV {
+            out[idx] = SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: (trap_idx - (idx + 1)) as u8,
+                jf: 0,
+                k: nr as u32,
+            };
+            idx += 1;
+        }
+    }
+
+    out[trap_idx] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_TRAP };
+    out[allow_idx] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW };
+    out[enosys_idx] = SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ERRNO | (ENOSYS as u32),
+    };
+
+    Some(total)
+}
+
+/// Enable `PR_SET_NO_NEW_PRIVS` and install the built seccomp-BPF filter.
+pub unsafe fn install_seccomp(whitelist_ip: u64, trap_sysv_ipc: bool) -> Result<usize, isize> {
+    let mut insns = [SockFilter { code: 0, jt: 0, jf: 0, k: 0 }; MAX_BPF_INSNS];
+    let len = build_filter(whitelist_ip, trap_sysv_ipc, &mut insns).ok_or(-EINVAL)?;
+
+    let nnp = crate::syscall::sc4(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0);
+    if nnp < 0 {
+        return Err(nnp);
+    }
+
+    let prog = SockFprog {
+        len: len as u16,
+        filter: insns.as_ptr(),
+    };
+    let ret = crate::syscall::sc3(
+        SYS_SECCOMP,
+        SECCOMP_SET_MODE_FILTER,
+        0,
+        &prog as *const SockFprog as usize,
+    );
+    if ret < 0 {
+        return Err(ret);
+    }
+    Ok(len)
+}
