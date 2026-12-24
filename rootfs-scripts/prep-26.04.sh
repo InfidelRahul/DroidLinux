@@ -115,11 +115,55 @@ export DBUS_SYSTEM_BUS_ADDRESS="${DBUS_SYSTEM_BUS_ADDRESS:-unix:path=/run/dbus/s
 export GDK_BACKEND=wayland
 export NO_AT_BRIDGE=1
 export GTK_A11Y=none
+export GTK_USE_PORTAL=0
+export ADW_DISABLE_PORTAL=1
+export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/android-bridge/system_bus_socket"
 export LIBGL_ALWAYS_SOFTWARE=1
 export GSK_RENDERER=cairo
 unset DISPLAY SESSION_MANAGER
-mkdir -p "$XDG_RUNTIME_DIR"
+mkdir -p "$XDG_RUNTIME_DIR" /run/dbus /run/android-bridge
 chmod 0700 "$XDG_RUNTIME_DIR"
+
+SYS_BUS_PID=""
+cleanup_session() {
+    if [[ -n "$SYS_BUS_PID" ]]; then
+        kill "$SYS_BUS_PID" 2>/dev/null || true
+    fi
+}
+trap cleanup_session EXIT INT TERM
+
+SYS_BUS_SOCK="/run/android-bridge/system_bus_socket"
+SYS_BUS_CONF="/run/android-bridge/system-bus.conf"
+rm -f "$SYS_BUS_SOCK" /run/dbus/system_bus_socket
+if command -v dbus-daemon >/dev/null 2>&1; then
+    cat > "$SYS_BUS_CONF" <<'DBUS_EOF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>system</type>
+  <listen>unix:path=/run/android-bridge/system_bus_socket</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow user="*"/>
+    <allow own="*"/>
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+  </policy>
+</busconfig>
+DBUS_EOF
+    dbus-daemon --nofork --nopidfile --config-file="$SYS_BUS_CONF" &
+    SYS_BUS_PID=$!
+    i=0
+    while [[ "$i" -lt 40 ]]; do
+        [[ -S "$SYS_BUS_SOCK" ]] && break
+        sleep 0.05
+        i=$((i + 1))
+    done
+    if [[ -S "$SYS_BUS_SOCK" ]]; then
+        ln -sf "$SYS_BUS_SOCK" /run/dbus/system_bus_socket 2>/dev/null || true
+    fi
+fi
+
 HELP_OUT="$(gnome-shell --help 2>&1 || true)"
 if printf '%s' "$HELP_OUT" | grep -q -- '--devkit'; then
     if [[ -x /usr/libexec/mutter-devkit ]] || command -v mutter-devkit >/dev/null 2>&1; then
@@ -130,7 +174,8 @@ if printf '%s' "$HELP_OUT" | grep -q -- '--devkit'; then
         if printf '%s' "$HELP_OUT" | grep -q -- '--wayland-display'; then
             GS_ARGS+=(--wayland-display wayland-1)
         fi
-        exec dbus-run-session -- gnome-shell "${GS_ARGS[@]}"
+        dbus-run-session -- gnome-shell "${GS_ARGS[@]}"
+        exit $?
     fi
     echo "ERROR: gnome-shell supports --devkit (GNOME 49+), but mutter-devkit is missing. Install mutter-dev-bin." >&2
     if [[ -x /usr/local/bin/droidlinux-check-packages ]]; then
@@ -138,7 +183,8 @@ if printf '%s' "$HELP_OUT" | grep -q -- '--devkit'; then
     fi
     exit 12
 elif printf '%s' "$HELP_OUT" | grep -q -- '--nested'; then
-    exec dbus-run-session -- gnome-shell --nested --wayland
+    dbus-run-session -- gnome-shell --nested --wayland
+    exit $?
 fi
 echo "ERROR: Unsupported gnome-shell flags:" >&2
 printf '%s\n' "$HELP_OUT" >&2
