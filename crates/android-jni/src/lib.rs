@@ -110,10 +110,11 @@ impl AndroidGfxApi {
 struct SurfaceTarget {
     api: AndroidGfxApi,
     window: *mut c_void,
-    control: *mut c_void,
+    control: Mutex<*mut c_void>,
 }
 
 unsafe impl Send for SurfaceTarget {}
+unsafe impl Sync for SurfaceTarget {}
 
 impl SurfaceTarget {
     fn from_surface(env: JNIEnv, surface: JObject) -> Option<Self> {
@@ -122,14 +123,15 @@ impl SurfaceTarget {
         if window.is_null() {
             return None;
         }
-        let control = api
-            .sc_create_from_window
-            .map(|f| f(window, b"DroidLinux\0".as_ptr()))
-            .unwrap_or(core::ptr::null_mut());
-        Some(Self { api, window, control })
+        // Defer ASurfaceControl_createFromWindow until dmabuf mode so it never
+        // conflicts with ANativeWindow_lock() during wl_shm software blitting.
+        Some(Self { api, window, control: Mutex::new(core::ptr::null_mut()) })
     }
 
-    fn blit_shm(&self, width: u32, height: u32, stride: u32, pixels: &[u8]) {
+    fn blit_shm(&self, width: u32, height: u32, stride: u32, format: u32, pixels: &[u8]) {
+        if width == 0 || height == 0 || pixels.is_empty() {
+            return;
+        }
         let _ = (self.api.set_geometry)(
             self.window,
             width as i32,
@@ -150,6 +152,7 @@ impl SurfaceTarget {
         let rows = (height as usize).min(buf.height.max(0) as usize);
         let cols = (width as usize).min(buf.width.max(0) as usize);
         let dst_stride_bytes = buf.stride.max(0) as usize * 4;
+        let force_opaque = format == 1; // WL_SHM_FORMAT_XRGB8888
         for y in 0..rows {
             let src_row = y * stride as usize;
             let dst_row = y * dst_stride_bytes;
@@ -158,13 +161,13 @@ impl SurfaceTarget {
                 if si + 3 >= pixels.len() {
                     break;
                 }
-                // Wayland ARGB8888 little-endian is [B, G, R, A]; Android RGBA_8888 is [R, G, B, A].
+                // Wayland ARGB8888/XRGB8888 little-endian is [B, G, R, A]; Android RGBA_8888 is [R, G, B, A].
                 unsafe {
                     let dp = buf.bits.add(dst_row + x * 4);
                     *dp = pixels[si + 2];
                     *dp.add(1) = pixels[si + 1];
                     *dp.add(2) = pixels[si];
-                    *dp.add(3) = pixels[si + 3];
+                    *dp.add(3) = if force_opaque { 0xFF } else { pixels[si + 3] };
                 }
             }
         }
@@ -172,7 +175,13 @@ impl SurfaceTarget {
     }
 
     fn submit_dmabuf(&self, fd: i32, acquire_fence_fd: i32) {
-        if self.control.is_null() {
+        let mut ctrl = self.control.lock().unwrap();
+        if ctrl.is_null() {
+            if let Some(create) = self.api.sc_create_from_window {
+                *ctrl = create(self.window, b"DroidLinux\0".as_ptr());
+            }
+        }
+        if ctrl.is_null() {
             return;
         }
         let (Some(tx_create), Some(tx_set), Some(tx_apply), Some(tx_del), Some(ahb_recv)) = (
@@ -190,7 +199,7 @@ impl SurfaceTarget {
         }
         let tx = tx_create();
         if !tx.is_null() {
-            tx_set(tx, self.control, ahb, acquire_fence_fd);
+            tx_set(tx, *ctrl, ahb, acquire_fence_fd);
             tx_apply(tx);
             tx_del(tx);
         }
@@ -202,9 +211,10 @@ impl SurfaceTarget {
 
 impl Drop for SurfaceTarget {
     fn drop(&mut self) {
-        if !self.control.is_null() {
+        let ctrl = *self.control.lock().unwrap();
+        if !ctrl.is_null() {
             if let Some(rel) = self.api.sc_release {
-                rel(self.control);
+                rel(ctrl);
             }
         }
         if !self.window.is_null() {
@@ -276,6 +286,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStartHost(
         refresh_mhz: refresh_hz.max(30) as u32 * 1000,
         scale: 1,
         seamless_mode: seamless != 0,
+        enable_dmabuf: false,
     };
     let comp = match WaylandCompositor::new(&run_dir, cfg) {
         Ok(c) => Arc::new(c),
@@ -287,8 +298,8 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStartHost(
         if let Ok(guard) = cb_target.lock() {
             if let Some(ref surf) = *guard {
                 match frame {
-                    FramePayload::Shm { width, height, stride, pixels, .. } => {
-                        surf.blit_shm(width, height, stride, &pixels);
+                    FramePayload::Shm { width, height, stride, format, pixels, .. } => {
+                        surf.blit_shm(width, height, stride, format, &pixels);
                     }
                     FramePayload::DmaBuf { fd, acquire_fence_fd, .. } => {
                         surf.submit_dmabuf(fd, acquire_fence_fd);
@@ -505,4 +516,34 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeExtractRootf
         Ok(_) => string_to_jstring(env, ""),
         Err(err) => string_to_jstring(env, &err),
     }
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetFrameCount(
+    _env: JNIEnv,
+    _cls: JObject,
+) -> i64 {
+    if let Ok(guard) = HOST.lock() {
+        if let Some(ref st) = *guard {
+            if let Some(ref comp) = st.compositor {
+                return comp.frames_committed() as i64;
+            }
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetClientCount(
+    _env: JNIEnv,
+    _cls: JObject,
+) -> i64 {
+    if let Ok(guard) = HOST.lock() {
+        if let Some(ref st) = *guard {
+            if let Some(ref comp) = st.compositor {
+                return comp.clients_connected() as i64;
+            }
+        }
+    }
+    0
 }
