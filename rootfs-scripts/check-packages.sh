@@ -71,8 +71,13 @@ REQUIRED_PACKAGES=(
     dbus-daemon
     dbus-x11
     gnome-shell
+    gnome-control-center
+    evolution-data-server
+    ibus
     pipewire
+    pipewire-bin
     wireplumber
+    libspa-0.2-modules
     mesa-utils
     mesa-vulkan-drivers
     libgl1-mesa-dri
@@ -143,7 +148,36 @@ if need_mutter_devkit; then
 fi
 
 MISSING=()
+REINSTALL=()
 INSTALLED_COUNT=0
+
+add_missing_unique() {
+    local pkg="$1"
+    local p=""
+    for p in "${MISSING[@]}"; do
+        [[ "$p" == "$pkg" ]] && return 0
+    done
+    MISSING+=("$pkg")
+}
+
+check_required_binary() {
+    local bin_path="$1"
+    local pkg="$2"
+    local bin_name="${bin_path##*/}"
+    if [[ -x "${ROOTFS}${bin_path}" ]]; then
+        return 0
+    fi
+    if [[ -z "$ROOTFS" ]] && command -v "$bin_name" >/dev/null 2>&1; then
+        return 0
+    fi
+    if is_pkg_installed "$pkg"; then
+        echo "[packages] MISSING BINARY: ${bin_path} (reinstalling package: ${pkg})"
+        REINSTALL+=("$pkg")
+    else
+        echo "[packages] MISSING BINARY: ${bin_path} (package: ${pkg})"
+        add_missing_unique "$pkg"
+    fi
+}
 
 echo "[packages] Checking required DroidLinux packages${ROOTFS:+ in $ROOTFS}..."
 for pkg in "${REQUIRED_PACKAGES[@]}"; do
@@ -151,36 +185,40 @@ for pkg in "${REQUIRED_PACKAGES[@]}"; do
         INSTALLED_COUNT=$((INSTALLED_COUNT + 1))
     else
         echo "[packages] MISSING: $pkg"
-        MISSING+=("$pkg")
+        add_missing_unique "$pkg"
     fi
 done
 
-# Extra runtime binary sanity check for nested GNOME 49+/50.
-if need_mutter_devkit && [[ ! -x "${ROOTFS}/usr/libexec/mutter-devkit" ]]; then
-    if [[ -z "$ROOTFS" ]] && command -v mutter-devkit >/dev/null 2>&1; then
-        :
-    else
-        already=0
-        for p in "${MISSING[@]}"; do
-            [[ "$p" == "mutter-dev-bin" ]] && already=1
-        done
-        if [[ "$already" -eq 0 ]]; then
-            echo "[packages] MISSING BINARY: /usr/libexec/mutter-devkit (package: mutter-dev-bin)"
-            MISSING+=(mutter-dev-bin)
-        fi
-    fi
+# Runtime binary sanity checks so missing executables are caught even if dpkg status is stale.
+check_required_binary "/usr/bin/pipewire" "pipewire-bin"
+check_required_binary "/usr/bin/wireplumber" "wireplumber"
+check_required_binary "/usr/bin/ibus-daemon" "ibus"
+check_required_binary "/usr/libexec/evolution-source-registry" "evolution-data-server"
+check_required_binary "/usr/bin/gnome-control-center" "gnome-control-center"
+if need_mutter_devkit; then
+    check_required_binary "/usr/libexec/mutter-devkit" "mutter-dev-bin"
 fi
 
-if [[ ${#MISSING[@]} -eq 0 ]]; then
-    echo "[packages] OK: all ${INSTALLED_COUNT} required packages are installed."
+if [[ ${#MISSING[@]} -eq 0 && ${#REINSTALL[@]} -eq 0 ]]; then
+    echo "[packages] OK: all ${INSTALLED_COUNT} required packages and binaries are installed."
     exit 0
 fi
 
-echo "[packages] ${#MISSING[@]} missing package(s): ${MISSING[*]}"
+if [[ ${#MISSING[@]} -gt 0 ]]; then
+    echo "[packages] ${#MISSING[@]} missing package(s): ${MISSING[*]}"
+fi
+if [[ ${#REINSTALL[@]} -gt 0 ]]; then
+    echo "[packages] ${#REINSTALL[@]} package(s) missing binaries (will reinstall): ${REINSTALL[*]}"
+fi
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
     echo "[packages] Install inside DroidLinux as virtual root with:"
-    echo "  apt-get update && apt-get install -y --no-install-recommends ${MISSING[*]}"
+    if [[ ${#MISSING[@]} -gt 0 ]]; then
+        echo "  apt-get update && apt-get install -y --no-install-recommends ${MISSING[*]}"
+    fi
+    if [[ ${#REINSTALL[@]} -gt 0 ]]; then
+        echo "  apt-get install -y --reinstall --no-install-recommends ${REINSTALL[*]}"
+    fi
     exit 1
 fi
 
@@ -239,12 +277,18 @@ echo "[packages] Updating apt package index..."
 if enable_universe_if_needed; then
     "${APT_PREFIX[@]}" env DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" update
 fi
-echo "[packages] Installing missing packages: ${MISSING[*]}"
-"${APT_PREFIX[@]}" env DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${MISSING[@]}"
+if [[ ${#MISSING[@]} -gt 0 ]]; then
+    echo "[packages] Installing missing packages: ${MISSING[*]}"
+    "${APT_PREFIX[@]}" env DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${MISSING[@]}"
+fi
+if [[ ${#REINSTALL[@]} -gt 0 ]]; then
+    echo "[packages] Reinstalling packages with missing binaries: ${REINSTALL[*]}"
+    "${APT_PREFIX[@]}" env DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" install -y --reinstall --no-install-recommends "${REINSTALL[@]}"
+fi
 
 echo "[packages] Verifying installation..."
 STILL_MISSING=()
-for pkg in "${MISSING[@]}"; do
+for pkg in "${MISSING[@]}" "${REINSTALL[@]}"; do
     if ! is_pkg_installed "$pkg"; then
         STILL_MISSING+=("$pkg")
     fi
