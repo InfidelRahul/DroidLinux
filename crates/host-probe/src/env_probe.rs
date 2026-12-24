@@ -6,7 +6,7 @@ use crate::syscall::{
     signal_name, ChildWait, Stat, AT_FDCWD, IPC_CREAT, IPC_PRIVATE, IPC_RMID, MAP_FAILED,
     O_CLOEXEC, O_DIRECTORY, O_PATH, O_RDONLY, PR_GET_NO_NEW_PRIVS, SYS_CLOSE, SYS_FSTAT,
     SYS_GETEGID, SYS_GETEUID, SYS_GETGID, SYS_GETPID, SYS_GETPPID, SYS_GETUID, SYS_OPENAT,
-    SYS_PRCTL, SYS_READ, SYS_READLINKAT, SYS_SHMAT, SYS_SHMCTL, SYS_SHMDT, SYS_SHMGET,
+    SYS_PRCTL, SYS_READ, SYS_READLINKAT, SYS_SHMAT, SYS_SHMCTL, SYS_SHMDT, SYS_SHMGET, SYS_UNAME,
 };
 
 #[derive(Clone, Debug)]
@@ -424,9 +424,24 @@ pub struct EnvReport {
     pub sysv_ipc: SysvIpcReport,
 }
 
+fn read_kernel_release() -> String {
+    if let Some(s) = read_small_file(b"/proc/sys/kernel/osrelease\0") {
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    // SELinux often blocks /proc/sys/kernel/osrelease in untrusted_app; use uname().
+    let mut uts = [0u8; 6 * 65];
+    if unsafe { decode_ret(sc1(SYS_UNAME, uts.as_mut_ptr() as usize)) }.is_ok() {
+        let release = &uts[2 * 65..3 * 65];
+        let end = release.iter().position(|&b| b == 0).unwrap_or(release.len());
+        return String::from_utf8_lossy(&release[..end]).into_owned();
+    }
+    "unknown".to_string()
+}
+
 pub fn run_env_probe() -> EnvReport {
-    let kernel_release =
-        read_small_file(b"/proc/sys/kernel/osrelease\0").unwrap_or_else(|| "unknown".into());
+    let kernel_release = read_kernel_release();
     let selinux_context =
         read_small_file(b"/proc/self/attr/current\0").unwrap_or_else(|| "unavailable".into());
     let proc_status = read_small_file(b"/proc/self/status\0").unwrap_or_default();

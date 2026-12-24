@@ -17,6 +17,7 @@ pub const SYS_FSTAT: usize = 80;
 pub const SYS_EXIT_GROUP: usize = 94;
 pub const SYS_SIGALTSTACK: usize = 132;
 pub const SYS_RT_SIGACTION: usize = 134;
+pub const SYS_UNAME: usize = 160;
 pub const SYS_PRCTL: usize = 167;
 pub const SYS_GETPID: usize = 172;
 pub const SYS_GETPPID: usize = 173;
