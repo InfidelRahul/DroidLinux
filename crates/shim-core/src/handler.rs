@@ -9,7 +9,8 @@ use crate::bpf::install_seccomp;
 use crate::elf_loader::{load_guest_exec, CredValues, LoaderState, MAX_EXEC_ARGS, MAX_EXEC_ENVS};
 use crate::proc_net::{
     maybe_remap_bind_port, maybe_rewrite_unix_sockaddr, open_synthetic_proc_cmdline,
-    open_synthetic_proc_comm, open_synthetic_proc_mounts, CredState, SysvFallback,
+    open_synthetic_proc_comm, open_synthetic_proc_maps, open_synthetic_proc_mounts, CredState,
+    SysvFallback,
 };
 use crate::syscall::*;
 use crate::vfs::{copy_into_nul, ResolvedKind, VfsState};
@@ -205,6 +206,7 @@ fn do_openat(
         ResolvedKind::ProcMounts => open_synthetic_proc_mounts(&state.vfs),
         ResolvedKind::ProcSelfCmdline => open_synthetic_proc_cmdline(&state.vfs),
         ResolvedKind::ProcSelfComm => open_synthetic_proc_comm(&state.vfs),
+        ResolvedKind::ProcSelfMaps => open_synthetic_proc_maps(&state.vfs),
         ResolvedKind::ProcSelfExe => {
             // Opening /proc/self/exe resolves to the virtual guest executable path on host.
             let exe_len = state.vfs.exe_len;
@@ -220,6 +222,32 @@ fn do_openat(
             }
         }
         ResolvedKind::RelativeDirFd => {
+            // Virtualize `openat(dirfd("/proc/self"), "maps", ...)` so host_exe never leaks.
+            if (eq_bytes(&raw[..len], b"maps") || raw[..len].ends_with(b"/maps")) && dirfd >= 0 {
+                let mut fdp = [0u8; 64];
+                let mut nbuf = [0u8; 20];
+                let ds = fmt_u64(dirfd as u64, &mut nbuf);
+                let mut pos = 0usize;
+                let prefix = b"/proc/self/fd/";
+                fdp[..prefix.len()].copy_from_slice(prefix);
+                pos += prefix.len();
+                fdp[pos..pos + ds.len()].copy_from_slice(ds);
+                pos += ds.len();
+                fdp[pos] = 0;
+                let mut dtarget = [0u8; PATH_MAX_LEN];
+                let dn = unsafe {
+                    sc4(
+                        SYS_READLINKAT,
+                        AT_FDCWD as usize,
+                        fdp.as_ptr() as usize,
+                        dtarget.as_mut_ptr() as usize,
+                        dtarget.len(),
+                    )
+                };
+                if dn > 0 && starts_with(&dtarget[..dn as usize], b"/proc/") {
+                    return open_synthetic_proc_maps(&state.vfs);
+                }
+            }
             // Prevent opening host `libubuntushim.so` via `openat(dirfd("/proc/self"), "exe", ...)`.
             if eq_bytes(&raw[..len], b"exe") || raw[..len].ends_with(b"/exe") {
                 let mut probe = [0u8; PATH_MAX_LEN];
@@ -497,7 +525,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             match resolve_simple(state, a[0] as i32, a[1] as *const u8, follow, false, &mut h1, &mut g1) {
                 Ok((ResolvedKind::RelativeDirFd, _, _)) => sc3(SYS_FACCESSAT, a[0], h1.as_ptr() as usize, a[2]),
                 Ok((ResolvedKind::HostPath, _, _)) => sc3(SYS_FACCESSAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2]),
-                Ok((ResolvedKind::ProcSelfExe | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcMounts, _, _)) => 0,
+                Ok((ResolvedKind::ProcSelfExe | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcMounts, _, _)) => 0,
                 Err(e) => e,
             }
         }
@@ -522,10 +550,11 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                         if rc == 0 && a[2] != 0 { patch_stat(&mut *(a[2] as *mut Stat), state); }
                         rc
                     }
-                    Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm, _, _)) => {
+                    Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps, _, _)) => {
                         let mfd = match resolve_simple(state, a[0] as i32, a[1] as *const u8, follow, false, &mut h1, &mut g1) {
                             Ok((ResolvedKind::ProcSelfCmdline, _, _)) => open_synthetic_proc_cmdline(&state.vfs),
                             Ok((ResolvedKind::ProcSelfComm, _, _)) => open_synthetic_proc_comm(&state.vfs),
+                            Ok((ResolvedKind::ProcSelfMaps, _, _)) => open_synthetic_proc_maps(&state.vfs),
                             _ => open_synthetic_proc_mounts(&state.vfs),
                         };
                         if mfd < 0 { mfd } else {
@@ -560,7 +589,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                     Ok((ResolvedKind::RelativeDirFd, _, _)) => sc5(SYS_STATX, a[0], h1.as_ptr() as usize, flags, a[3], a[4]),
                     Ok((ResolvedKind::HostPath, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, h1.as_ptr() as usize, flags, a[3], a[4]),
                     Ok((ResolvedKind::ProcSelfExe, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/self/exe\0".as_ptr() as usize, flags, a[3], a[4]),
-                    Ok((ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcMounts, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/mounts\0".as_ptr() as usize, flags, a[3], a[4]),
+                    Ok((ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcMounts, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/mounts\0".as_ptr() as usize, flags, a[3], a[4]),
                     Err(e) => e,
                 }
             };
@@ -679,7 +708,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                         out_n as isize
                     }
                 }
-                Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm, _, _)) => -EINVAL,
+                Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps, _, _)) => -EINVAL,
                 Err(e) => e,
             }
         }

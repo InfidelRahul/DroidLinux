@@ -331,6 +331,131 @@ pub fn open_synthetic_proc_comm(vfs: &VfsState) -> isize {
     fd
 }
 
+fn write_all_fd(fd: i32, data: &[u8]) {
+    let mut off = 0usize;
+    while off < data.len() {
+        let w = unsafe {
+            sc3(
+                SYS_WRITE,
+                fd as usize,
+                data.as_ptr().add(off) as usize,
+                data.len() - off,
+            )
+        };
+        if w < 0 {
+            if w == -EINTR {
+                continue;
+            }
+            return;
+        }
+        if w == 0 {
+            return;
+        }
+        off += w as usize;
+    }
+}
+
+fn rewrite_maps_line(vfs: &VfsState, line: &[u8], out: &mut [u8; 4096]) -> usize {
+    let host_exe = vfs.host_exe();
+    let guest_exe = vfs.exe();
+    let mut i = 0usize;
+    let mut o = 0usize;
+    while i < line.len() && o < out.len() {
+        if !host_exe.is_empty()
+            && i + host_exe.len() <= line.len()
+            && eq_bytes(&line[i..i + host_exe.len()], host_exe)
+        {
+            if o + guest_exe.len() > out.len() {
+                break;
+            }
+            out[o..o + guest_exe.len()].copy_from_slice(guest_exe);
+            o += guest_exe.len();
+            i += host_exe.len();
+            const DELETED: &[u8] = b" (deleted)";
+            if i + DELETED.len() <= line.len()
+                && eq_bytes(&line[i..i + DELETED.len()], DELETED)
+            {
+                i += DELETED.len();
+            }
+            continue;
+        }
+        out[o] = line[i];
+        o += 1;
+        i += 1;
+    }
+    o
+}
+
+/// Create a synthetic `/proc/self/maps` `memfd` rewriting the host shim binary path
+/// (e.g. `.../libubuntushim.so`) to the virtual guest executable path so Ubuntu 26.04's
+/// Rust `uutils/coreutils` resolves its applet name properly instead of `libubuntushim`.
+pub fn open_synthetic_proc_maps(vfs: &VfsState) -> isize {
+    let src = unsafe {
+        sc4(
+            SYS_OPENAT,
+            AT_FDCWD as usize,
+            b"/proc/self/maps\0".as_ptr() as usize,
+            O_RDONLY | O_CLOEXEC,
+            0,
+        )
+    };
+    if src < 0 {
+        return src;
+    }
+    let dst = unsafe {
+        sc2(
+            SYS_MEMFD_CREATE,
+            b"proc-maps\0".as_ptr() as usize,
+            MFD_CLOEXEC,
+        )
+    };
+    if dst < 0 {
+        unsafe { let _ = sc1(SYS_CLOSE, src as usize); }
+        return dst;
+    }
+
+    let mut in_buf = [0u8; 4096];
+    let mut line_buf = [0u8; 4096];
+    let mut out_buf = [0u8; 4096];
+    let mut line_len = 0usize;
+
+    loop {
+        let n = unsafe { sc3(SYS_READ, src as usize, in_buf.as_mut_ptr() as usize, in_buf.len()) };
+        if n < 0 {
+            if n == -EINTR {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        let mut i = 0usize;
+        while i < n as usize {
+            let b = in_buf[i];
+            i += 1;
+            if line_len < line_buf.len() {
+                line_buf[line_len] = b;
+                line_len += 1;
+            }
+            if b == b'\n' || line_len == line_buf.len() {
+                let out_n = rewrite_maps_line(vfs, &line_buf[..line_len], &mut out_buf);
+                write_all_fd(dst as i32, &out_buf[..out_n]);
+                line_len = 0;
+            }
+        }
+    }
+    if line_len > 0 {
+        let out_n = rewrite_maps_line(vfs, &line_buf[..line_len], &mut out_buf);
+        write_all_fd(dst as i32, &out_buf[..out_n]);
+    }
+    unsafe {
+        let _ = sc1(SYS_CLOSE, src as usize);
+        let _ = sc3(SYS_LSEEK, dst as usize, 0, SEEK_SET);
+    }
+    dst
+}
+
 /// Sync Android DNS servers into `<rootfs>/etc/resolv.conf` if writable (best effort).
 pub fn sync_dns_resolv_conf(vfs: &VfsState, nameservers: &[u8]) {
     let mut host = [0u8; PATH_MAX_LEN];
