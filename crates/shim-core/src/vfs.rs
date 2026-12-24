@@ -598,6 +598,190 @@ impl VfsState {
         }
     }
 
+    /// Copy a lower-layer file or symlink up into `upper` before opening it for write
+    /// (`O_WRONLY`/`O_RDWR`/`O_TRUNC`) or mutating its metadata in OverlayFS mode.
+    pub fn copy_up_if_needed(&self, norm_guest: &[u8]) -> Result<(), isize> {
+        if !self.overlay_active || eq_bytes(norm_guest, b"/") {
+            return Ok(());
+        }
+        if self.is_whiteout_in_upper(norm_guest) {
+            return Ok(());
+        }
+        let mut upper_path = [0u8; PATH_MAX_LEN];
+        let ulen = join_host_path(
+            &mut upper_path,
+            &self.upper_host[..self.upper_host_len],
+            b"",
+            norm_guest,
+        )?;
+        let mut ust = Stat::default();
+        if unsafe {
+            sc4(
+                SYS_NEWFSTATAT,
+                AT_FDCWD as usize,
+                upper_path.as_ptr() as usize,
+                &mut ust as *mut Stat as usize,
+                AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0
+        {
+            return Ok(());
+        }
+        if self.is_parent_opaque_in_upper(norm_guest) {
+            return Ok(());
+        }
+
+        let mut lower_path = [0u8; PATH_MAX_LEN];
+        let _ = join_host_path(
+            &mut lower_path,
+            &self.lower_host[..self.lower_host_len],
+            b"",
+            norm_guest,
+        )?;
+        let mut lst = Stat::default();
+        if unsafe {
+            sc4(
+                SYS_NEWFSTATAT,
+                AT_FDCWD as usize,
+                lower_path.as_ptr() as usize,
+                &mut lst as *mut Stat as usize,
+                AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Ok(());
+        }
+
+        let (parent, _) = split_parent_base(norm_guest);
+        self.ensure_upper_dir(parent)?;
+
+        let ftype = lst.st_mode & S_IFMT;
+        if ftype == S_IFDIR {
+            let rc = unsafe {
+                sc3(
+                    SYS_MKDIRAT,
+                    AT_FDCWD as usize,
+                    upper_path.as_ptr() as usize,
+                    ((lst.st_mode & 0o0777) | 0o700) as usize,
+                )
+            };
+            if rc < 0 && rc != -EEXIST {
+                return Err(rc);
+            }
+            return Ok(());
+        }
+        if ftype == S_IFLNK {
+            let mut target = [0u8; PATH_MAX_LEN];
+            let rl = unsafe {
+                sc4(
+                    SYS_READLINKAT,
+                    AT_FDCWD as usize,
+                    lower_path.as_ptr() as usize,
+                    target.as_mut_ptr() as usize,
+                    target.len() - 1,
+                )
+            };
+            if rl < 0 {
+                return Err(rl);
+            }
+            target[rl as usize] = 0;
+            let rc = unsafe {
+                sc3(
+                    SYS_SYMLINKAT,
+                    target.as_ptr() as usize,
+                    AT_FDCWD as usize,
+                    upper_path.as_ptr() as usize,
+                )
+            };
+            return if rc < 0 && rc != -EEXIST { Err(rc) } else { Ok(()) };
+        }
+        if ftype != S_IFREG {
+            return Ok(());
+        }
+
+        let src_fd = unsafe {
+            sc4(
+                SYS_OPENAT,
+                AT_FDCWD as usize,
+                lower_path.as_ptr() as usize,
+                O_RDONLY | O_CLOEXEC,
+                0,
+            )
+        };
+        if src_fd < 0 {
+            return Err(src_fd);
+        }
+        let mode = (lst.st_mode & 0o0777) | 0o600;
+        let dst_fd = unsafe {
+            sc4(
+                SYS_OPENAT,
+                AT_FDCWD as usize,
+                upper_path.as_ptr() as usize,
+                O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC,
+                mode as usize,
+            )
+        };
+        if dst_fd < 0 {
+            unsafe { let _ = sc1(SYS_CLOSE, src_fd as usize); }
+            return Err(dst_fd);
+        }
+
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = unsafe { sc3(SYS_READ, src_fd as usize, buf.as_mut_ptr() as usize, buf.len()) };
+            if n < 0 {
+                if n == -EINTR {
+                    continue;
+                }
+                unsafe {
+                    let _ = sc1(SYS_CLOSE, src_fd as usize);
+                    let _ = sc1(SYS_CLOSE, dst_fd as usize);
+                    let _ = sc3(SYS_UNLINKAT, AT_FDCWD as usize, upper_path.as_ptr() as usize, 0);
+                }
+                return Err(n);
+            }
+            if n == 0 {
+                break;
+            }
+            let mut off = 0usize;
+            while off < n as usize {
+                let w = unsafe {
+                    sc3(
+                        SYS_WRITE,
+                        dst_fd as usize,
+                        buf.as_ptr().add(off) as usize,
+                        n as usize - off,
+                    )
+                };
+                if w < 0 {
+                    if w == -EINTR {
+                        continue;
+                    }
+                    unsafe {
+                        let _ = sc1(SYS_CLOSE, src_fd as usize);
+                        let _ = sc1(SYS_CLOSE, dst_fd as usize);
+                        let _ = sc3(SYS_UNLINKAT, AT_FDCWD as usize, upper_path.as_ptr() as usize, 0);
+                    }
+                    return Err(w);
+                }
+                off += w as usize;
+            }
+        }
+        unsafe {
+            let _ = sc1(SYS_CLOSE, src_fd as usize);
+            let _ = sc1(SYS_CLOSE, dst_fd as usize);
+            let _ = sc4(
+                SYS_FCHMODAT,
+                AT_FDCWD as usize,
+                upper_path.as_ptr() as usize,
+                (lst.st_mode & 0o0777) as usize,
+                0,
+            );
+        }
+        let _ = ulen;
+        Ok(())
+    }
+
     /// Create `.wh.<basename>` whiteout in `upper` (OverlayFS unlink of a lower-only file).
     pub fn create_whiteout(&self, norm_guest: &[u8]) -> Result<(), isize> {
         if !self.overlay_active || eq_bytes(norm_guest, b"/") {
