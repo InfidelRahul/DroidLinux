@@ -1,0 +1,779 @@
+//! Minimal multi-client Wayland compositor for DroidLinux.
+//!
+//! Advertises `wl_compositor`, `wl_subcompositor`, `wl_shm`, `xdg_wm_base`,
+//! `zwp_linux_dmabuf_v1`, `wp_linux_drm_syncobj_manager_v1`, `wl_seat`,
+//! `wl_output`, `wl_data_device_manager`, and `zwp_text_input_manager_v3`.
+//! Verifies `SO_PEERCRED` UID on every accepted connection.
+
+#![allow(dead_code)]
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::RawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use crate::wire::{close_fd, recv_with_fds, verify_peer_uid, WlEvent, WlReader};
+
+// Well-known object IDs & fixed global names
+const WL_DISPLAY_ID: u32 = 1;
+const GLOBAL_COMPOSITOR: u32 = 1;
+const GLOBAL_SUBCOMPOSITOR: u32 = 2;
+const GLOBAL_SHM: u32 = 3;
+const GLOBAL_XDG_WM_BASE: u32 = 4;
+const GLOBAL_LINUX_DMABUF: u32 = 5;
+const GLOBAL_SYNC_OBJ: u32 = 6;
+const GLOBAL_SEAT: u32 = 7;
+const GLOBAL_OUTPUT: u32 = 8;
+const GLOBAL_DATA_DEV_MGR: u32 = 9;
+const GLOBAL_TEXT_INPUT_MGR: u32 = 10;
+
+// mmap constants for reading client wl_shm_pool FDs
+const PROT_READ: usize = 1;
+const MAP_SHARED: usize = 1;
+
+extern "C" {
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: isize) -> *mut u8;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn geteuid() -> u32;
+}
+
+#[derive(Clone, Debug)]
+pub enum FramePayload {
+    Shm {
+        surface_id: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: u32,
+        pixels: Vec<u8>,
+    },
+    DmaBuf {
+        surface_id: u32,
+        fd: RawFd,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: u32,
+        modifier: u64,
+        acquire_fence_fd: RawFd,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum InputEvent {
+    PointerMotion { x: f64, y: f64 },
+    PointerButton { button: u32, pressed: bool },
+    PointerAxis { vertical: f64, horizontal: f64 },
+    Key { keycode: u32, pressed: bool },
+    TouchDown { id: i32, x: f64, y: f64 },
+    TouchMotion { id: i32, x: f64, y: f64 },
+    TouchUp { id: i32 },
+    TextCommit { text: String },
+    ClipboardSet { text: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct ToplevelInfo {
+    pub surface_id: u32,
+    pub title: String,
+    pub app_id: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DisplayConfig {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub scale: u32,
+    pub seamless_mode: bool,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale: 1,
+            seamless_mode: false,
+        }
+    }
+}
+
+pub type FrameCallback = Arc<dyn Fn(FramePayload) + Send + Sync>;
+pub type WindowCallback = Arc<dyn Fn(ToplevelInfo) + Send + Sync>;
+
+#[derive(Clone, Debug)]
+enum ObjectKind {
+    Display,
+    Registry,
+    Compositor,
+    Subcompositor,
+    Shm,
+    ShmPool { fd: RawFd, size: usize },
+    BufferShm { pool_id: u32, offset: usize, width: u32, height: u32, stride: u32, format: u32 },
+    BufferDma { fd: RawFd, width: u32, height: u32, stride: u32, format: u32, modifier: u64 },
+    Surface { attached_buffer: u32, acquire_fence: RawFd },
+    Subsurface { parent: u32 },
+    Region,
+    XdgWmBase,
+    XdgSurface { surface_id: u32 },
+    XdgToplevel { xdg_surface_id: u32, surface_id: u32, title: String, app_id: String },
+    XdgPopup,
+    LinuxDmabuf,
+    DmabufParams { fd: RawFd, width: u32, height: u32, stride: u32, format: u32, modifier: u64 },
+    SyncobjManager,
+    SyncobjTimeline { fd: RawFd },
+    SyncobjSurface { surface_id: u32 },
+    Seat,
+    Pointer,
+    Keyboard,
+    Touch,
+    Output,
+    DataDeviceManager,
+    DataDevice,
+    DataSource,
+    TextInputManager,
+    TextInput,
+    Callback,
+}
+
+pub struct CompositorShared {
+    pub config: DisplayConfig,
+    pub on_frame: Option<FrameCallback>,
+    pub on_window: Option<WindowCallback>,
+    pub pending_inputs: VecDeque<InputEvent>,
+    pub last_clipboard: String,
+    pub toplevels: Vec<ToplevelInfo>,
+    pub frames_committed: u64,
+}
+
+impl CompositorShared {
+    pub fn new(config: DisplayConfig) -> Self {
+        Self {
+            config,
+            on_frame: None,
+            on_window: None,
+            pending_inputs: VecDeque::new(),
+            last_clipboard: String::new(),
+            toplevels: Vec::new(),
+            frames_committed: 0,
+        }
+    }
+}
+
+pub struct WaylandCompositor {
+    pub shared: Arc<Mutex<CompositorShared>>,
+    pub socket_path: String,
+    pub allowed_uid: u32,
+}
+
+impl WaylandCompositor {
+    pub fn new(run_dir: &str, config: DisplayConfig) -> io::Result<Self> {
+        fs::create_dir_all(run_dir)?;
+        fs::set_permissions(run_dir, fs::Permissions::from_mode(0o700))?;
+        let socket_path = format!("{run_dir}/wayland-0");
+        let allowed_uid = unsafe { geteuid() };
+        Ok(Self {
+            shared: Arc::new(Mutex::new(CompositorShared::new(config))),
+            socket_path,
+            allowed_uid,
+        })
+    }
+
+    pub fn set_frame_callback(&self, cb: FrameCallback) {
+        self.shared.lock().unwrap().on_frame = Some(cb);
+    }
+
+    pub fn set_window_callback(&self, cb: WindowCallback) {
+        self.shared.lock().unwrap().on_window = Some(cb);
+    }
+
+    pub fn update_output_mode(&self, width: u32, height: u32, refresh_mhz: u32) {
+        let mut st = self.shared.lock().unwrap();
+        st.config.width = width;
+        st.config.height = height;
+        st.config.refresh_mhz = refresh_mhz;
+    }
+
+    pub fn push_input(&self, ev: InputEvent) {
+        self.shared.lock().unwrap().pending_inputs.push_back(ev);
+    }
+
+    pub fn run(&self) -> io::Result<()> {
+        let _ = fs::remove_file(&self.socket_path);
+        let listener = UnixListener::bind(&self.socket_path)?;
+        fs::set_permissions(&self.socket_path, fs::Permissions::from_mode(0o700))?;
+        eprintln!(
+            "wayland-bridge: listening on {} (uid={})",
+            self.socket_path, self.allowed_uid
+        );
+
+        for incoming in listener.incoming() {
+            let stream = match incoming {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            if let Err(e) = verify_peer_uid(&stream, self.allowed_uid) {
+                eprintln!("wayland-bridge: rejected client: {e}");
+                continue;
+            }
+            let shared = Arc::clone(&self.shared);
+            thread::spawn(move || {
+                let _ = handle_client(stream, shared);
+            });
+        }
+        Ok(())
+    }
+}
+
+fn send_event(stream: &mut UnixStream, ev: WlEvent) -> io::Result<()> {
+    stream.write_all(&ev.finish())?;
+    stream.flush()
+}
+
+fn send_globals(stream: &mut UnixStream, registry_id: u32) -> io::Result<()> {
+    const GLOBALS: &[(u32, &str, u32)] = &[
+        (GLOBAL_COMPOSITOR, "wl_compositor", 6),
+        (GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", 1),
+        (GLOBAL_SHM, "wl_shm", 1),
+        (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 5),
+        (GLOBAL_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 4),
+        (GLOBAL_SYNC_OBJ, "wp_linux_drm_syncobj_manager_v1", 1),
+        (GLOBAL_SEAT, "wl_seat", 8),
+        (GLOBAL_OUTPUT, "wl_output", 4),
+        (GLOBAL_DATA_DEV_MGR, "wl_data_device_manager", 3),
+        (GLOBAL_TEXT_INPUT_MGR, "zwp_text_input_manager_v3", 1),
+    ];
+    for &(name, iface, ver) in GLOBALS {
+        let mut ev = WlEvent::new(registry_id, 0); // wl_registry.global
+        ev.u32(name).str(iface).u32(ver);
+        send_event(stream, ev)?;
+    }
+    Ok(())
+}
+
+fn emit_output_info(stream: &mut UnixStream, output_id: u32, cfg: DisplayConfig) -> io::Result<()> {
+    // wl_output.geometry (opcode 0)
+    let mut geo = WlEvent::new(output_id, 0);
+    geo.i32(0).i32(0).i32(150).i32(84).i32(0).str("DroidLinux").str("Android Display").i32(0);
+    send_event(stream, geo)?;
+
+    // wl_output.mode (opcode 1): CURRENT | PREFERRED = 3
+    let mut mode = WlEvent::new(output_id, 1);
+    mode.u32(3).i32(cfg.width as i32).i32(cfg.height as i32).i32(cfg.refresh_mhz as i32);
+    send_event(stream, mode)?;
+
+    // wl_output.scale (opcode 3)
+    let mut scale = WlEvent::new(output_id, 3);
+    scale.i32(cfg.scale as i32);
+    send_event(stream, scale)?;
+
+    // wl_output.done (opcode 2)
+    send_event(stream, WlEvent::new(output_id, 2))
+}
+
+fn emit_toplevel_configure(
+    stream: &mut UnixStream,
+    toplevel_id: u32,
+    xdg_surface_id: u32,
+    width: u32,
+    height: u32,
+    serial: u32,
+) -> io::Result<()> {
+    // xdg_toplevel.configure (opcode 0): activated (4)
+    let states = 4u32.to_le_bytes();
+    let mut top = WlEvent::new(toplevel_id, 0);
+    top.i32(width as i32).i32(height as i32).array(&states);
+    send_event(stream, top)?;
+
+    // xdg_surface.configure (opcode 0)
+    let mut surf = WlEvent::new(xdg_surface_id, 0);
+    surf.u32(serial);
+    send_event(stream, surf)
+}
+
+fn read_shm_buffer(pool_fd: RawFd, pool_size: usize, offset: usize, height: u32, stride: u32) -> Option<Vec<u8>> {
+    let need = offset.checked_add((stride as usize).checked_mul(height as usize)?)?;
+    if pool_fd < 0 || need > pool_size {
+        return None;
+    }
+    let mapped = unsafe { mmap(core::ptr::null_mut(), pool_size, PROT_READ as i32, MAP_SHARED as i32, pool_fd, 0) };
+    if mapped as isize == -1 {
+        return None;
+    }
+    let len = (stride as usize) * (height as usize);
+    let mut pixels = vec![0u8; len];
+    unsafe {
+        core::ptr::copy_nonoverlapping(mapped.add(offset), pixels.as_mut_ptr(), len);
+        let _ = munmap(mapped, pool_size);
+    }
+    Some(pixels)
+}
+
+fn flush_inputs(
+    stream: &mut UnixStream,
+    shared: &Arc<Mutex<CompositorShared>>,
+    pointer_id: Option<u32>,
+    keyboard_id: Option<u32>,
+    serial: &mut u32,
+) {
+    let events: Vec<InputEvent> = {
+        let mut st = shared.lock().unwrap();
+        st.pending_inputs.drain(..).collect()
+    };
+    for ev in events {
+        *serial = serial.wrapping_add(1);
+        match ev {
+            InputEvent::PointerMotion { x, y } => {
+                if let Some(pid) = pointer_id {
+                    let mut m = WlEvent::new(pid, 2); // wl_pointer.motion
+                    m.u32(*serial).fixed(x).fixed(y);
+                    let _ = send_event(stream, m);
+                    let _ = send_event(stream, WlEvent::new(pid, 5)); // frame
+                }
+            }
+            InputEvent::PointerButton { button, pressed } => {
+                if let Some(pid) = pointer_id {
+                    let mut m = WlEvent::new(pid, 3); // wl_pointer.button
+                    m.u32(*serial).u32(*serial).u32(button).u32(u32::from(pressed));
+                    let _ = send_event(stream, m);
+                    let _ = send_event(stream, WlEvent::new(pid, 5));
+                }
+            }
+            InputEvent::PointerAxis { vertical, horizontal: _ } => {
+                if let Some(pid) = pointer_id {
+                    let mut m = WlEvent::new(pid, 4); // wl_pointer.axis
+                    m.u32(*serial).u32(0).fixed(vertical);
+                    let _ = send_event(stream, m);
+                    let _ = send_event(stream, WlEvent::new(pid, 5));
+                }
+            }
+            InputEvent::Key { keycode, pressed } => {
+                if let Some(kid) = keyboard_id {
+                    let mut m = WlEvent::new(kid, 3); // wl_keyboard.key
+                    m.u32(*serial).u32(*serial).u32(keycode).u32(u32::from(pressed));
+                    let _ = send_event(stream, m);
+                }
+            }
+            InputEvent::ClipboardSet { text } => {
+                shared.lock().unwrap().last_clipboard = text;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn handle_client(mut stream: UnixStream, shared: Arc<Mutex<CompositorShared>>) -> io::Result<()> {
+    let mut objects: HashMap<u32, ObjectKind> = HashMap::new();
+    objects.insert(WL_DISPLAY_ID, ObjectKind::Display);
+
+    let mut rx_buf: Vec<u8> = Vec::new();
+    let mut fd_queue: VecDeque<RawFd> = VecDeque::new();
+    let mut tmp = [0u8; 8192];
+    let mut serial: u32 = 1;
+    let mut pointer_id: Option<u32> = None;
+    let mut keyboard_id: Option<u32> = None;
+
+    loop {
+        let (n, fds) = recv_with_fds(&stream, &mut tmp)?;
+        if n == 0 {
+            break;
+        }
+        rx_buf.extend_from_slice(&tmp[..n]);
+        for fd in fds {
+            fd_queue.push_back(fd);
+        }
+
+        while rx_buf.len() >= 8 {
+            let obj_id = u32::from_le_bytes(rx_buf[0..4].try_into().unwrap());
+            let size_op = u32::from_le_bytes(rx_buf[4..8].try_into().unwrap());
+            let msg_size = (size_op >> 16) as usize;
+            let opcode = (size_op & 0xFFFF) as u16;
+            if msg_size < 8 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "short wl msg"));
+            }
+            if rx_buf.len() < msg_size {
+                break;
+            }
+            let payload = rx_buf[8..msg_size].to_vec();
+            rx_buf.drain(..msg_size);
+            let mut r = WlReader::new(&payload);
+
+            let kind = match objects.get(&obj_id).cloned() {
+                Some(k) => k,
+                None => continue,
+            };
+
+            match (kind, opcode) {
+                // wl_display
+                (ObjectKind::Display, 0) => {
+                    // sync(callback)
+                    if let Some(cb_id) = r.u32() {
+                        objects.insert(cb_id, ObjectKind::Callback);
+                        let mut done = WlEvent::new(cb_id, 0);
+                        done.u32(serial);
+                        send_event(&mut stream, done)?;
+                        let mut del = WlEvent::new(WL_DISPLAY_ID, 1); // delete_id
+                        del.u32(cb_id);
+                        send_event(&mut stream, del)?;
+                        objects.remove(&cb_id);
+                    }
+                }
+                (ObjectKind::Display, 1) => {
+                    // get_registry(registry)
+                    if let Some(reg_id) = r.u32() {
+                        objects.insert(reg_id, ObjectKind::Registry);
+                        send_globals(&mut stream, reg_id)?;
+                    }
+                }
+                // wl_registry.bind(name, iface, version, new_id)
+                (ObjectKind::Registry, 0) => {
+                    let name = r.u32().unwrap_or(0);
+                    let _iface = r.str().unwrap_or_default();
+                    let _ver = r.u32().unwrap_or(1);
+                    if let Some(new_id) = r.u32() {
+                        match name {
+                            GLOBAL_COMPOSITOR => { objects.insert(new_id, ObjectKind::Compositor); }
+                            GLOBAL_SUBCOMPOSITOR => { objects.insert(new_id, ObjectKind::Subcompositor); }
+                            GLOBAL_SHM => {
+                                objects.insert(new_id, ObjectKind::Shm);
+                                // Advertise ARGB8888 (0) and XRGB8888 (1)
+                                for fmt in [0u32, 1u32] {
+                                    let mut ev = WlEvent::new(new_id, 0);
+                                    ev.u32(fmt);
+                                    send_event(&mut stream, ev)?;
+                                }
+                            }
+                            GLOBAL_XDG_WM_BASE => { objects.insert(new_id, ObjectKind::XdgWmBase); }
+                            GLOBAL_LINUX_DMABUF => { objects.insert(new_id, ObjectKind::LinuxDmabuf); }
+                            GLOBAL_SYNC_OBJ => { objects.insert(new_id, ObjectKind::SyncobjManager); }
+                            GLOBAL_SEAT => {
+                                objects.insert(new_id, ObjectKind::Seat);
+                                // capabilities: POINTER(1) | KEYBOARD(2) | TOUCH(4) = 7
+                                let mut cap = WlEvent::new(new_id, 0);
+                                cap.u32(7);
+                                send_event(&mut stream, cap)?;
+                                let mut sname = WlEvent::new(new_id, 1);
+                                sname.str("seat0");
+                                send_event(&mut stream, sname)?;
+                            }
+                            GLOBAL_OUTPUT => {
+                                objects.insert(new_id, ObjectKind::Output);
+                                let cfg = shared.lock().unwrap().config;
+                                emit_output_info(&mut stream, new_id, cfg)?;
+                            }
+                            GLOBAL_DATA_DEV_MGR => { objects.insert(new_id, ObjectKind::DataDeviceManager); }
+                            GLOBAL_TEXT_INPUT_MGR => { objects.insert(new_id, ObjectKind::TextInputManager); }
+                            _ => {}
+                        }
+                    }
+                }
+                // wl_compositor
+                (ObjectKind::Compositor, 0) => {
+                    if let Some(sid) = r.u32() {
+                        objects.insert(sid, ObjectKind::Surface { attached_buffer: 0, acquire_fence: -1 });
+                    }
+                }
+                (ObjectKind::Compositor, 1) => {
+                    if let Some(rid) = r.u32() {
+                        objects.insert(rid, ObjectKind::Region);
+                    }
+                }
+                // wl_subcompositor.get_subsurface(id, surface, parent)
+                (ObjectKind::Subcompositor, 1) => {
+                    if let (Some(id), Some(_surf), Some(parent)) = (r.u32(), r.u32(), r.u32()) {
+                        objects.insert(id, ObjectKind::Subsurface { parent });
+                    }
+                }
+                // wl_shm.create_pool(id, fd, size)
+                (ObjectKind::Shm, 0) => {
+                    if let (Some(pid), Some(size)) = (r.u32(), r.i32()) {
+                        let fd = fd_queue.pop_front().unwrap_or(-1);
+                        objects.insert(pid, ObjectKind::ShmPool { fd, size: size.max(0) as usize });
+                    }
+                }
+                // wl_shm_pool.create_buffer(id, offset, width, height, stride, format)
+                (ObjectKind::ShmPool { .. }, 0) => {
+                    if let (Some(bid), Some(off), Some(w), Some(h), Some(stride), Some(fmt)) =
+                        (r.u32(), r.i32(), r.i32(), r.i32(), r.i32(), r.u32())
+                    {
+                        objects.insert(
+                            bid,
+                            ObjectKind::BufferShm {
+                                pool_id: obj_id,
+                                offset: off.max(0) as usize,
+                                width: w.max(0) as u32,
+                                height: h.max(0) as u32,
+                                stride: stride.max(0) as u32,
+                                format: fmt,
+                            },
+                        );
+                    }
+                }
+                (ObjectKind::ShmPool { fd, .. }, 1) => {
+                    close_fd(fd);
+                    objects.remove(&obj_id);
+                }
+                // wl_surface
+                (ObjectKind::Surface { .. }, 1) => {
+                    // attach(buffer, x, y)
+                    let buf_id = r.u32().unwrap_or(0);
+                    if let Some(ObjectKind::Surface { attached_buffer, .. }) = objects.get_mut(&obj_id) {
+                        *attached_buffer = buf_id;
+                    }
+                }
+                (ObjectKind::Surface { .. }, 3) => {
+                    // frame(callback)
+                    if let Some(cb_id) = r.u32() {
+                        objects.insert(cb_id, ObjectKind::Callback);
+                        let mut done = WlEvent::new(cb_id, 0);
+                        done.u32(serial);
+                        send_event(&mut stream, done)?;
+                        let mut del = WlEvent::new(WL_DISPLAY_ID, 1);
+                        del.u32(cb_id);
+                        send_event(&mut stream, del)?;
+                        objects.remove(&cb_id);
+                    }
+                }
+                (ObjectKind::Surface { attached_buffer, acquire_fence }, 6) => {
+                    // commit()
+                    let buf_obj = objects.get(&attached_buffer).cloned();
+                    let payload = match buf_obj {
+                        Some(ObjectKind::BufferShm { pool_id, offset, width, height, stride, format }) => {
+                            match objects.get(&pool_id) {
+                                Some(ObjectKind::ShmPool { fd, size }) => {
+                                    read_shm_buffer(*fd, *size, offset, height, stride).map(|pixels| {
+                                        FramePayload::Shm { surface_id: obj_id, width, height, stride, format, pixels }
+                                    })
+                                }
+                                _ => None,
+                            }
+                        }
+                        Some(ObjectKind::BufferDma { fd, width, height, stride, format, modifier }) => {
+                            Some(FramePayload::DmaBuf {
+                                surface_id: obj_id,
+                                fd,
+                                width,
+                                height,
+                                stride,
+                                format,
+                                modifier,
+                                acquire_fence_fd: acquire_fence,
+                            })
+                        }
+                        _ => None,
+                    };
+
+                    if let Some(frame) = payload {
+                        let cb_opt = {
+                            let mut st = shared.lock().unwrap();
+                            st.frames_committed += 1;
+                            st.on_frame.clone()
+                        };
+                        if let Some(cb) = cb_opt {
+                            cb(frame);
+                        }
+                        // Release buffer immediately after copy/hand-off
+                        if attached_buffer != 0 {
+                            let _ = send_event(&mut stream, WlEvent::new(attached_buffer, 0));
+                        }
+                    }
+                }
+                // xdg_wm_base
+                (ObjectKind::XdgWmBase, 2) => {
+                    // get_xdg_surface(id, wl_surface)
+                    if let (Some(xid), Some(sid)) = (r.u32(), r.u32()) {
+                        objects.insert(xid, ObjectKind::XdgSurface { surface_id: sid });
+                    }
+                }
+                (ObjectKind::XdgWmBase, 3) => {
+                    // pong(serial)
+                }
+                // xdg_surface
+                (ObjectKind::XdgSurface { surface_id }, 1) => {
+                    // get_toplevel(id)
+                    if let Some(tid) = r.u32() {
+                        objects.insert(
+                            tid,
+                            ObjectKind::XdgToplevel {
+                                xdg_surface_id: obj_id,
+                                surface_id,
+                                title: String::new(),
+                                app_id: String::new(),
+                            },
+                        );
+                        let cfg = shared.lock().unwrap().config;
+                        serial = serial.wrapping_add(1);
+                        emit_toplevel_configure(&mut stream, tid, obj_id, cfg.width, cfg.height, serial)?;
+                    }
+                }
+                (ObjectKind::XdgSurface { .. }, 2) => {
+                    if let Some(pid) = r.u32() {
+                        objects.insert(pid, ObjectKind::XdgPopup);
+                    }
+                }
+                // xdg_toplevel
+                (ObjectKind::XdgToplevel { surface_id, title, app_id, .. }, 2) => {
+                    let new_title = r.str().unwrap_or_default();
+                    let cfg = shared.lock().unwrap().config;
+                    if let Some(ObjectKind::XdgToplevel { title: t, .. }) = objects.get_mut(&obj_id) {
+                        *t = new_title.clone();
+                    }
+                    let info = ToplevelInfo {
+                        surface_id,
+                        title: new_title,
+                        app_id,
+                        width: cfg.width,
+                        height: cfg.height,
+                    };
+                    let cb = {
+                        let mut st = shared.lock().unwrap();
+                        st.toplevels.retain(|w| w.surface_id != surface_id);
+                        st.toplevels.push(info.clone());
+                        st.on_window.clone()
+                    };
+                    let _ = title;
+                    if let Some(cb) = cb {
+                        cb(info);
+                    }
+                }
+                (ObjectKind::XdgToplevel { surface_id, title, .. }, 3) => {
+                    let new_app_id = r.str().unwrap_or_default();
+                    if let Some(ObjectKind::XdgToplevel { app_id: a, .. }) = objects.get_mut(&obj_id) {
+                        *a = new_app_id.clone();
+                    }
+                    let cfg = shared.lock().unwrap().config;
+                    let info = ToplevelInfo {
+                        surface_id,
+                        title,
+                        app_id: new_app_id,
+                        width: cfg.width,
+                        height: cfg.height,
+                    };
+                    let cb = {
+                        let mut st = shared.lock().unwrap();
+                        st.toplevels.retain(|w| w.surface_id != surface_id);
+                        st.toplevels.push(info.clone());
+                        st.on_window.clone()
+                    };
+                    if let Some(cb) = cb {
+                        cb(info);
+                    }
+                }
+                // zwp_linux_dmabuf_v1.create_params(params_id)
+                (ObjectKind::LinuxDmabuf, 1) => {
+                    if let Some(pid) = r.u32() {
+                        objects.insert(
+                            pid,
+                            ObjectKind::DmabufParams { fd: -1, width: 0, height: 0, stride: 0, format: 0, modifier: 0 },
+                        );
+                    }
+                }
+                // zwp_linux_buffer_params_v1.add(fd, plane_idx, offset, stride, mod_hi, mod_lo)
+                (ObjectKind::DmabufParams { .. }, 1) => {
+                    let fd = fd_queue.pop_front().unwrap_or(-1);
+                    let _plane = r.u32().unwrap_or(0);
+                    let _off = r.u32().unwrap_or(0);
+                    let stride = r.u32().unwrap_or(0);
+                    let mod_hi = r.u32().unwrap_or(0) as u64;
+                    let mod_lo = r.u32().unwrap_or(0) as u64;
+                    if let Some(ObjectKind::DmabufParams { fd: f, stride: s, modifier: m, .. }) = objects.get_mut(&obj_id) {
+                        *f = fd;
+                        *s = stride;
+                        *m = (mod_hi << 32) | mod_lo;
+                    }
+                }
+                // zwp_linux_buffer_params_v1.create_immed(buffer_id, width, height, format, flags)
+                (ObjectKind::DmabufParams { fd, stride, modifier, .. }, 3) => {
+                    if let (Some(bid), Some(w), Some(h), Some(fmt)) = (r.u32(), r.i32(), r.i32(), r.u32()) {
+                        objects.insert(
+                            bid,
+                            ObjectKind::BufferDma {
+                                fd,
+                                width: w.max(0) as u32,
+                                height: h.max(0) as u32,
+                                stride,
+                                format: fmt,
+                                modifier,
+                            },
+                        );
+                    }
+                }
+                // wp_linux_drm_syncobj_manager_v1
+                (ObjectKind::SyncobjManager, 1) => {
+                    // get_surface(id, wl_surface)
+                    if let (Some(id), Some(sid)) = (r.u32(), r.u32()) {
+                        objects.insert(id, ObjectKind::SyncobjSurface { surface_id: sid });
+                    }
+                }
+                (ObjectKind::SyncobjManager, 2) => {
+                    // import_timeline(id, fd)
+                    if let Some(id) = r.u32() {
+                        let fd = fd_queue.pop_front().unwrap_or(-1);
+                        objects.insert(id, ObjectKind::SyncobjTimeline { fd });
+                    }
+                }
+                // wl_seat
+                (ObjectKind::Seat, 0) => {
+                    if let Some(pid) = r.u32() {
+                        objects.insert(pid, ObjectKind::Pointer);
+                        pointer_id = Some(pid);
+                    }
+                }
+                (ObjectKind::Seat, 1) => {
+                    if let Some(kid) = r.u32() {
+                        objects.insert(kid, ObjectKind::Keyboard);
+                        keyboard_id = Some(kid);
+                    }
+                }
+                (ObjectKind::Seat, 2) => {
+                    if let Some(tid) = r.u32() {
+                        objects.insert(tid, ObjectKind::Touch);
+                    }
+                }
+                // wl_data_device_manager
+                (ObjectKind::DataDeviceManager, 0) => {
+                    if let Some(id) = r.u32() {
+                        objects.insert(id, ObjectKind::DataSource);
+                    }
+                }
+                (ObjectKind::DataDeviceManager, 1) => {
+                    if let Some(id) = r.u32() {
+                        objects.insert(id, ObjectKind::DataDevice);
+                    }
+                }
+                // zwp_text_input_manager_v3
+                (ObjectKind::TextInputManager, 1) => {
+                    if let Some(id) = r.u32() {
+                        objects.insert(id, ObjectKind::TextInput);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        flush_inputs(&mut stream, &shared, pointer_id, keyboard_id, &mut serial);
+    }
+
+    // Release any remaining open pool/dmabuf/timeline FDs.
+    for (_, obj) in objects {
+        match obj {
+            ObjectKind::ShmPool { fd, .. }
+            | ObjectKind::BufferDma { fd, .. }
+            | ObjectKind::DmabufParams { fd, .. }
+            | ObjectKind::SyncobjTimeline { fd } => close_fd(fd),
+            _ => {}
+        }
+    }
+    while let Some(fd) = fd_queue.pop_front() {
+        close_fd(fd);
+    }
+    Ok(())
+}
