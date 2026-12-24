@@ -98,7 +98,7 @@ for unit in snapd.service snapd.socket systemd-logind.service systemd-udevd.serv
     ln -sf /dev/null "$ROOTFS/etc/systemd/system/$unit"
 done
 
-# 9. Provide session launcher for nested GNOME Shell.
+# 9. Provide session launcher for nested GNOME Shell (GNOME 49+ --devkit or legacy --nested).
 cat > "$ROOTFS/usr/local/bin/droidlinux-gnome-session" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -107,7 +107,19 @@ export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-/run/android-bridge/wayland-0}"
 export DBUS_SYSTEM_BUS_ADDRESS="${DBUS_SYSTEM_BUS_ADDRESS:-unix:path=/run/dbus/system_bus_socket}"
 mkdir -p "$XDG_RUNTIME_DIR"
 chmod 0700 "$XDG_RUNTIME_DIR"
-exec dbus-run-session -- gnome-shell --nested --wayland
+HELP_OUT="$(gnome-shell --help 2>&1 || true)"
+if printf '%s' "$HELP_OUT" | grep -q -- '--devkit'; then
+    if [[ -x /usr/libexec/mutter-devkit ]] || command -v mutter-devkit >/dev/null 2>&1; then
+        exec dbus-run-session -- gnome-shell --devkit --wayland
+    fi
+    echo "ERROR: gnome-shell supports --devkit (GNOME 49+), but mutter-devkit is missing. Install mutter-dev-bin." >&2
+    exit 12
+elif printf '%s' "$HELP_OUT" | grep -q -- '--nested'; then
+    exec dbus-run-session -- gnome-shell --nested --wayland
+fi
+echo "ERROR: Unsupported gnome-shell flags:" >&2
+printf '%s\n' "$HELP_OUT" >&2
+exit 12
 EOF
 chmod 0755 "$ROOTFS/usr/local/bin/droidlinux-gnome-session"
 
@@ -119,6 +131,6 @@ Recommended next step inside DroidLinux (as virtual root):
     sudo apt purge -y snapd || true
     sudo apt update
     sudo apt install -y --no-install-recommends \
-        gnome-shell dbus-x11 pipewire wireplumber mesa-utils mesa-vulkan-drivers \
-        libgl1-mesa-dri fonts-dejavu-core
+        gnome-shell mutter-dev-bin dbus-x11 pipewire wireplumber mesa-utils \
+        mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core
 EOF
