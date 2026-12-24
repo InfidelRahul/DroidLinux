@@ -245,7 +245,7 @@ export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/android-bridge/system_bus_socket"
 export LIBGL_ALWAYS_SOFTWARE=1
 export GSK_RENDERER=cairo
 export MUTTER_DEBUG_DUMMY_MODE_SPECS="${'$'}{MUTTER_DEBUG_DUMMY_MODE_SPECS:-1280x720}"
-export G_MESSAGES_DEBUG=
+export G_MESSAGES_DEBUG=mdk
 unset DISPLAY SESSION_MANAGER
 
 echo "[session] shell started"
