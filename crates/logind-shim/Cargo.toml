@@ -1,0 +1,11 @@
+[package]
+name = "logind-shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Minimal org.freedesktop.login1 D-Bus service for DroidLinux GNOME sessions"
+
+[[bin]]
+name = "logind-shim"
+path = "src/main.rs"

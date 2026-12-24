@@ -10,6 +10,7 @@ members = [
     "crates/host-probe",
     "crates/shim-core",
     "crates/fakeroot-shm",
+    "crates/logind-shim",
 ]
 
 [workspace.package]
