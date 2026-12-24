@@ -1,5 +1,7 @@
 //! Minimal little-endian D-Bus v1 wire protocol codec and SASL EXTERNAL auth.
 
+#![allow(dead_code)]
+
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 
@@ -15,6 +17,7 @@ const FIELD_REPLY_SERIAL: u8 = 5;
 const FIELD_DESTINATION: u8 = 6;
 const FIELD_SENDER: u8 = 7;
 const FIELD_SIGNATURE: u8 = 8;
+const FIELD_UNIX_FDS: u8 = 9;
 
 #[derive(Clone, Debug, Default)]
 pub struct DBusMessage {
@@ -304,7 +307,19 @@ pub fn read_message<R: Read>(stream: &mut R) -> io::Result<DBusMessage> {
             FIELD_DESTINATION => msg.destination = Some(r.read_string()?),
             FIELD_SENDER => msg.sender = Some(r.read_string()?),
             FIELD_SIGNATURE => msg.signature = r.read_signature()?,
-            _ => break,
+            FIELD_UNIX_FDS => {
+                let _ = r.read_u32()?;
+            }
+            _ => {
+                // Skip unknown header fields cleanly by matching their variant signature.
+                match _vsig.as_str() {
+                    "y" => { let _ = r.read_u8()?; }
+                    "u" | "h" | "i" | "b" => { let _ = r.read_u32()?; }
+                    "s" | "o" => { let _ = r.read_string()?; }
+                    "g" => { let _ = r.read_signature()?; }
+                    _ => break,
+                }
+            }
         }
     }
 
