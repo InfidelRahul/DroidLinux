@@ -12,7 +12,7 @@ pub const MAX_EXEC_ARGS: usize = 64;
 pub const MAX_EXEC_ENVS: usize = 64;
 pub const MAX_SHEBANG_DEPTH: usize = 4;
 pub const GUEST_STACK_SIZE: usize = 4 * 1024 * 1024;
-pub const PAGE_SIZE: usize = 4096;
+pub const DEFAULT_PAGE_SIZE: usize = 4096;
 const MAX_TRACKED_RANGES: usize = 64;
 
 #[derive(Clone, Copy)]
@@ -129,13 +129,13 @@ pub struct CredValues {
 }
 
 #[inline]
-fn align_down(v: usize) -> usize {
-    v & !(PAGE_SIZE - 1)
+fn align_down(v: usize, page_size: usize) -> usize {
+    v & !(page_size - 1)
 }
 
 #[inline]
-fn align_up(v: usize) -> usize {
-    (v.saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1)
+fn align_up(v: usize, page_size: usize) -> usize {
+    (v.saturating_add(page_size - 1)) & !(page_size - 1)
 }
 
 #[inline]
@@ -187,6 +187,7 @@ fn read_exact_at(fd: i32, offset: u64, dst: &mut [u8]) -> Result<(), isize> {
 fn map_elf_segments(
     fd: i32,
     loader: &mut LoaderState,
+    page_size: usize,
 ) -> Result<(usize, u64, Elf64Ehdr, [u8; 256], usize), isize> {
     let mut ehdr_bytes = [0u8; core::mem::size_of::<Elf64Ehdr>()];
     read_exact_at(fd, 0, &mut ehdr_bytes)?;
@@ -226,8 +227,8 @@ fn map_elf_segments(
     while i < ehdr.e_phnum as usize {
         let ph = &phdrs[i];
         if ph.p_type == PT_LOAD && ph.p_memsz > 0 {
-            let start = align_down(ph.p_vaddr as usize);
-            let end = align_up((ph.p_vaddr as usize).saturating_add(ph.p_memsz as usize));
+            let start = align_down(ph.p_vaddr as usize, page_size);
+            let end = align_up((ph.p_vaddr as usize).saturating_add(ph.p_memsz as usize), page_size);
             if start < min_vaddr {
                 min_vaddr = start;
             }
@@ -278,11 +279,12 @@ fn map_elf_segments(
     while i < ehdr.e_phnum as usize {
         let ph = &phdrs[i];
         if ph.p_type == PT_LOAD && ph.p_memsz > 0 {
-            let seg_start = align_down(load_bias.wrapping_add(ph.p_vaddr as usize));
+            let seg_start = align_down(load_bias.wrapping_add(ph.p_vaddr as usize), page_size);
             let seg_end = align_up(
                 load_bias
                     .wrapping_add(ph.p_vaddr as usize)
                     .saturating_add(ph.p_memsz as usize),
+                page_size,
             );
             let seg_len = seg_end - seg_start;
             let flags = if ehdr.e_type == ET_DYN {
@@ -376,7 +378,8 @@ pub fn parse_shebang(header: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
     Some((interp, opt))
 }
 
-fn read_host_hwcaps() -> (u64, u64) {
+fn read_host_auxv() -> (usize, u64, u64) {
+    let mut page_size = DEFAULT_PAGE_SIZE;
     let mut hwcap = 0u64;
     let mut hwcap2 = 0u64;
     let fd = unsafe {
@@ -389,7 +392,7 @@ fn read_host_hwcaps() -> (u64, u64) {
         )
     };
     if fd < 0 {
-        return (0, 0);
+        return (page_size, 0, 0);
     }
     let mut buf = [0u8; 512];
     let n = unsafe { sc3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len()) };
@@ -405,7 +408,9 @@ fn read_host_hwcaps() -> (u64, u64) {
                 buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11],
                 buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15],
             ]);
-            if k == AT_HWCAP {
+            if k == AT_PAGESZ && (v == 4096 || v == 16384 || v == 65536) {
+                page_size = v as usize;
+            } else if k == AT_HWCAP {
                 hwcap = v;
             } else if k == AT_HWCAP2 {
                 hwcap2 = v;
@@ -415,7 +420,7 @@ fn read_host_hwcaps() -> (u64, u64) {
             off += 16;
         }
     }
-    (hwcap, hwcap2)
+    (page_size, hwcap, hwcap2)
 }
 
 /// Push a NUL-terminated string downward on the stack buffer and return its runtime address.
@@ -594,9 +599,11 @@ pub fn load_guest_exec(
         break fd;
     };
 
+    let (host_page_size, hwcap, hwcap2) = read_host_auxv();
+
     // Map main ELF64 segments
     let (_main_bias, phdr_vaddr, main_ehdr, interp_buf, interp_len) =
-        match map_elf_segments(main_fd, loader) {
+        match map_elf_segments(main_fd, loader, host_page_size) {
             Ok(v) => {
                 unsafe { let _ = sc1(SYS_CLOSE, main_fd as usize); }
                 v
@@ -643,7 +650,7 @@ pub fn load_guest_exec(
             loader.abort_next_ranges();
             return Err(ifd);
         }
-        let res = map_elf_segments(ifd as i32, loader);
+        let res = map_elf_segments(ifd as i32, loader, host_page_size);
         unsafe { let _ = sc1(SYS_CLOSE, ifd as usize); }
         let (ibias, _iphdr, iehdr, _, _) = match res {
             Ok(v) => v,
@@ -753,12 +760,11 @@ pub fn load_guest_exec(
         }
     }
 
-    let (hwcap, hwcap2) = read_host_hwcaps();
     let auxv: [(u64, u64); 18] = [
         (AT_PHDR, phdr_vaddr),
         (AT_PHENT, main_ehdr.e_phentsize as u64),
         (AT_PHNUM, main_ehdr.e_phnum as u64),
-        (AT_PAGESZ, PAGE_SIZE as u64),
+        (AT_PAGESZ, host_page_size as u64),
         (AT_BASE, at_base),
         (AT_FLAGS, 0),
         (AT_ENTRY, _main_bias.wrapping_add(main_ehdr.e_entry as usize) as u64),
