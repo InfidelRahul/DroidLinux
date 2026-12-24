@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DroidLinux Probe</string>
+    <string name="btn_rerun">Re-run Probe</string>
+    <string name="btn_copy">Copy Report</string>
+    <string name="btn_json">Toggle JSON</string>
+    <string name="probe_running">Running libhostprobe.so inside untrusted_app...</string>
+</resources>
