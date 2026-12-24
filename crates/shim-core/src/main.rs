@@ -259,6 +259,11 @@ pub extern "C" fn main(
 
     // Capture host binary path (e.g. `.../libubuntushim.so`) before seccomp intercepts readlinkat.
     state.vfs.capture_host_exe();
+    if trace_exec {
+        log_stderr(b"[ubuntushim] host_exe=");
+        log_stderr(state.vfs.host_exe());
+        log_stderr(b"\n");
+    }
 
     // Install SIGSYS handler on 512 KiB sigaltstack + seccomp-BPF filter BEFORE entering guest.
     if unsafe { activate_runtime(trap_sysv) }.is_err() {
