@@ -1,0 +1,15 @@
+[package]
+name = "wayland-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wayland compositor, SO_PEERCRED guard, AAudio PCM bridge, and VA-API/AMediaCodec bridge for DroidLinux"
+
+[lib]
+name = "wayland_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wayland-bridge"
+path = "src/main.rs"
