@@ -1,0 +1,12 @@
+[package]
+name = "preload-fastpath"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Phase 4 LD_PRELOAD userspace path/UID fast-path accelerator for DroidLinux"
+
+[lib]
+name = "preload_fastpath"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
