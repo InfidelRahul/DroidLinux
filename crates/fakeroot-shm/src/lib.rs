@@ -436,7 +436,7 @@ pub fn create_memfd_arena(default_uid: u32, default_gid: u32) -> Result<(i32, *m
     if fd < 0 {
         return Err(fd);
     }
-    let aligned_size = (ARENA_BYTES + 4095) & !4095;
+    let aligned_size = (ARENA_BYTES + 16383) & !16383;
     let ft = unsafe { dl_fr_syscall(SYS_FTRUNCATE, fd as usize, aligned_size, 0, 0, 0, 0) };
     if ft < 0 {
         unsafe { let _ = dl_fr_syscall(SYS_CLOSE, fd as usize, 0, 0, 0, 0, 0); }
@@ -464,7 +464,7 @@ pub fn create_memfd_arena(default_uid: u32, default_gid: u32) -> Result<(i32, *m
 
 /// Map an existing inherited `fakeroot-shm` memfd.
 pub fn map_existing_arena(fd: i32) -> Result<*mut SharedArena, isize> {
-    let aligned_size = (ARENA_BYTES + 4095) & !4095;
+    let aligned_size = (ARENA_BYTES + 16383) & !16383;
     let addr = unsafe {
         dl_fr_syscall(
             SYS_MMAP,
@@ -490,7 +490,7 @@ pub fn map_existing_arena(fd: i32) -> Result<*mut SharedArena, isize> {
 }
 
 pub fn unmap_arena(ptr: *mut SharedArena) {
-    let aligned_size = (ARENA_BYTES + 4095) & !4095;
+    let aligned_size = (ARENA_BYTES + 16383) & !16383;
     unsafe {
         let _ = dl_fr_syscall(SYS_MUNMAP, ptr as usize, aligned_size, 0, 0, 0, 0);
     }
