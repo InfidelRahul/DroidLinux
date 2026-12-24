@@ -108,9 +108,11 @@ pub fn build_filter(
 
     let ip_lo = (whitelist_ip & 0xFFFF_FFFF) as u32;
     let ip_hi = (whitelist_ip >> 32) as u32;
-    let trap_idx = 7 + nr_count;
-    let allow_idx = trap_idx + 1;
-    let enosys_idx = allow_idx + 1;
+    // Place ALLOW immediately after the comparison chain so the final `jf=0`
+    // falls through to ALLOW instead of TRAP.
+    let allow_idx = 7 + nr_count;
+    let trap_idx = allow_idx + 1;
+    let enosys_idx = trap_idx + 1;
 
     // [0] Load arch
     out[0] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_ARCH };
@@ -159,8 +161,8 @@ pub fn build_filter(
         }
     }
 
-    out[trap_idx] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_TRAP };
     out[allow_idx] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW };
+    out[trap_idx] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_TRAP };
     out[enosys_idx] = SockFilter {
         code: BPF_RET_K,
         jt: 0,
