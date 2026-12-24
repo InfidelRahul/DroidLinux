@@ -61,7 +61,7 @@ def main() -> int:
     run_dir = tempfile.mkdtemp(prefix="dl-wl-")
     os.chmod(run_dir, 0o700)
     proc = subprocess.Popen(
-        [bin_path, "--run-dir", run_dir, "--width", "1280", "--height", "720"],
+        [bin_path, "--run-dir", run_dir, "--width", "1280", "--height", "720", "--enable-dmabuf"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
