@@ -1,0 +1,770 @@
+//! Userland aarch64 ELF64 + `PT_INTERP` loader with `#!` shebang parsing,
+//! `EM_X86_64` Box64 dispatch hook, and strict W^X (`RW -> RX`) segment loading.
+//!
+//! Designed to execute safely inside `SIGSYS` on `execve`/`execveat` while keeping
+//! `shim-core`, `sigaltstack`, and the `fakeroot-shm` arena intact.
+
+use crate::abi::*;
+use crate::syscall::*;
+use crate::vfs::{copy_into_nul, ResolvedKind, VfsState};
+
+pub const MAX_EXEC_ARGS: usize = 64;
+pub const MAX_EXEC_ENVS: usize = 64;
+pub const MAX_SHEBANG_DEPTH: usize = 4;
+pub const GUEST_STACK_SIZE: usize = 4 * 1024 * 1024;
+pub const PAGE_SIZE: usize = 4096;
+const MAX_TRACKED_RANGES: usize = 64;
+
+#[derive(Clone, Copy)]
+struct MappedRange {
+    addr: usize,
+    len: usize,
+}
+
+const EMPTY_RANGE: MappedRange = MappedRange { addr: 0, len: 0 };
+
+pub struct LoaderState {
+    prev_ranges: [MappedRange; MAX_TRACKED_RANGES],
+    prev_count: usize,
+    next_ranges: [MappedRange; MAX_TRACKED_RANGES],
+    next_count: usize,
+    pub box64_path: [u8; 256],
+    pub box64_len: usize,
+    pub preload_path: [u8; 256],
+    pub preload_len: usize,
+}
+
+impl LoaderState {
+    pub const fn new() -> Self {
+        Self {
+            prev_ranges: [EMPTY_RANGE; MAX_TRACKED_RANGES],
+            prev_count: 0,
+            next_ranges: [EMPTY_RANGE; MAX_TRACKED_RANGES],
+            next_count: 0,
+            box64_path: [0u8; 256],
+            box64_len: 0,
+            preload_path: [0u8; 256],
+            preload_len: 0,
+        }
+    }
+
+    pub fn set_box64(&mut self, path: &[u8]) {
+        if let Ok(n) = copy_into_nul(&mut self.box64_path, path) {
+            self.box64_len = n;
+        }
+    }
+
+    pub fn set_preload(&mut self, path: &[u8]) {
+        if let Ok(n) = copy_into_nul(&mut self.preload_path, path) {
+            self.preload_len = n;
+        }
+    }
+
+    fn record_next(&mut self, addr: usize, len: usize) {
+        if self.next_count < MAX_TRACKED_RANGES && len > 0 {
+            self.next_ranges[self.next_count] = MappedRange { addr, len };
+            self.next_count += 1;
+        }
+    }
+
+    fn commit_ranges(&mut self) {
+        // Release previous guest image segments while keeping shim-core alive.
+        let mut i = 0;
+        while i < self.prev_count {
+            let r = self.prev_ranges[i];
+            if r.len > 0 {
+                unsafe { let _ = sc2(SYS_MUNMAP, r.addr, r.len); }
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        while j < self.next_count {
+            self.prev_ranges[j] = self.next_ranges[j];
+            j += 1;
+        }
+        self.prev_count = self.next_count;
+        self.next_count = 0;
+    }
+
+    fn abort_next_ranges(&mut self) {
+        let mut i = 0;
+        while i < self.next_count {
+            let r = self.next_ranges[i];
+            if r.len > 0 {
+                unsafe { let _ = sc2(SYS_MUNMAP, r.addr, r.len); }
+            }
+            i += 1;
+        }
+        self.next_count = 0;
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct LoadedImage {
+    pub entry_pc: u64,
+    pub stack_sp: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct CredValues {
+    pub uid: u32,
+    pub euid: u32,
+    pub gid: u32,
+    pub egid: u32,
+}
+
+#[inline]
+fn align_down(v: usize) -> usize {
+    v & !(PAGE_SIZE - 1)
+}
+
+#[inline]
+fn align_up(v: usize) -> usize {
+    (v.saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1)
+}
+
+#[inline]
+fn prot_from_pflags(flags: u32) -> usize {
+    let mut prot = 0usize;
+    if (flags & PF_R) != 0 {
+        prot |= PROT_READ;
+    }
+    if (flags & PF_W) != 0 {
+        prot |= PROT_WRITE;
+    }
+    if (flags & PF_X) != 0 {
+        prot |= PROT_EXEC;
+    }
+    prot
+}
+
+fn read_exact_at(fd: i32, offset: u64, dst: &mut [u8]) -> Result<(), isize> {
+    let ls = unsafe { sc3(SYS_LSEEK, fd as usize, offset as usize, SEEK_SET) };
+    if ls < 0 {
+        return Err(ls);
+    }
+    let mut got = 0usize;
+    while got < dst.len() {
+        let n = unsafe {
+            sc3(
+                SYS_READ,
+                fd as usize,
+                dst.as_mut_ptr().add(got) as usize,
+                dst.len() - got,
+            )
+        };
+        if n < 0 {
+            if n == -EINTR {
+                continue;
+            }
+            return Err(n);
+        }
+        if n == 0 {
+            return Err(-ENOEXEC);
+        }
+        got += n as usize;
+    }
+    Ok(())
+}
+
+/// Map an ELF64 (`ET_EXEC` or `ET_DYN`) file's `PT_LOAD` segments with strict RW->RX transitions.
+/// Returns `(load_bias, phdr_vaddr, ehdr, interp_path_buf, interp_path_len)`.
+fn map_elf_segments(
+    fd: i32,
+    loader: &mut LoaderState,
+) -> Result<(usize, u64, Elf64Ehdr, [u8; 256], usize), isize> {
+    let mut ehdr_bytes = [0u8; core::mem::size_of::<Elf64Ehdr>()];
+    read_exact_at(fd, 0, &mut ehdr_bytes)?;
+    let ehdr: Elf64Ehdr = unsafe { core::ptr::read_unaligned(ehdr_bytes.as_ptr() as *const _) };
+
+    if ehdr.e_ident[0..4] != ELFMAG
+        || ehdr.e_ident[4] != ELFCLASS64
+        || ehdr.e_ident[5] != ELFDATA2LSB
+        || ehdr.e_phentsize as usize != core::mem::size_of::<Elf64Phdr>()
+        || ehdr.e_phnum == 0
+        || ehdr.e_phnum > 64
+    {
+        return Err(-ENOEXEC);
+    }
+
+    let mut phdrs = [Elf64Phdr {
+        p_type: 0, p_flags: 0, p_offset: 0, p_vaddr: 0,
+        p_paddr: 0, p_filesz: 0, p_memsz: 0, p_align: 0,
+    }; 64];
+
+    let phent_size = core::mem::size_of::<Elf64Phdr>();
+    let mut i = 0usize;
+    while i < ehdr.e_phnum as usize {
+        let mut raw = [0u8; core::mem::size_of::<Elf64Phdr>()];
+        read_exact_at(fd, ehdr.e_phoff + (i * phent_size) as u64, &mut raw)?;
+        phdrs[i] = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const _) };
+        i += 1;
+    }
+
+    let mut min_vaddr = usize::MAX;
+    let mut max_vaddr = 0usize;
+    let mut interp = [0u8; 256];
+    let mut interp_len = 0usize;
+    let mut phdr_vaddr = 0u64;
+
+    i = 0;
+    while i < ehdr.e_phnum as usize {
+        let ph = &phdrs[i];
+        if ph.p_type == PT_LOAD && ph.p_memsz > 0 {
+            let start = align_down(ph.p_vaddr as usize);
+            let end = align_up((ph.p_vaddr as usize).saturating_add(ph.p_memsz as usize));
+            if start < min_vaddr {
+                min_vaddr = start;
+            }
+            if end > max_vaddr {
+                max_vaddr = end;
+            }
+        } else if ph.p_type == PT_INTERP && ph.p_filesz > 0 && ph.p_filesz < 255 {
+            let n = ph.p_filesz as usize;
+            read_exact_at(fd, ph.p_offset, &mut interp[..n])?;
+            let actual = interp[..n].iter().position(|&b| b == 0).unwrap_or(n);
+            interp[actual] = 0;
+            interp_len = actual;
+        }
+        i += 1;
+    }
+
+    if min_vaddr == usize::MAX || max_vaddr <= min_vaddr {
+        return Err(-ENOEXEC);
+    }
+
+    let total_span = max_vaddr - min_vaddr;
+    // Reserve address span via kernel so ET_DYN never collides with shim-core or sigaltstack.
+    let load_bias = if ehdr.e_type == ET_DYN {
+        let base = unsafe {
+            sc6(
+                SYS_MMAP,
+                0,
+                total_span,
+                PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                usize::MAX,
+                0,
+            )
+        };
+        if base < 0 {
+            return Err(base);
+        }
+        loader.record_next(base as usize, total_span);
+        (base as usize).wrapping_sub(min_vaddr)
+    } else if ehdr.e_type == ET_EXEC {
+        0
+    } else {
+        return Err(-ENOEXEC);
+    };
+
+    // Map each PT_LOAD segment as RW, populate from file, flush icache if executable, then mprotect.
+    i = 0;
+    while i < ehdr.e_phnum as usize {
+        let ph = &phdrs[i];
+        if ph.p_type == PT_LOAD && ph.p_memsz > 0 {
+            let seg_start = align_down(load_bias.wrapping_add(ph.p_vaddr as usize));
+            let seg_end = align_up(
+                load_bias
+                    .wrapping_add(ph.p_vaddr as usize)
+                    .saturating_add(ph.p_memsz as usize),
+            );
+            let seg_len = seg_end - seg_start;
+            let flags = if ehdr.e_type == ET_DYN {
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
+            } else {
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
+            };
+            let mapped = unsafe {
+                sc6(
+                    SYS_MMAP,
+                    seg_start,
+                    seg_len,
+                    PROT_READ | PROT_WRITE,
+                    flags,
+                    usize::MAX,
+                    0,
+                )
+            };
+            if mapped < 0 {
+                return Err(mapped);
+            }
+            if ehdr.e_type == ET_EXEC {
+                loader.record_next(seg_start, seg_len);
+            }
+
+            let dst_addr = load_bias.wrapping_add(ph.p_vaddr as usize);
+            if ph.p_filesz > 0 {
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(dst_addr as *mut u8, ph.p_filesz as usize)
+                };
+                read_exact_at(fd, ph.p_offset, dst)?;
+            }
+
+            // Track runtime PHDR address if e_phoff lies inside this load segment.
+            if ph.p_offset <= ehdr.e_phoff
+                && ehdr.e_phoff < ph.p_offset.saturating_add(ph.p_filesz)
+            {
+                phdr_vaddr = dst_addr as u64 + (ehdr.e_phoff - ph.p_offset);
+            }
+
+            let final_prot = prot_from_pflags(ph.p_flags);
+            if (final_prot & PROT_EXEC) != 0 {
+                unsafe { flush_icache(seg_start, seg_len); }
+            }
+            let mp = unsafe { sc3(SYS_MPROTECT, seg_start, seg_len, final_prot) };
+            if mp < 0 {
+                return Err(mp);
+            }
+        }
+        i += 1;
+    }
+
+    if phdr_vaddr == 0 {
+        phdr_vaddr = load_bias.wrapping_add(min_vaddr) as u64 + ehdr.e_phoff;
+    }
+
+    Ok((load_bias, phdr_vaddr, ehdr, interp, interp_len))
+}
+
+/// Parse `#!interpreter [optional-arg]` line from the start of a script.
+/// Returns `Some((interp_slice, opt_arg_slice))`.
+pub fn parse_shebang(header: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+    if header.len() < 3 || header[0] != b'#' || header[1] != b'!' {
+        return None;
+    }
+    let line_end = header.iter().position(|&b| b == b'\n' || b == b'\r').unwrap_or(header.len());
+    let mut i = 2;
+    while i < line_end && (header[i] == b' ' || header[i] == b'\t') {
+        i += 1;
+    }
+    let interp_start = i;
+    while i < line_end && header[i] != b' ' && header[i] != b'\t' {
+        i += 1;
+    }
+    if i == interp_start {
+        return None;
+    }
+    let interp = &header[interp_start..i];
+    while i < line_end && (header[i] == b' ' || header[i] == b'\t') {
+        i += 1;
+    }
+    let opt = if i < line_end {
+        let mut end = line_end;
+        while end > i && (header[end - 1] == b' ' || header[end - 1] == b'\t') {
+            end -= 1;
+        }
+        Some(&header[i..end])
+    } else {
+        None
+    };
+    Some((interp, opt))
+}
+
+/// Push a NUL-terminated string downward on the stack buffer and return its runtime address.
+fn push_str(sp: &mut usize, base_lo: usize, s: &[u8]) -> Result<u64, isize> {
+    let need = s.len() + 1;
+    if *sp < base_lo.saturating_add(need) {
+        return Err(-E2BIG);
+    }
+    *sp -= need;
+    unsafe {
+        let dst = *sp as *mut u8;
+        if !s.is_empty() {
+            core::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
+        }
+        *dst.add(s.len()) = 0;
+    }
+    Ok(*sp as u64)
+}
+
+/// Load a guest executable (handling `#!` shebangs and `EM_X86_64` Box64 dispatch),
+/// construct a 16-byte-aligned arm64 stack with full `auxv`, update `/proc/self/exe`,
+/// and unmap previous guest segments on success.
+pub fn load_guest_exec(
+    vfs: &mut VfsState,
+    loader: &mut LoaderState,
+    dirfd: i32,
+    initial_path: &[u8],
+    orig_argv: &[&[u8]],
+    orig_envp: &[&[u8]],
+    creds: CredValues,
+) -> Result<LoadedImage, isize> {
+    // Fixed scratch buffers for rewritten argv (shebang / Box64).
+    let mut arg_storage = [[0u8; 256]; MAX_EXEC_ARGS];
+    let mut arg_lens = [0usize; MAX_EXEC_ARGS];
+    let mut arg_count = orig_argv.len().min(MAX_EXEC_ARGS);
+    let mut a = 0;
+    while a < arg_count {
+        let src = orig_argv[a];
+        let len = src.len().min(255);
+        arg_storage[a][..len].copy_from_slice(&src[..len]);
+        arg_lens[a] = len;
+        a += 1;
+    }
+
+    let mut target_buf = [0u8; PATH_MAX_LEN];
+    let mut target_len = copy_into_nul(&mut target_buf, initial_path)?;
+
+    let mut depth = 0usize;
+    let mut guest_canon = [0u8; PATH_MAX_LEN];
+    let mut guest_canon_len = 0usize;
+
+    let main_fd = loop {
+        if depth > MAX_SHEBANG_DEPTH {
+            return Err(-ELOOP);
+        }
+
+        let mut host_path = [0u8; PATH_MAX_LEN];
+        let (kind, _hlen, glen) = vfs.resolve(
+            dirfd,
+            &target_buf[..target_len],
+            true,
+            false,
+            &mut host_path,
+            &mut guest_canon,
+        )?;
+        if kind != ResolvedKind::HostPath && kind != ResolvedKind::RelativeDirFd {
+            return Err(-ENOEXEC);
+        }
+        guest_canon_len = glen;
+
+        let open_dirfd = if kind == ResolvedKind::RelativeDirFd { dirfd } else { AT_FDCWD };
+        let fd = unsafe {
+            sc4(
+                SYS_OPENAT,
+                open_dirfd as usize,
+                host_path.as_ptr() as usize,
+                O_RDONLY | O_CLOEXEC,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(fd);
+        }
+        let fd = fd as i32;
+
+        let mut hdr = [0u8; 256];
+        let n = unsafe { sc3(SYS_READ, fd as usize, hdr.as_mut_ptr() as usize, hdr.len()) };
+        if n < 2 {
+            unsafe { let _ = sc1(SYS_CLOSE, fd as usize); }
+            return Err(-ENOEXEC);
+        }
+        let hdr_slice = &hdr[..n as usize];
+
+        if let Some((interp, opt_arg)) = parse_shebang(hdr_slice) {
+            unsafe { let _ = sc1(SYS_CLOSE, fd as usize); }
+            // Rebuild argv: [interp, opt_arg?, script_path, orig_argv[1..]...]
+            let prepend = if opt_arg.is_some() { 3 } else { 2 };
+            let tail = arg_count.saturating_sub(1).min(MAX_EXEC_ARGS.saturating_sub(prepend));
+            let mut new_buf = [[0u8; 256]; MAX_EXEC_ARGS];
+            let mut new_lens = [0usize; MAX_EXEC_ARGS];
+            let mut k = 0;
+
+            let il = interp.len().min(255);
+            new_buf[k][..il].copy_from_slice(&interp[..il]);
+            new_lens[k] = il;
+            k += 1;
+
+            if let Some(opt) = opt_arg {
+                let ol = opt.len().min(255);
+                new_buf[k][..ol].copy_from_slice(&opt[..ol]);
+                new_lens[k] = ol;
+                k += 1;
+            }
+
+            let sl = target_len.min(255);
+            new_buf[k][..sl].copy_from_slice(&target_buf[..sl]);
+            new_lens[k] = sl;
+            k += 1;
+
+            let mut t = 0;
+            while t < tail {
+                let len = arg_lens[1 + t];
+                new_buf[k][..len].copy_from_slice(&arg_storage[1 + t][..len]);
+                new_lens[k] = len;
+                k += 1;
+                t += 1;
+            }
+
+            arg_storage = new_buf;
+            arg_lens = new_lens;
+            arg_count = k;
+            target_len = copy_into_nul(&mut target_buf, interp)?;
+            depth += 1;
+            continue;
+        }
+
+        // Inspect ELF64 e_machine for Box64 dispatch
+        if hdr_slice.len() >= 20 && hdr_slice[0..4] == ELFMAG && hdr_slice[4] == ELFCLASS64 {
+            let e_machine = u16::from_le_bytes([hdr_slice[18], hdr_slice[19]]);
+            if e_machine == EM_X86_64 {
+                unsafe { let _ = sc1(SYS_CLOSE, fd as usize); }
+                if loader.box64_len == 0 {
+                    return Err(-ENOEXEC);
+                }
+                // Rewrite argv -> [box64, guest_path, orig_argv[1..]...]
+                let tail = arg_count.saturating_sub(1).min(MAX_EXEC_ARGS.saturating_sub(2));
+                let mut new_buf = [[0u8; 256]; MAX_EXEC_ARGS];
+                let mut new_lens = [0usize; MAX_EXEC_ARGS];
+                let bl = loader.box64_len.min(255);
+                new_buf[0][..bl].copy_from_slice(&loader.box64_path[..bl]);
+                new_lens[0] = bl;
+                let gl = guest_canon_len.min(255);
+                new_buf[1][..gl].copy_from_slice(&guest_canon[..gl]);
+                new_lens[1] = gl;
+                let mut t = 0;
+                while t < tail {
+                    let len = arg_lens[1 + t];
+                    new_buf[2 + t][..len].copy_from_slice(&arg_storage[1 + t][..len]);
+                    new_lens[2 + t] = len;
+                    t += 1;
+                }
+                arg_storage = new_buf;
+                arg_lens = new_lens;
+                arg_count = 2 + tail;
+                let box64_copy = loader.box64_path;
+                target_len = copy_into_nul(&mut target_buf, &box64_copy[..loader.box64_len])?;
+                depth += 1;
+                continue;
+            }
+            if e_machine != EM_AARCH64 {
+                unsafe { let _ = sc1(SYS_CLOSE, fd as usize); }
+                return Err(-ENOEXEC);
+            }
+        }
+
+        break fd;
+    };
+
+    // Map main ELF64 segments
+    let (_main_bias, phdr_vaddr, main_ehdr, interp_buf, interp_len) =
+        match map_elf_segments(main_fd, loader) {
+            Ok(v) => {
+                unsafe { let _ = sc1(SYS_CLOSE, main_fd as usize); }
+                v
+            }
+            Err(e) => {
+                unsafe { let _ = sc1(SYS_CLOSE, main_fd as usize); }
+                loader.abort_next_ranges();
+                return Err(e);
+            }
+        };
+
+    // Optionally map PT_INTERP (e.g. /lib/ld-linux-aarch64.so.1)
+    let (entry_pc, at_base) = if interp_len > 0 {
+        let mut ih = [0u8; PATH_MAX_LEN];
+        let mut ig = [0u8; PATH_MAX_LEN];
+        let (ikind, _, _) = match vfs.resolve(
+            AT_FDCWD,
+            &interp_buf[..interp_len],
+            true,
+            false,
+            &mut ih,
+            &mut ig,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                loader.abort_next_ranges();
+                return Err(e);
+            }
+        };
+        if ikind != ResolvedKind::HostPath {
+            loader.abort_next_ranges();
+            return Err(-ENOEXEC);
+        }
+        let ifd = unsafe {
+            sc4(
+                SYS_OPENAT,
+                AT_FDCWD as usize,
+                ih.as_ptr() as usize,
+                O_RDONLY | O_CLOEXEC,
+                0,
+            )
+        };
+        if ifd < 0 {
+            loader.abort_next_ranges();
+            return Err(ifd);
+        }
+        let res = map_elf_segments(ifd as i32, loader);
+        unsafe { let _ = sc1(SYS_CLOSE, ifd as usize); }
+        let (ibias, _iphdr, iehdr, _, _) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                loader.abort_next_ranges();
+                return Err(e);
+            }
+        };
+        (
+            ibias.wrapping_add(iehdr.e_entry as usize) as u64,
+            ibias as u64,
+        )
+    } else {
+        (_main_bias.wrapping_add(main_ehdr.e_entry as usize) as u64, 0u64)
+    };
+
+    // Allocate fresh 16-byte-aligned arm64 guest stack
+    let stack_base = unsafe {
+        sc6(
+            SYS_MMAP,
+            0,
+            GUEST_STACK_SIZE,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            usize::MAX,
+            0,
+        )
+    };
+    if stack_base < 0 {
+        loader.abort_next_ranges();
+        return Err(stack_base);
+    }
+    let stack_lo = stack_base as usize;
+    let mut sp = stack_lo + GUEST_STACK_SIZE;
+
+    // Push AT_RANDOM (16 bytes)
+    let mut rand_bytes = [0u8; 16];
+    let rfd = unsafe {
+        sc4(
+            SYS_OPENAT,
+            AT_FDCWD as usize,
+            b"/dev/urandom\0".as_ptr() as usize,
+            O_RDONLY | O_CLOEXEC,
+            0,
+        )
+    };
+    if rfd >= 0 {
+        unsafe {
+            let _ = sc3(SYS_READ, rfd as usize, rand_bytes.as_mut_ptr() as usize, 16);
+            let _ = sc1(SYS_CLOSE, rfd as usize);
+        }
+    } else {
+        let seed = (unsafe { sc0(SYS_GETPID) } as u64) ^ (stack_lo as u64);
+        rand_bytes[0..8].copy_from_slice(&seed.to_le_bytes());
+        rand_bytes[8..16].copy_from_slice(&seed.rotate_left(17).to_le_bytes());
+    }
+    sp -= 16;
+    unsafe { core::ptr::copy_nonoverlapping(rand_bytes.as_ptr(), sp as *mut u8, 16); }
+    let at_random_ptr = sp as u64;
+
+    let platform_ptr = match push_str(&mut sp, stack_lo, b"aarch64") {
+        Ok(p) => p,
+        Err(e) => { loader.abort_next_ranges(); return Err(e); }
+    };
+    let execfn_ptr = match push_str(&mut sp, stack_lo, &guest_canon[..guest_canon_len]) {
+        Ok(p) => p,
+        Err(e) => { loader.abort_next_ranges(); return Err(e); }
+    };
+
+    // Push argv strings
+    let mut argv_ptrs = [0u64; MAX_EXEC_ARGS];
+    let mut idx = arg_count;
+    while idx > 0 {
+        idx -= 1;
+        argv_ptrs[idx] = match push_str(&mut sp, stack_lo, &arg_storage[idx][..arg_lens[idx]]) {
+            Ok(p) => p,
+            Err(e) => { loader.abort_next_ranges(); return Err(e); }
+        };
+    }
+
+    // Push envp strings (injecting LD_PRELOAD if configured and absent)
+    let mut has_preload = false;
+    let env_count_in = orig_envp.len().min(MAX_EXEC_ENVS - 1);
+    let mut envp_ptrs = [0u64; MAX_EXEC_ENVS];
+    let mut env_out = 0usize;
+    idx = env_count_in;
+    while idx > 0 {
+        idx -= 1;
+        if starts_with(orig_envp[idx], b"LD_PRELOAD=") {
+            has_preload = true;
+        }
+        envp_ptrs[env_out] = match push_str(&mut sp, stack_lo, orig_envp[idx]) {
+            Ok(p) => p,
+            Err(e) => { loader.abort_next_ranges(); return Err(e); }
+        };
+        env_out += 1;
+    }
+    if !has_preload && loader.preload_len > 0 {
+        let mut line = [0u8; 280];
+        let p = copy_slice(&mut line, 0, b"LD_PRELOAD=").unwrap_or(0);
+        if let Some(end) = copy_slice(&mut line, p, &loader.preload_path[..loader.preload_len]) {
+            envp_ptrs[env_out] = match push_str(&mut sp, stack_lo, &line[..end]) {
+                Ok(p) => p,
+                Err(e) => { loader.abort_next_ranges(); return Err(e); }
+            };
+            env_out += 1;
+        }
+    }
+
+    let auxv: [(u64, u64); 17] = [
+        (AT_PHDR, phdr_vaddr),
+        (AT_PHENT, main_ehdr.e_phentsize as u64),
+        (AT_PHNUM, main_ehdr.e_phnum as u64),
+        (AT_PAGESZ, PAGE_SIZE as u64),
+        (AT_BASE, at_base),
+        (AT_FLAGS, 0),
+        (AT_ENTRY, _main_bias.wrapping_add(main_ehdr.e_entry as usize) as u64),
+        (AT_UID, creds.uid as u64),
+        (AT_EUID, creds.euid as u64),
+        (AT_GID, creds.gid as u64),
+        (AT_EGID, creds.egid as u64),
+        (AT_CLKTCK, 100),
+        (AT_SECURE, 0),
+        (AT_HWCAP, 0),
+        (AT_RANDOM, at_random_ptr),
+        (AT_PLATFORM, platform_ptr),
+        (AT_EXECFN, execfn_ptr),
+    ];
+
+    // Total 64-bit words: argc(1) + argv(arg_count) + NULL(1) + envp(env_out) + NULL(1) + auxv((len+1)*2)
+    let words = 1 + arg_count + 1 + env_out + 1 + (auxv.len() + 1) * 2;
+    sp &= !15usize;
+    let frame_bytes = words * 8;
+    // Ensure final sp is 16-byte aligned.
+    if (frame_bytes & 15) != 0 {
+        sp -= 8;
+    }
+    sp -= frame_bytes;
+    if sp < stack_lo {
+        loader.abort_next_ranges();
+        return Err(-E2BIG);
+    }
+
+    unsafe {
+        let mut cursor = sp as *mut u64;
+        cursor.write(arg_count as u64);
+        cursor = cursor.add(1);
+        let mut k = 0;
+        while k < arg_count {
+            cursor.write(argv_ptrs[k]);
+            cursor = cursor.add(1);
+            k += 1;
+        }
+        cursor.write(0);
+        cursor = cursor.add(1);
+        // Write envp pointers in original order (we pushed backward into envp_ptrs[0..env_out])
+        k = env_out;
+        while k > 0 {
+            k -= 1;
+            cursor.write(envp_ptrs[k]);
+            cursor = cursor.add(1);
+        }
+        cursor.write(0);
+        cursor = cursor.add(1);
+        for &(key, val) in &auxv {
+            cursor.write(key);
+            cursor.add(1).write(val);
+            cursor = cursor.add(2);
+        }
+        cursor.write(AT_NULL);
+        cursor.add(1).write(0);
+    }
+
+    loader.commit_ranges();
+    let _ = vfs.set_exe(&guest_canon[..guest_canon_len]);
+
+    Ok(LoadedImage {
+        entry_pc,
+        stack_sp: sp as u64,
+    })
+}
