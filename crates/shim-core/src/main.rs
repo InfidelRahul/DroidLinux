@@ -392,6 +392,10 @@ pub extern "C" fn main(
             log_stderr(b" lower_canon=");
             log_stderr(&state.vfs.lower_canon[..state.vfs.lower_canon_len]);
             log_stderr(b"\n");
+        } else {
+            log_stderr(b"[linuxshim] rootfs_canon=");
+            log_stderr(&state.vfs.lower_canon[..state.vfs.lower_canon_len]);
+            log_stderr(b"\n");
         }
     }
 

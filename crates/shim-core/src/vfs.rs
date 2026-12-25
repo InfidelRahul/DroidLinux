@@ -159,6 +159,10 @@ impl VfsState {
         let fd = open_dir_opath(host_path)?;
         self.rootfs_fd = fd;
         self.rootfs_host_len = copy_into_nul(&mut self.rootfs_host, host_path)?;
+        self.lower_canon_len = readlink_dirfd(fd, &mut self.lower_canon);
+        if self.lower_canon_len == 0 {
+            self.lower_canon_len = copy_into_nul(&mut self.lower_canon, host_path)?;
+        }
         self.populate_prefix_cache();
         Ok(())
     }
