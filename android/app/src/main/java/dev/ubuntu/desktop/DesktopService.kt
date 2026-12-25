@@ -70,14 +70,73 @@ class DesktopService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun appendLog(line: String) {
-        Log.i(TAG, line)
+        val raw = line.trimEnd()
+        if (raw.isEmpty()) return
         synchronized(logLock) {
             runCatching {
+                FileOutputStream(File(rootfs.runDir, "session-raw.log"), true).use {
+                    it.write("$raw\n".toByteArray())
+                }
+            }
+            val compact = categorizeAndFilter(raw) ?: return
+            Log.i(TAG, compact)
+            runCatching {
                 FileOutputStream(rootfs.sessionLogFile, true).use {
-                    it.write("$line\n".toByteArray())
+                    it.write("$compact\n".toByteArray())
                 }
             }
         }
+    }
+
+    private fun categorizeAndFilter(line: String): String? {
+        if (line.startsWith("[ubuntushim] [ubuntushim exec ok]") ||
+            line.startsWith("[ubuntushim] [ubuntushim exec err=") ||
+            line.startsWith("[ubuntushim] [sys nr=") ||
+            line.startsWith("[ubuntushim]   openat:") ||
+            line.contains("mod.rt") ||
+            line.contains("Activating service name=") ||
+            line.contains("Successfully activated service") ||
+            line.contains("org.gnome.DisplayManager") ||
+            line.contains("org.freedesktop.PolicyKit1") ||
+            line.contains("org.freedesktop.GeoClue2") ||
+            line.contains("libvulkan_powervr_mesa.so") ||
+            line.contains("pvr_instance.c") ||
+            line.contains("snapd: No such file") ||
+            line.contains("api.libcamera.enum.manager") ||
+            line.contains("PipeWire's libcamera") ||
+            line.contains("BlueZ system service") ||
+            line.contains("percentage from UPower") ||
+            line.contains("libwireplumber-module-logind") ||
+            line.contains("monitor.bluez.seat-monitoring") ||
+            line.contains("Failed to initialize launch environment") ||
+            line.contains("Unknown experimental feature")
+        ) {
+            return null
+        }
+
+        val (cat, body) = when {
+            line.startsWith("[service] ") -> "SERVICE" to line.removePrefix("[service] ")
+            line.startsWith("[pkg-setup] ") -> "PACKAGES" to line.removePrefix("[pkg-setup] ").removePrefix("[packages] ")
+            line.startsWith("[gpu-host] ") -> "GPU" to line.removePrefix("[gpu-host] ").removePrefix("gpu-host: ")
+            line.startsWith("[logind-shim] ") -> "LOGIND" to line.removePrefix("[logind-shim] ").removePrefix("logind-shim: ")
+            line.startsWith("[wayland] ") -> "WAYLAND" to line.removePrefix("[wayland] ")
+            line.startsWith("[ubuntushim] ") -> "DESKTOP" to line.removePrefix("[ubuntushim] ").removePrefix("[session] ")
+            else -> "DESKTOP" to line
+        }
+
+        val severity = when {
+            body.contains("ERROR", ignoreCase = true) ||
+                body.contains("Segmentation fault") ||
+                body.contains("CRITICAL") ||
+                body.contains("fatal", ignoreCase = true) ||
+                body.contains("panic", ignoreCase = true) ||
+                (body.contains("exited with code=") && !body.endsWith("code=0")) -> "ERROR"
+            body.contains("WARNING", ignoreCase = true) ||
+                body.contains(" WARN ") ||
+                body.contains("This may indicate") -> "WARN"
+            else -> cat
+        }
+        return if (severity != cat) "[$severity][$cat] $body" else "[$cat] $body"
     }
 
     private fun resolveActiveDisplayMode(): Triple<Int, Int, Int> {
@@ -124,6 +183,7 @@ class DesktopService : Service() {
         executor.execute {
             rootfs.ensureRuntimeDirs()
             rootfs.sessionLogFile.writeText("")
+            File(rootfs.runDir, "session-raw.log").writeText("")
             appendLog("[service] DroidLinux session starting (${width}x${height} @ ${refreshHz}Hz, seamless=$seamless)")
             rootfs.applyMinimalGuestPrep(width, height)
 
@@ -197,7 +257,6 @@ class DesktopService : Service() {
                     add("--android-dir"); add(rootfs.savedAndroidFolderPath())
                     add("--fakeroot-file"); add(rootfs.fakerootFile.absolutePath)
                     add("--clean-env")
-                    add("--trace-exec")
                     add("--sync-dns")
                     add("--")
                     addAll(guestCmd)
