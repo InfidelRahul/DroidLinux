@@ -451,7 +451,15 @@ if command -v gnome-shell >/dev/null 2>&1; then
                     [ -x "${'$'}MDK_BIN" ] || MDK_BIN="$(command -v mutter-devkit || true)"
                     echo "[session] mutter-devkit --help:"
                     "${'$'}MDK_BIN" --help 2>&1 || true
-                    "${'$'}MDK_BIN" &
+                    if command -v gdbus >/dev/null 2>&1; then
+                        echo "[session] probe ScreenCast.CreateSession:"
+                        gdbus call --session --timeout 5 \
+                            --dest org.gnome.Mutter.ScreenCast \
+                            --object-path /org/gnome/Mutter/ScreenCast \
+                            --method org.gnome.Mutter.ScreenCast.CreateSession '{}' 2>&1 || true
+                    fi
+                    echo "[session] starting mutter-devkit with G_DBUS_DEBUG=call"
+                    G_DBUS_DEBUG=call "${'$'}MDK_BIN" &
                     MDK_PID=${'$'}!
                     MDK_RC=0
                     wait "${'$'}MDK_PID" || MDK_RC=${'$'}?
