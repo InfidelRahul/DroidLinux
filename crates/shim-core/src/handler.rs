@@ -399,6 +399,117 @@ fn do_openat(
     }
 }
 
+fn is_shim_internal_fd(state: &ShimState, fd: i32) -> bool {
+    if fd == state.vfs.rootfs_fd || fd == state.vfs.lower_fd || fd == state.vfs.upper_fd {
+        return true;
+    }
+    let mut i = 0;
+    while i < state.vfs.prefix_cache.len() {
+        if state.vfs.prefix_cache[i].fd == fd {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_fd_name(name: &[u8]) -> Option<i32> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut val: i32 = 0;
+    for &b in name {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as i32)?;
+    }
+    Some(val)
+}
+
+/// Close all guest `FD_CLOEXEC` file descriptors on successful userland `execve`,
+/// preserving `shim-core`'s internal `O_PATH` directory handles.
+unsafe fn close_cloexec_fds(state: &mut ShimState) {
+    let mut round = 0usize;
+    while round < 64 {
+        round += 1;
+        let dirfd = sc4(
+            SYS_OPENAT,
+            AT_FDCWD as usize,
+            b"/proc/self/fd\0".as_ptr() as usize,
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+            0,
+        );
+        if dirfd < 0 {
+            return;
+        }
+        let dirfd_i32 = dirfd as i32;
+        let mut to_close = [0i32; 256];
+        let mut close_n = 0usize;
+        let mut overflow = false;
+        let mut buf = [0u8; 4096];
+
+        loop {
+            let n = sc3(SYS_GETDENTS64, dirfd as usize, buf.as_mut_ptr() as usize, buf.len());
+            if n <= 0 {
+                break;
+            }
+            let n = n as usize;
+            let mut pos = 0usize;
+            while pos + 19 <= n {
+                let reclen = u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]) as usize;
+                if reclen < 19 || pos + reclen > n {
+                    break;
+                }
+                let name_start = pos + 19;
+                let mut name_end = name_start;
+                while name_end < pos + reclen && buf[name_end] != 0 {
+                    name_end += 1;
+                }
+                if let Some(fd) = parse_fd_name(&buf[name_start..name_end]) {
+                    if fd != dirfd_i32 && !is_shim_internal_fd(state, fd) {
+                        let flags = sc3(SYS_FCNTL, fd as usize, F_GETFD, 0);
+                        if flags >= 0 && (flags as usize & FD_CLOEXEC) != 0 {
+                            if close_n < to_close.len() {
+                                to_close[close_n] = fd;
+                                close_n += 1;
+                            } else {
+                                overflow = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                pos += reclen;
+            }
+            if overflow {
+                break;
+            }
+        }
+
+        let _ = sc1(SYS_CLOSE, dirfd as usize);
+        if close_n == 0 {
+            break;
+        }
+        let mut i = 0;
+        while i < close_n {
+            let fd = to_close[i];
+            let _ = sc1(SYS_CLOSE, fd as usize);
+            let mut j = 0;
+            while j < MAX_DIR_MERGES {
+                if state.dir_merges[j].active && state.dir_merges[j].fd == fd {
+                    state.dir_merges[j].active = false;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        if !overflow {
+            break;
+        }
+    }
+}
+
 fn do_execve(
     state: &mut ShimState,
     dirfd: i32,
@@ -496,6 +607,8 @@ fn do_execve(
                 log_stderr(b"\n");
             }
             unsafe {
+                // Emulate Linux execve close-on-exec semantics after the image load succeeds.
+                close_cloexec_fds(state);
                 // Rewrite ucontext so rt_sigreturn jumps directly into the loaded guest image.
                 core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_PC) as *mut u64, img.entry_pc);
                 core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_SP) as *mut u64, img.stack_sp);

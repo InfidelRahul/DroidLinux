@@ -138,8 +138,10 @@ pub const O_PATH: usize = 0x200000;
 pub const O_TMPFILE: usize = 0x404000;
 
 pub const MFD_CLOEXEC: usize = 0x1;
+pub const F_GETFD: usize = 1;
 pub const F_GETFL: usize = 3;
 pub const F_DUPFD_CLOEXEC: usize = 1030;
+pub const FD_CLOEXEC: usize = 1;
 pub const SEEK_SET: usize = 0;
 pub const SEEK_CUR: usize = 1;
 
