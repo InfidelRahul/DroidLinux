@@ -134,11 +134,12 @@ When omitted, `RootfsManager.resolveBootConfig()` auto-detects:
 - Interactive desktop verified via direct touch: top-bar clock/calendar, Activities toggle, Power/Quick Settings dropdown, GNOME Settings, and wallpaper setting.
 
 ### Termux-verified, pending on-device check
-- Clean service stop & return to launcher when the guest exits (`DesktopService.onStateChanged`).
+- Clean service stop & return to launcher when the guest exits (`DesktopService.onStateChanged`), plus flushing `wayland.log`/`sandbox.log` before stopping (`e6b85cf`).
 - OS-managed `ROOT=1` boot (`DesktopService.kt` omits user identity flags and attaches `logind-shim --auth-uid 0`; clears all `user-*` runtime dirs on fresh boot).
-- `shim-core` `mlock*` no-op and BPF `NETLINK_AUDIT -> EPROTONOSUPPORT` (`f102bbb`).
+- `shim-core` `mlock*` no-op and BPF `NETLINK_AUDIT -> EPROTONOSUPPORT` (`f102bbb`), plus resetting caught signal handlers to `SIG_DFL` on userland `execve` (`ef2f3b3`, fixing `gtkgreet`/`python3` `SIGCHLD` `SIGSEGV`).
 - Dynamic multi-user `logind-shim` (`CreateSession` + `SCM_RIGHTS` FIFO fd, `ReleaseSession`, `GetUser`, `ListUsers`, signals, dynamic `user-<uid>` creation; `3f24514`).
-- Unmodified Ubuntu 26.04.1 `greetd` + `libpam.so.0` + `pam_systemd.so` verified live under `liblinuxshim.so --root` (`c1 _greetd` -> wrong password `AUTH_ERR` -> `ubuntu` / `droidlinux` -> `c2 ubuntu` with `XDG_SESSION_ID=c2` and full supplementary groups).
+- Full US QWERTY XKB keymap, `wl_keyboard.modifiers`, and `InputEvent::TextCommit` in `wayland-bridge` (`e957afd`), plus Android `GuestImeView` + `Keys` chip button and expanded `androidKeyToEvdev` (`a2b4298`).
+- Guest Ubuntu 26.04.1 GDM-mode login + built-in OSK (guest-side only, zero Ubuntu logic in Android host): real `/usr/libexec/accounts-daemon` (`/org/freedesktop/Accounts/User1000`), `droidlinux-gdm-bridge` (`org.gnome.DisplayManager` → real `greetd` + PAM), `gnome-shell --headless --mode=gdm` + `mutter-devkit` (`RegisterSession`/`RegisterDisplay` clean, `1080x2227` shm frames), wrong-password rejection + valid-password auth + `c1 (_greetd) -> c2 (ubuntu)` session handoff, Ubuntu orange `gtkgreet` fallback, and `99_droidlinux-osk.gschema.override` (`screen-keyboard-enabled=true`).
 
 ### Known open items
 - Tapping the top-bar orange screencast indicator (from `mutter-devkit`'s `RecordVirtual` stream) stops `Meta-0` and shuts down the session; will vanish once moving off `mutter-devkit` (**M5**).
