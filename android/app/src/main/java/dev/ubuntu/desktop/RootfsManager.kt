@@ -462,6 +462,12 @@ if command -v gnome-shell >/dev/null 2>&1; then
                             --dest org.gnome.Mutter.ScreenCast \
                             --object-path /org/gnome/Mutter/ScreenCast \
                             --method org.freedesktop.DBus.Properties.GetAll org.gnome.Mutter.ScreenCast 2>&1 || true
+                        echo "[session] gs_main_syscall(before mdk): $(cat "/proc/${'$'}GS_PID/syscall" 2>/dev/null || echo unreadable) wchan=$(cat "/proc/${'$'}GS_PID/wchan" 2>/dev/null || echo unreadable)"
+                        for p in /proc/[0-9]*; do
+                            if [ -r "${'$'}p/stat" ]; then
+                                echo "[session] proc: $(cat "${'$'}p/stat" 2>/dev/null || true)"
+                            fi
+                        done | grep -E "gnome-shell|ibus|gst-plugin|dconf|evolution|pipewire|wireplumber|dbus" || true
                     fi
                     echo "[session] starting mutter-devkit with G_DBUS_DEBUG=call"
                     G_DBUS_DEBUG=call "${'$'}MDK_BIN" &
