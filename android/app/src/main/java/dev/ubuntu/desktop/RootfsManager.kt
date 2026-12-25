@@ -15,6 +15,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  *  - Generic entrypoint fallback (`/usr/local/bin/droidlinux-session`, existing
  *    `/usr/local/bin/droidlinux-gnome-session`, `/sbin/init`, or shell)
  */
+data class AutoLoginConfig(
+    val user: String,
+    val sessionCmd: String,
+    val greeterCmd: String,
+    val greeterUser: String,
+    val pamService: String,
+)
+
 data class OsBootConfig(
     val name: String,
     val initCmd: List<String>,
@@ -208,6 +216,104 @@ class RootfsManager(private val context: Context) {
             else ->
                 listOf(preferredShell)
         }
+    }
+
+    /**
+     * Reads standard GDM auto-login configuration (`/etc/gdm3/custom.conf` or
+     * `/etc/gdm/custom.conf`) written by GNOME Settings / `accounts-daemon`, plus
+     * `greetd` session settings so OS-configured auto-login boots straight into the
+     * user session while logout still falls back to the login screen.
+     */
+    fun resolveAutoLoginConfig(): AutoLoginConfig? {
+        if (!guestPathExists("/usr/sbin/greetd")) return null
+        val customConf = listOf("/etc/gdm3/custom.conf", "/etc/gdm/custom.conf")
+            .firstNotNullOfOrNull { overlayFile(it) }
+            ?: return null
+
+        var inDaemon = false
+        var enabled = false
+        var user = ""
+        runCatching {
+            customConf.forEachLine { raw ->
+                val line = raw.trim()
+                if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) return@forEachLine
+                if (line.startsWith("[") && line.endsWith("]")) {
+                    inDaemon = line.substring(1, line.length - 1).trim().equals("daemon", ignoreCase = true)
+                    return@forEachLine
+                }
+                if (!inDaemon) return@forEachLine
+                val eq = line.indexOf('=')
+                if (eq <= 0) return@forEachLine
+                val key = line.substring(0, eq).trim()
+                val value = line.substring(eq + 1).trim().trim('"', '\'')
+                when (key) {
+                    "AutomaticLoginEnable" -> enabled = value.equals("true", ignoreCase = true) || value == "1" || value.equals("yes", ignoreCase = true)
+                    "AutomaticLogin" -> user = value
+                }
+            }
+        }
+        if (!enabled || user.isBlank() || user == "root") return null
+        if (!userExistsInPasswd(user)) return null
+
+        // Resolve session entrypoint via standard greetd environments file (OS-defined).
+        val sessionCmd = overlayFile("/etc/greetd/environments")
+            ?.let { file ->
+                runCatching {
+                    file.useLines { lines ->
+                        lines.map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                    }
+                }.getOrNull()
+            }
+            ?: "/bin/bash -l"
+
+        // Read existing greetd [default_session] so Log Out returns to the OS greeter.
+        var greeterCmd = "/bin/bash -l"
+        var greeterUser = "_greetd"
+        overlayFile("/etc/greetd/config.toml")?.let { cfg ->
+            var section = ""
+            runCatching {
+                cfg.forEachLine { raw ->
+                    val line = raw.trim()
+                    if (line.isEmpty() || line.startsWith("#")) return@forEachLine
+                    if (line.startsWith("[") && line.endsWith("]")) {
+                        section = line.substring(1, line.length - 1).trim()
+                        return@forEachLine
+                    }
+                    if (section == "default_session") {
+                        val eq = line.indexOf('=')
+                        if (eq > 0) {
+                            val k = line.substring(0, eq).trim()
+                            val v = line.substring(eq + 1).trim().trim('"', '\'')
+                            if (k == "command" && v.isNotEmpty()) greeterCmd = v
+                            if (k == "user" && v.isNotEmpty()) greeterUser = v
+                        }
+                    }
+                }
+            }
+        }
+        val pamService = when {
+            guestPathExists("/etc/pam.d/gdm-autologin") -> "gdm-autologin"
+            guestPathExists("/etc/pam.d/greetd") -> "greetd"
+            else -> return null
+        }
+        return AutoLoginConfig(
+            user = user,
+            sessionCmd = sessionCmd,
+            greeterCmd = greeterCmd,
+            greeterUser = greeterUser,
+            pamService = pamService,
+        )
+    }
+
+    private fun userExistsInPasswd(targetUser: String): Boolean {
+        val passwd = overlayFile("/etc/passwd") ?: return false
+        return runCatching {
+            passwd.useLines { lines ->
+                lines.any { line ->
+                    !line.isBlank() && !line.startsWith("#") && line.substringBefore(':') == targetUser
+                }
+            }
+        }.getOrDefault(false)
     }
 
     private fun parseMultiKeyValue(file: File?, targetKey: String): List<String> {

@@ -266,6 +266,100 @@ class DesktopService : Service() {
             val launchGid = if (osManaged) 0 else boot.gid
             val launchUser = if (osManaged) "root" else boot.user
 
+            val autoLogin = if (osManaged) rootfs.resolveAutoLoginConfig() else null
+            val greetdRuntimeConf = File(rootfs.runDir, "greetd-runtime.toml").apply { delete() }
+            val bootAutoLoginScript = File(rootfs.runDir, "boot-autologin.sh").apply { delete() }
+            val effectiveGuestCmd = if (autoLogin != null && autoLogin.pamService == "gdm-autologin") {
+                val esc = { s: String -> s.replace("\\", "\\\\").replace("\"", "\\\"") }
+                greetdRuntimeConf.writeText(
+                    """
+                    [general]
+                    service = "greetd"
+
+                    [terminal]
+                    vt = "none"
+
+                    [initial_session]
+                    command = "${esc(autoLogin.sessionCmd)}"
+                    user = "${esc(autoLogin.user)}"
+                    service = "${esc(autoLogin.pamService)}"
+
+                    [default_session]
+                    command = "${esc(autoLogin.greeterCmd)}"
+                    user = "${esc(autoLogin.greeterUser)}"
+                    """.trimIndent() + "\n",
+                )
+                bootAutoLoginScript.writeText(
+                    """
+                    #!/bin/bash
+                    set -u
+                    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+                    export HOME=/root
+                    export USER=root
+                    export LOGNAME=root
+                    export WAYLAND_DISPLAY=/run/android-bridge/wayland-0
+                    export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/android-bridge/system_bus_socket"
+                    mkdir -p /run/dbus /run/android-bridge /run/user/0
+                    chmod 0700 /run/user/0
+                    SYS_BUS_PID=""
+                    ACCT_PID=""
+                    cleanup_init() {
+                        [ -n "${'$'}ACCT_PID" ] && kill "${'$'}ACCT_PID" 2>/dev/null || true
+                        [ -n "${'$'}SYS_BUS_PID" ] && kill "${'$'}SYS_BUS_PID" 2>/dev/null || true
+                    }
+                    trap cleanup_init EXIT INT TERM
+                    SYS_BUS_SOCK="/run/android-bridge/system_bus_socket"
+                    SYS_BUS_CONF="/run/android-bridge/system-bus.conf"
+                    rm -f "${'$'}SYS_BUS_SOCK" /run/dbus/system_bus_socket /run/greetd.sock
+                    if command -v dbus-daemon >/dev/null 2>&1; then
+                        cat > "${'$'}SYS_BUS_CONF" <<'DBUS_EOF'
+                    <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+                     "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+                    <busconfig>
+                      <type>system</type>
+                      <listen>unix:path=/run/android-bridge/system_bus_socket</listen>
+                      <auth>EXTERNAL</auth>
+                      <policy context="default">
+                        <allow user="*"/>
+                        <allow own="*"/>
+                        <allow send_destination="*"/>
+                        <allow receive_sender="*"/>
+                      </policy>
+                    </busconfig>
+                    DBUS_EOF
+                        dbus-daemon --nofork --nopidfile --config-file="${'$'}SYS_BUS_CONF" &
+                        SYS_BUS_PID=${'$'}!
+                        i=0; while [ "${'$'}i" -lt 40 ]; do [ -S "${'$'}SYS_BUS_SOCK" ] && break; sleep 0.05; i=${'$'}((i + 1)); done
+                        [ -S "${'$'}SYS_BUS_SOCK" ] && ln -sf "${'$'}SYS_BUS_SOCK" /run/dbus/system_bus_socket 2>/dev/null || true
+                        echo "[init] system dbus-daemon ready at ${'$'}SYS_BUS_SOCK (pid=${'$'}SYS_BUS_PID)"
+                        if command -v gdbus >/dev/null 2>&1; then
+                            j=0
+                            while [ "${'$'}j" -lt 50 ]; do
+                                if gdbus call --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1 --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
+                                    echo "[init] org.freedesktop.login1 ready"
+                                    break
+                                fi
+                                sleep 0.1
+                                j=${'$'}((j + 1))
+                            done
+                        fi
+                        if [ -x /usr/libexec/accounts-daemon ]; then
+                            /usr/libexec/accounts-daemon >/dev/null 2>&1 &
+                            ACCT_PID=${'$'}!
+                            echo "[init] accounts-daemon started (pid=${'$'}ACCT_PID)"
+                        fi
+                    fi
+                    echo "[init] auto-login enabled for user=${autoLogin.user} (via greetd initial_session)"
+                    /usr/sbin/greetd --config /run/android-bridge/greetd-runtime.toml --socket-path /run/greetd.sock
+                    """.trimIndent() + "\n",
+                )
+                runCatching { Os.chmod(bootAutoLoginScript.absolutePath, 0x1ed) } // 0755
+                appendLog("[service] OS auto-login enabled for ${autoLogin.user} (from GDM custom.conf)")
+                listOf("/bin/bash", "/run/android-bridge/boot-autologin.sh")
+            } else {
+                guestCmd
+            }
+
             if (shimBin.exists() && rootfs.isRootfsReady()) {
                 val cmd = buildList {
                     add(shimBin.absolutePath)
@@ -286,9 +380,9 @@ class DesktopService : Service() {
                     add("--fakeroot-file"); add(rootfs.fakerootFile.absolutePath)
                     add("--clean-env")
                     add("--")
-                    addAll(guestCmd)
+                    addAll(effectiveGuestCmd)
                 }
-                appendLog("[service] Spawning guest: ${guestCmd.joinToString(" ")}")
+                appendLog("[service] Spawning guest: ${effectiveGuestCmd.joinToString(" ")}")
                 spawn("linuxshim", cmd, launchUid, launchGid, trackExit = true)
             } else {
                 appendLog("[service] ERROR: missing liblinuxshim.so (${shimBin.exists()}) or rootfs (${rootfs.isRootfsReady()})")
