@@ -320,6 +320,12 @@ fi
 
 echo "[session] asset_diag:"
 ls -la /usr/lib/aarch64-linux-gnu/gdk-pixbuf-2.0/*/loaders.cache /usr/lib/aarch64-linux-gnu/gdk-pixbuf-2.0/*/loaders /usr/share/mime/mime.cache /usr/share/glycin-loaders/2+/conf.d 2>&1 || true
+echo "[session] loaders.cache:"
+cat /usr/lib/aarch64-linux-gnu/gdk-pixbuf-2.0/*/loaders.cache 2>&1 || true
+echo "[session] glycin-svg.conf:"
+cat /usr/share/glycin-loaders/2+/conf.d/glycin-svg.conf 2>&1 || true
+echo "[session] adwaita_actions:"
+ls /usr/share/icons/Adwaita/symbolic/actions 2>&1 | head -n 8 || true
 command -v bwrap gdk-pixbuf-query-loaders update-mime-database gdb 2>&1 || true
 dpkg-query -W librsvg2-common libgdk-pixbuf2.0-bin libgdk-pixbuf-2.0-0 shared-mime-info adwaita-icon-theme yaru-theme-icon glycin-loaders libglycin-2-0 2>&1 || true
 
