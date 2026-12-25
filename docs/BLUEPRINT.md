@@ -135,6 +135,10 @@ When omitted, `RootfsManager.resolveBootConfig()` auto-detects:
 
 ### Termux-verified, pending on-device check
 - Clean service stop & return to launcher when the guest exits (`DesktopService.onStateChanged`).
+- OS-managed `ROOT=1` boot (`DesktopService.kt` omits user identity flags and attaches `logind-shim --auth-uid 0`; clears all `user-*` runtime dirs on fresh boot).
+- `shim-core` `mlock*` no-op and BPF `NETLINK_AUDIT -> EPROTONOSUPPORT` (`f102bbb`).
+- Dynamic multi-user `logind-shim` (`CreateSession` + `SCM_RIGHTS` FIFO fd, `ReleaseSession`, `GetUser`, `ListUsers`, signals, dynamic `user-<uid>` creation; `3f24514`).
+- Unmodified Ubuntu 26.04.1 `greetd` + `libpam.so.0` + `pam_systemd.so` verified live under `liblinuxshim.so --root` (`c1 _greetd` -> wrong password `AUTH_ERR` -> `ubuntu` / `droidlinux` -> `c2 ubuntu` with `XDG_SESSION_ID=c2` and full supplementary groups).
 
 ### Known open items
 - Tapping the top-bar orange screencast indicator (from `mutter-devkit`'s `RecordVirtual` stream) stops `Meta-0` and shuts down the session; will vanish once moving off `mutter-devkit` (**M5**).
