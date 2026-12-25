@@ -22,6 +22,8 @@ data class OsBootConfig(
     val uid: Int,
     val gid: Int,
     val home: String,
+    val shell: String,
+    val extraEnv: List<String>,
     val runAsRoot: Boolean,
 )
 
@@ -123,7 +125,9 @@ class RootfsManager(private val context: Context) {
      * OS name (`/etc/os-release`), default user (`/etc/passwd`), and boot entrypoint.
      */
     fun resolveBootConfig(): OsBootConfig {
-        val conf = parseKeyValueFile(overlayFile("/etc/droidlinux/boot.conf"))
+        val confFile = overlayFile("/etc/droidlinux/boot.conf")
+        val conf = parseKeyValueFile(confFile)
+        val extraEnv = parseMultiKeyValue(confFile, "ENV")
         val osRel = parseKeyValueFile(overlayFile("/etc/os-release"))
 
         val detectedName = conf["NAME"]
@@ -137,6 +141,7 @@ class RootfsManager(private val context: Context) {
         val uid = conf["UID"]?.toIntOrNull() ?: detectedUser.uid
         val gid = conf["GID"]?.toIntOrNull() ?: detectedUser.gid
         val home = conf["HOME"]?.takeIf { it.isNotBlank() } ?: detectedUser.home
+        val shell = conf["SHELL"]?.takeIf { it.isNotBlank() } ?: detectedUser.shell
         val runAsRoot = conf["ROOT"]?.let { it == "1" || it.equals("true", ignoreCase = true) }
             ?: (uid == 0)
 
@@ -144,7 +149,7 @@ class RootfsManager(private val context: Context) {
             ?.takeIf { it.isNotBlank() }
             ?.let(::splitCommand)
             ?.takeIf { it.isNotEmpty() }
-            ?: detectDefaultInit()
+            ?: detectDefaultInit(shell)
 
         return OsBootConfig(
             name = detectedName,
@@ -153,13 +158,25 @@ class RootfsManager(private val context: Context) {
             uid = uid,
             gid = gid,
             home = home,
+            shell = shell,
+            extraEnv = extraEnv,
             runAsRoot = runAsRoot,
         )
     }
 
-    private data class DetectedUser(val user: String, val uid: Int, val gid: Int, val home: String)
+    private data class DetectedUser(
+        val user: String,
+        val uid: Int,
+        val gid: Int,
+        val home: String,
+        val shell: String,
+    )
 
     private fun detectDefaultUser(): DetectedUser {
+        val defaultShell = when {
+            overlayPathExists("/bin/bash") || overlayPathExists("/usr/bin/bash") -> "/bin/bash"
+            else -> "/bin/sh"
+        }
         val passwd = overlayFile("/etc/passwd")
         if (passwd != null) {
             runCatching {
@@ -171,30 +188,54 @@ class RootfsManager(private val context: Context) {
                         val uid = parts[2].toIntOrNull() ?: continue
                         val gid = parts[3].toIntOrNull() ?: uid
                         if (uid in 1000..65533) {
-                            return DetectedUser(parts[0], uid, gid, parts[5].ifBlank { "/home/${parts[0]}" })
+                            val userShell = parts.getOrNull(6)?.takeIf { it.startsWith("/") } ?: defaultShell
+                            return DetectedUser(
+                                parts[0],
+                                uid,
+                                gid,
+                                parts[5].ifBlank { "/home/${parts[0]}" },
+                                userShell,
+                            )
                         }
                     }
                 }
             }
         }
-        return DetectedUser("root", 0, 0, "/root")
+        return DetectedUser("root", 0, 0, "/root", defaultShell)
     }
 
-    private fun detectDefaultInit(): List<String> {
-        val shell = when {
-            overlayPathExists("/bin/bash") || overlayPathExists("/usr/bin/bash") -> "/bin/bash"
-            else -> "/bin/sh"
-        }
+    private fun detectDefaultInit(shell: String): List<String> {
+        val preferredShell = shell.takeIf { overlayPathExists(it) }
+            ?: if (overlayPathExists("/bin/bash") || overlayPathExists("/usr/bin/bash")) "/bin/bash" else "/bin/sh"
         return when {
             overlayPathExists("/usr/local/bin/droidlinux-session") ->
-                listOf(shell, "/usr/local/bin/droidlinux-session")
+                listOf(preferredShell, "/usr/local/bin/droidlinux-session")
             overlayPathExists("/usr/local/bin/droidlinux-gnome-session") ->
-                listOf(shell, "/usr/local/bin/droidlinux-gnome-session")
+                listOf(preferredShell, "/usr/local/bin/droidlinux-gnome-session")
             overlayPathExists("/sbin/init") ->
                 listOf("/sbin/init")
             else ->
-                listOf(shell)
+                listOf(preferredShell)
         }
+    }
+
+    private fun parseMultiKeyValue(file: File?, targetKey: String): List<String> {
+        if (file == null || !file.isFile) return emptyList()
+        val out = mutableListOf<String>()
+        runCatching {
+            file.forEachLine { raw ->
+                val line = raw.trim()
+                if (line.isEmpty() || line.startsWith("#")) return@forEachLine
+                val eq = line.indexOf('=')
+                if (eq <= 0) return@forEachLine
+                val key = line.substring(0, eq).trim()
+                if (key == targetKey) {
+                    val value = line.substring(eq + 1).trim().trim('"', '\'')
+                    if (value.isNotEmpty()) out.add(value)
+                }
+            }
+        }
+        return out
     }
 
     private fun parseKeyValueFile(file: File?): Map<String, String> {

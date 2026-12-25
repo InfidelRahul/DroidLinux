@@ -425,12 +425,17 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             val asRoot = rootCheck.isChecked
             val boot = rootfs.resolveBootConfig()
             rootfs.ensureRuntimeDirs(boot.uid)
-            val shell = if (File(rootfs.lowerDir, "bin/bash").exists() ||
-                File(rootfs.lowerDir, "usr/bin/bash").exists()
-            ) "/bin/bash" else "/bin/sh"
             val cmd = buildList {
                 add(shimBin.absolutePath)
                 if (asRoot) add("--root")
+                add("--uid"); add(boot.uid.toString())
+                add("--gid"); add(boot.gid.toString())
+                add("--user"); add(boot.user)
+                add("--home"); add(boot.home)
+                add("--shell"); add(boot.shell)
+                boot.extraEnv.forEach { kv ->
+                    add("--env"); add(kv)
+                }
                 add("--overlay-lower"); add(rootfs.lowerDir.absolutePath)
                 add("--overlay-upper"); add(rootfs.activeUpperDir().absolutePath)
                 add("--run-dir"); add(rootfs.runDir.absolutePath)
@@ -439,7 +444,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 add("--clean-env")
                 add("--sync-dns")
                 add("--")
-                add(shell); add("-lc"); add(command)
+                add(boot.shell); add("-lc"); add(command)
             }
             Thread {
                 val sb = StringBuilder("$ $command\n")

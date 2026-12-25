@@ -235,8 +235,7 @@ class DesktopService : Service() {
             // 3. Launch Linux guest inside linuxshim — OS owns packages, login, session, and desktop.
             val shimBin = File(nativeDir, "liblinuxshim.so")
             val guestCmd = if (seamless && !appCmd.isNullOrBlank()) {
-                val shell = if (File(rootfs.lowerDir, "bin/bash").exists() || File(rootfs.lowerDir, "usr/bin/bash").exists()) "/bin/bash" else "/bin/sh"
-                listOf(shell, "-lc", appCmd)
+                listOf(boot.shell, "-lc", appCmd)
             } else {
                 boot.initCmd
             }
@@ -245,6 +244,14 @@ class DesktopService : Service() {
                 val cmd = buildList {
                     add(shimBin.absolutePath)
                     if (boot.runAsRoot) add("--root")
+                    add("--uid"); add(boot.uid.toString())
+                    add("--gid"); add(boot.gid.toString())
+                    add("--user"); add(boot.user)
+                    add("--home"); add(boot.home)
+                    add("--shell"); add(boot.shell)
+                    boot.extraEnv.forEach { kv ->
+                        add("--env"); add(kv)
+                    }
                     add("--overlay-lower"); add(rootfs.lowerDir.absolutePath)
                     add("--overlay-upper"); add(rootfs.activeUpperDir().absolutePath)
                     add("--run-dir"); add(runDir)
