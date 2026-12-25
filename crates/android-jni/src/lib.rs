@@ -193,18 +193,31 @@ impl SurfaceTarget {
         }
         let post_rc = (self.api.unlock_and_post)(self.window);
         let count = BLIT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-        if count == 1 || post_rc != 0 {
-            let mid = ((rows / 2) * stride as usize + (cols / 2) * 4).min(pixels.len().saturating_sub(4));
-            let sample = if pixels.len() >= 4 {
-                format!("{:02x}{:02x}{:02x}{:02x}", pixels[mid], pixels[mid + 1], pixels[mid + 2], pixels[mid + 3])
-            } else {
-                String::from("none")
+        if matches!(count, 1 | 2 | 5 | 10 | 30) || post_rc != 0 {
+            let px_hex = |y: usize, x: usize| -> String {
+                if pixels.len() < 4 || rows == 0 || cols == 0 {
+                    return String::from("none");
+                }
+                let cy = y.min(rows - 1);
+                let cx = x.min(cols - 1);
+                let idx = (cy * stride as usize + cx * 4).min(pixels.len() - 4);
+                format!(
+                    "{:02x}{:02x}{:02x}{:02x}",
+                    pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]
+                )
             };
+            let cx = cols / 2;
             append_diag(
                 log_path,
                 &format!(
-                    "blit #{count} src={width}x{height} dst={}x{} stride={} fmt={format} geom_rc={geom_rc} post_rc={post_rc} mid_bgra={sample}",
-                    buf.width, buf.height, buf.stride
+                    "blit #{count} src={width}x{height} dst={}x{} stride={} fmt={format} geom_rc={geom_rc} post_rc={post_rc} y60={} y90={} mid={} bot={}",
+                    buf.width,
+                    buf.height,
+                    buf.stride,
+                    px_hex(60, cx),
+                    px_hex(90, cx),
+                    px_hex(rows / 2, cx),
+                    px_hex(rows.saturating_sub(100), cx)
                 ),
             );
         }
