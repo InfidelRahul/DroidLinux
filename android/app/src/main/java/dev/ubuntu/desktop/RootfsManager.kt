@@ -453,21 +453,89 @@ if command -v gnome-shell >/dev/null 2>&1; then
                     "${'$'}MDK_BIN" --help 2>&1 || true
                     if command -v gdbus >/dev/null 2>&1; then
                         echo "[session] probe RemoteDesktop.GetAll (before mdk):"
-                        gdbus call --session --timeout 3 \
+                        RD_OUT="$(gdbus call --session --timeout 3 \
                             --dest org.gnome.Mutter.RemoteDesktop \
                             --object-path /org/gnome/Mutter/RemoteDesktop \
-                            --method org.freedesktop.DBus.Properties.GetAll org.gnome.Mutter.RemoteDesktop 2>&1 || true
+                            --method org.freedesktop.DBus.Properties.GetAll org.gnome.Mutter.RemoteDesktop 2>&1 || true)"
+                        echo "[session] RemoteDesktop.GetAll -> ${'$'}RD_OUT"
                         echo "[session] probe ScreenCast.GetAll (before mdk):"
-                        gdbus call --session --timeout 3 \
+                        SC_OUT="$(gdbus call --session --timeout 3 \
                             --dest org.gnome.Mutter.ScreenCast \
                             --object-path /org/gnome/Mutter/ScreenCast \
-                            --method org.freedesktop.DBus.Properties.GetAll org.gnome.Mutter.ScreenCast 2>&1 || true
-                        echo "[session] gs_main_syscall(before mdk): $(cat "/proc/${'$'}GS_PID/syscall" 2>/dev/null || echo unreadable) wchan=$(cat "/proc/${'$'}GS_PID/wchan" 2>/dev/null || echo unreadable)"
-                        for p in /proc/[0-9]*; do
-                            if [ -r "${'$'}p/stat" ]; then
-                                echo "[session] proc: $(cat "${'$'}p/stat" 2>/dev/null || true)"
+                            --method org.freedesktop.DBus.Properties.GetAll org.gnome.Mutter.ScreenCast 2>&1 || true)"
+                        echo "[session] ScreenCast.GetAll -> ${'$'}SC_OUT"
+                        if echo "${'$'}RD_OUT ${'$'}SC_OUT" | grep -q "Timeout"; then
+                            SC_LINE="$(cat "/proc/${'$'}GS_PID/syscall" 2>/dev/null || echo unreadable)"
+                            WCHAN="$(cat "/proc/${'$'}GS_PID/wchan" 2>/dev/null || echo unreadable)"
+                            echo "[session] DEADLOCK gs_pid=${'$'}GS_PID wchan=${'$'}WCHAN syscall=${'$'}SC_LINE"
+                            set -- ${'$'}SC_LINE
+                            NR="${'$'}{1:-}"
+                            ARG0="${'$'}{2:-}"
+                            PC="${'$'}{9:-}"
+                            if [ "${'$'}NR" = "63" ] && [ -n "${'$'}ARG0" ]; then
+                                FD_DEC=${'$'}((ARG0))
+                                FD_TARGET="$(readlink "/proc/${'$'}GS_PID/fd/${'$'}FD_DEC" 2>/dev/null || echo unreadable)"
+                                echo "[session] BLOCKED_FD fd=${'$'}FD_DEC (${'$'}ARG0) target=${'$'}FD_TARGET"
+                                case "${'$'}FD_TARGET" in
+                                    pipe:*|socket:*)
+                                        echo "[session] HOLDERS of ${'$'}FD_TARGET:"
+                                        for p in /proc/[0-9]*; do
+                                            [ -d "${'$'}p/fd" ] || continue
+                                            pcomm="$(cat "${'$'}p/comm" 2>/dev/null || echo ?)"
+                                            for f in "${'$'}p/fd/"*; do
+                                                ft="$(readlink "${'$'}f" 2>/dev/null || true)"
+                                                if [ "${'$'}ft" = "${'$'}FD_TARGET" ]; then
+                                                    fdnum="${'$'}{f##*/}"
+                                                    fflags="$(grep "^flags:" "${'$'}p/fdinfo/${'$'}fdnum" 2>/dev/null || true)"
+                                                    echo "[session]   pid=${'$'}{p#/proc/} comm=${'$'}pcomm fd=${'$'}fdnum ${'$'}fflags -> ${'$'}ft"
+                                                fi
+                                            done
+                                        done
+                                        ;;
+                                esac
                             fi
-                        done | grep -E "gnome-shell|ibus|gst-plugin|dconf|evolution|pipewire|wireplumber|dbus" || true
+                            echo "[session] GS_FDS (pipes/eventfd/sockets):"
+                            for f in "/proc/${'$'}GS_PID/fd/"*; do
+                                ft="$(readlink "${'$'}f" 2>/dev/null || true)"
+                                case "${'$'}ft" in
+                                    pipe:*|anon_inode:*eventfd*|socket:*)
+                                        fdnum="${'$'}{f##*/}"
+                                        fflags="$(grep "^flags:" "/proc/${'$'}GS_PID/fdinfo/${'$'}fdnum" 2>/dev/null || true)"
+                                        echo "[session]   fd=${'$'}fdnum ${'$'}fflags -> ${'$'}ft"
+                                        ;;
+                                esac
+                            done
+                            echo "[session] GS_PC=${'$'}PC"
+                            if [ -n "${'$'}PC" ] && [ -r "/proc/${'$'}GS_PID/maps" ]; then
+                                case "${'$'}PC" in
+                                    0x*)
+                                        while IFS= read -r mline; do
+                                            mrange="${'$'}{mline%% *}"
+                                            case "${'$'}mrange" in
+                                                *[!0-9a-fA-F-]*|"") continue ;;
+                                                *-*) ;;
+                                                *) continue ;;
+                                            esac
+                                            mstart="0x${'$'}{mrange%%-*}"
+                                            mend="0x${'$'}{mrange##*-}"
+                                            if [ ${'$'}((PC)) -ge ${'$'}((mstart)) ] && [ ${'$'}((PC)) -lt ${'$'}((mend)) ]; then
+                                                moff=${'$'}((PC - mstart))
+                                                printf "[session] GS_PC_MAP: %s (off=0x%x)\n" "${'$'}mline" "${'$'}moff"
+                                            fi
+                                        done < "/proc/${'$'}GS_PID/maps"
+                                        ;;
+                                esac
+                            fi
+                            echo "[session] GS_THREADS:"
+                            for t in "/proc/${'$'}GS_PID/task/"*; do
+                                tcomm="$(cat "${'$'}t/comm" 2>/dev/null || echo ?)"
+                                twch="$(cat "${'$'}t/wchan" 2>/dev/null || echo ?)"
+                                tsysc="$(cat "${'$'}t/syscall" 2>/dev/null || echo ?)"
+                                echo "[session]   tid=${'$'}{t##*/} comm=${'$'}tcomm wchan=${'$'}twch syscall=${'$'}tsysc"
+                            done
+                            echo "[session] Exiting early after deadlock dump (no 75s wait)"
+                            exit 99
+                        fi
                     fi
                     echo "[session] starting mutter-devkit with G_DBUS_DEBUG=call"
                     G_DBUS_DEBUG=call "${'$'}MDK_BIN" &
