@@ -299,6 +299,7 @@ USER=ubuntu
 UID=1000
 GID=1000
 HOME=/home/ubuntu
+SHELL=/bin/bash
 ROOT=0
 EOF
 
