@@ -10,6 +10,7 @@
     <string name="btn_import_rootfs">Import Rootfs</string>
     <string name="btn_settings">Settings</string>
     <string name="chip_mouse">Mouse</string>
+    <string name="chip_keys">Keys</string>
     <string name="chip_menu">Menu</string>
     <string name="status_ready">Ready to launch</string>
     <string name="status_no_rootfs">Import a Linux .tar.xz / .tar.gz / .tar rootfs</string>

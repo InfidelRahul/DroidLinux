@@ -18,6 +18,15 @@
             android:layout_height="match_parent"
             android:focusable="true"
             android:focusableInTouchMode="true" />
+
+        <!-- Invisible 1x1 editor target bridging Android's soft keyboard to Wayland -->
+        <dev.ubuntu.desktop.GuestImeView
+            android:id="@+id/guestImeView"
+            android:layout_width="1dp"
+            android:layout_height="1dp"
+            android:alpha="0"
+            android:focusable="true"
+            android:focusableInTouchMode="true" />
     </FrameLayout>
 
     <!-- Shown on phone screen while HDMI Presentation desktop is active -->
@@ -206,6 +215,22 @@
             android:paddingStart="10dp"
             android:paddingEnd="10dp"
             android:text="@string/chip_mouse"
+            android:textColor="#FFE6EDF3"
+            android:textSize="12sp" />
+
+        <View
+            android:layout_width="1dp"
+            android:layout_height="16dp"
+            android:background="#33FFFFFF" />
+
+        <TextView
+            android:id="@+id/chipKeys"
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="@string/chip_keys"
             android:textColor="#FFE6EDF3"
             android:textSize="12sp" />
 

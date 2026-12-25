@@ -54,6 +54,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private lateinit var displayManager: DisplayManager
     private lateinit var surfaceContainer: FrameLayout
     private lateinit var surfaceView: SurfaceView
+    private lateinit var guestImeView: GuestImeView
+    private var softKeyboardVisible = false
     private lateinit var startupOverlay: LinearLayout
     private lateinit var bootOverlay: LinearLayout
     private lateinit var bootSpinner: ProgressBar
@@ -112,6 +114,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
 
         surfaceContainer = findViewById(R.id.surfaceContainer)
         surfaceView = findViewById(R.id.desktopSurface)
+        guestImeView = findViewById(R.id.guestImeView)
+        guestImeView.inputHandler = inputHandler
         startupOverlay = findViewById(R.id.startupOverlay)
         bootOverlay = findViewById(R.id.bootOverlay)
         bootSpinner = findViewById(R.id.bootSpinner)
@@ -141,6 +145,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
 
         findViewById<TextView>(R.id.chipMouse).setOnClickListener {
             surfaceView.requestPointerCapture()
+        }
+        findViewById<TextView>(R.id.chipKeys).setOnClickListener {
+            toggleSoftKeyboard()
         }
         findViewById<TextView>(R.id.chipMenu).setOnClickListener {
             showSettingsDialog()
@@ -757,6 +764,23 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
     }
 
+    private fun toggleSoftKeyboard() {
+        val imm = getSystemService(android.view.inputmethod.InputMethodManager::class.java) ?: return
+        val currentlyVisible = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) ?: softKeyboardVisible
+        } else {
+            softKeyboardVisible
+        }
+        if (currentlyVisible) {
+            imm.hideSoftInputFromWindow(guestImeView.windowToken, 0)
+            softKeyboardVisible = false
+        } else {
+            guestImeView.requestFocus()
+            imm.showSoftInput(guestImeView, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+            softKeyboardVisible = true
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun setupDraggableFloatingChip() {
         val prefs = getSharedPreferences("droidlinux", Context.MODE_PRIVATE)
@@ -826,6 +850,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
 
         floatingChip.setOnTouchListener(listener)
         findViewById<TextView>(R.id.chipMouse).setOnTouchListener(listener)
+        findViewById<TextView>(R.id.chipKeys).setOnTouchListener(listener)
         findViewById<TextView>(R.id.chipMenu).setOnTouchListener(listener)
 
         floatingChip.setOnApplyWindowInsetsListener { _, insets ->
