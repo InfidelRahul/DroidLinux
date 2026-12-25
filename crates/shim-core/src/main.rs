@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! `ubuntushim` (`libubuntushim.so`) — `#![no_std]` launcher binary that initializes
+//! `linuxshim` (`liblinuxshim.so`) — `#![no_std]` launcher binary that initializes
 //! DroidLinux's VFS, optional OverlayFS, virtual credentials, seccomp-BPF filter,
 //! and `SIGSYS` handler, then boots a guest arm64 executable via the userland ELF64 loader.
 
@@ -58,7 +58,7 @@ fn panic(info: &PanicInfo) -> ! {
     let st = unsafe { state_mut() };
     let comm_len = st.vfs.comm_len.min(15);
     let comm = &st.vfs.comm_guest[..comm_len];
-    let _ = w.write_str("ubuntushim: fatal panic in no_std runtime (comm=");
+    let _ = w.write_str("linuxshim: fatal panic in no_std runtime (comm=");
     w.flush();
     if !comm.is_empty() {
         log_stderr(comm);
@@ -90,7 +90,7 @@ fn cstr_slice<'a>(ptr: *const u8) -> &'a [u8] {
 
 fn print_usage() {
     log_stderr(
-        b"Usage: ubuntushim [--root] [--rootfs DIR] [--overlay-lower DIR --overlay-upper DIR]\n\
+        b"Usage: linuxshim [--root] [--rootfs DIR] [--overlay-lower DIR --overlay-upper DIR]\n\
           \x20                 [--run-dir DIR] [--android-dir DIR] [--preload SO] [--box64 BIN]\n\
           \x20                 [--fakeroot-file PATH] [--fakeroot-fd FD]\n\
           \x20                 [--clean-env] [--trace-exec] [--no-sysv-trap] [--sync-dns] -- <guest_cmd> [args...]\n",
@@ -202,16 +202,16 @@ pub extern "C" fn main(
 
     if let (Some(lower), Some(upper)) = (lower_arg, upper_arg) {
         if state.vfs.set_overlay(lower, upper).is_err() {
-            log_stderr(b"ubuntushim: failed to open overlay lower/upper dirs\n");
+            log_stderr(b"linuxshim: failed to open overlay lower/upper dirs\n");
             return 3;
         }
     } else if let Some(rootfs) = rootfs_arg {
         if state.vfs.set_rootfs(rootfs).is_err() {
-            log_stderr(b"ubuntushim: failed to open rootfs dir\n");
+            log_stderr(b"linuxshim: failed to open rootfs dir\n");
             return 3;
         }
     } else {
-        log_stderr(b"ubuntushim: specify --rootfs or --overlay-lower/--overlay-upper\n");
+        log_stderr(b"linuxshim: specify --rootfs or --overlay-lower/--overlay-upper\n");
         return 2;
     }
 
@@ -229,7 +229,7 @@ pub extern "C" fn main(
     }
     if fakeroot_fd.is_some() || fakeroot_file.is_some() {
         if init_arena(state, fakeroot_fd, fakeroot_file).is_err() {
-            log_stderr(b"ubuntushim: failed to initialize fakeroot-shm arena\n");
+            log_stderr(b"linuxshim: failed to initialize fakeroot-shm arena\n");
             return 3;
         }
     }
@@ -300,19 +300,19 @@ pub extern "C" fn main(
     let entry_len = match unsafe { copy_cstr(guest_argv[0].as_ptr(), &mut entry_path) } {
         Ok(n) => n,
         Err(_) => {
-            log_stderr(b"ubuntushim: invalid guest command path\n");
+            log_stderr(b"linuxshim: invalid guest command path\n");
             return 2;
         }
     };
 
-    // Capture host binary path (e.g. `.../libubuntushim.so`) before seccomp intercepts readlinkat.
+    // Capture host binary path (e.g. `.../liblinuxshim.so`) before seccomp intercepts readlinkat.
     state.vfs.capture_host_exe();
     if trace_exec {
-        log_stderr(b"[ubuntushim] host_exe=");
+        log_stderr(b"[linuxshim] host_exe=");
         log_stderr(state.vfs.host_exe());
         log_stderr(b"\n");
         if state.vfs.overlay_active {
-            log_stderr(b"[ubuntushim] upper_canon=");
+            log_stderr(b"[linuxshim] upper_canon=");
             log_stderr(&state.vfs.upper_canon[..state.vfs.upper_canon_len]);
             log_stderr(b" lower_canon=");
             log_stderr(&state.vfs.lower_canon[..state.vfs.lower_canon_len]);
@@ -322,7 +322,7 @@ pub extern "C" fn main(
 
     // Install SIGSYS handler on 512 KiB sigaltstack + seccomp-BPF filter BEFORE entering guest.
     if unsafe { activate_runtime(trap_sysv) }.is_err() {
-        log_stderr(b"ubuntushim: failed to install sigaltstack/seccomp runtime\n");
+        log_stderr(b"linuxshim: failed to install sigaltstack/seccomp runtime\n");
         return 4;
     }
 
@@ -334,7 +334,7 @@ pub extern "C" fn main(
     };
 
     if trace_exec {
-        log_stderr(b"[ubuntushim] loading ");
+        log_stderr(b"[linuxshim] loading ");
         log_stderr(&entry_path[..entry_len]);
         log_stderr(b"\n");
     }
@@ -351,7 +351,7 @@ pub extern "C" fn main(
         Ok(img) => img,
         Err(e) => {
             let mut hbuf = [0u8; 18];
-            log_stderr(b"ubuntushim: failed to load guest executable (errno=");
+            log_stderr(b"linuxshim: failed to load guest executable (errno=");
             log_stderr(fmt_hex64((-e) as u64, &mut hbuf));
             log_stderr(b"): ");
             log_stderr(&entry_path[..entry_len]);
@@ -362,7 +362,7 @@ pub extern "C" fn main(
 
     if trace_exec {
         let mut hbuf = [0u8; 18];
-        log_stderr(b"[ubuntushim] jumping entry=");
+        log_stderr(b"[linuxshim] jumping entry=");
         log_stderr(fmt_hex64(img.entry_pc, &mut hbuf));
         log_stderr(b" sp=");
         log_stderr(fmt_hex64(img.stack_sp, &mut hbuf));

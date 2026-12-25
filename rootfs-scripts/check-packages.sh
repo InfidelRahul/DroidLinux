@@ -291,7 +291,7 @@ if [[ "${EUID:-1000}" -ne 0 ]]; then
         APT_PREFIX=(/usr/local/bin/droidlinux-sudo)
     else
         echo "[packages] ERROR: root privileges are required to run apt-get (current uid=${EUID:-unknown})." >&2
-        echo "[packages] Re-run via: ubuntushim --root ... -- /usr/local/bin/droidlinux-check-packages" >&2
+        echo "[packages] Re-run via: linuxshim --root ... -- /usr/local/bin/droidlinux-check-packages" >&2
         echo "[packages] Or manually install: apt-get update && apt-get install -y --no-install-recommends ${MISSING[*]}" >&2
         exit 2
     fi

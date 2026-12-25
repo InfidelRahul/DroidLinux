@@ -387,8 +387,8 @@ fn rewrite_maps_line(vfs: &VfsState, line: &[u8], out: &mut [u8; 4096]) -> usize
 }
 
 /// Create a synthetic `/proc/self/maps` `memfd` rewriting the host shim binary path
-/// (e.g. `.../libubuntushim.so`) to the virtual guest executable path so Ubuntu 26.04's
-/// Rust `uutils/coreutils` resolves its applet name properly instead of `libubuntushim`.
+/// (e.g. `.../liblinuxshim.so`) to the virtual guest executable path so Ubuntu 26.04's
+/// Rust `uutils/coreutils` resolves its applet name properly instead of `liblinuxshim`.
 pub fn open_synthetic_proc_maps(vfs: &VfsState) -> isize {
     let src = unsafe {
         sc4(
@@ -457,7 +457,7 @@ pub fn open_synthetic_proc_maps(vfs: &VfsState) -> isize {
 }
 
 /// Create a synthetic `/proc/self/auxv` `memfd` containing the guest auxiliary vector
-/// so `AT_EXECFN` and friends never leak the host `libubuntushim.so` executable.
+/// so `AT_EXECFN` and friends never leak the host `liblinuxshim.so` executable.
 pub fn open_synthetic_proc_auxv(auxv: &[u8]) -> isize {
     let fd = unsafe {
         sc2(

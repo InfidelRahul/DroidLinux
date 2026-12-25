@@ -22,7 +22,7 @@ import java.util.concurrent.Executors
  *  - `wayland-bridge` + `aaudio.sock` + `vaapi.sock` (hosted via `NativeBridge`)
  *  - `liblogindshim.so` (`org.freedesktop.login1`)
  *  - `libgpuhost.so` (Vulkan Venus/PanVK proxy & GPU selector)
- *  - `libubuntushim.so` (`--clean-env --trace-exec`, nested `gnome-shell --devkit/--nested --wayland`)
+ *  - `liblinuxshim.so` (`--clean-env`, nested `gnome-shell --headless --no-x11 --wayland-display wayland-1`)
  *
  * Streams all stdout/stderr into `files/run/session.log` so boot issues are immediately visible.
  */
@@ -89,10 +89,10 @@ class DesktopService : Service() {
     }
 
     private fun categorizeAndFilter(line: String): String? {
-        if (line.startsWith("[ubuntushim] [ubuntushim exec ok]") ||
-            line.startsWith("[ubuntushim] [ubuntushim exec err=") ||
-            line.startsWith("[ubuntushim] [sys nr=") ||
-            line.startsWith("[ubuntushim]   openat:") ||
+        if (line.startsWith("[linuxshim] [linuxshim exec ok]") ||
+            line.startsWith("[linuxshim] [linuxshim exec err=") ||
+            line.startsWith("[linuxshim] [sys nr=") ||
+            line.startsWith("[linuxshim]   openat:") ||
             line.contains("mod.rt") ||
             line.contains("Activating service name=") ||
             line.contains("Successfully activated service") ||
@@ -120,7 +120,7 @@ class DesktopService : Service() {
             line.startsWith("[gpu-host] ") -> "GPU" to line.removePrefix("[gpu-host] ").removePrefix("gpu-host: ")
             line.startsWith("[logind-shim] ") -> "LOGIND" to line.removePrefix("[logind-shim] ").removePrefix("logind-shim: ")
             line.startsWith("[wayland] ") -> "WAYLAND" to line.removePrefix("[wayland] ")
-            line.startsWith("[ubuntushim] ") -> "DESKTOP" to line.removePrefix("[ubuntushim] ").removePrefix("[session] ")
+            line.startsWith("[linuxshim] ") -> "DESKTOP" to line.removePrefix("[linuxshim] ").removePrefix("[session] ")
             else -> "DESKTOP" to line
         }
 
@@ -210,8 +210,8 @@ class DesktopService : Service() {
                 spawn("gpu-host", listOf(gpuBin.absolutePath, "--run-dir", runDir))
             }
 
-            // 3. Launch Ubuntu guest inside ubuntushim with clean Linux env & exec trace
-            val shimBin = File(nativeDir, "libubuntushim.so")
+            // 3. Launch Linux guest inside linuxshim with clean Linux env
+            val shimBin = File(nativeDir, "liblinuxshim.so")
             val bashExists = File(rootfs.lowerDir, "bin/bash").exists() ||
                 File(rootfs.lowerDir, "usr/bin/bash").exists()
             val guestCmd = if (seamless && !appCmd.isNullOrBlank()) {
@@ -262,13 +262,13 @@ class DesktopService : Service() {
                     addAll(guestCmd)
                 }
                 appendLog("[service] Spawning guest: ${guestCmd.joinToString(" ")}")
-                spawn("ubuntushim", cmd, trackExit = true)
+                spawn("linuxshim", cmd, trackExit = true)
             } else {
-                appendLog("[service] ERROR: missing libubuntushim.so (${shimBin.exists()}) or rootfs (${rootfs.isRootfsReady()})")
+                appendLog("[service] ERROR: missing liblinuxshim.so (${shimBin.exists()}) or rootfs (${rootfs.isRootfsReady()})")
             }
 
             // 4. Attach logind-shim once guest dbus-daemon creates files/run/system_bus_socket
-            // (passing --auth-uid 1000 so SASL EXTERNAL matches ubuntushim's virtual SO_PEERCRED).
+            // (passing --auth-uid 1000 so SASL EXTERNAL matches linuxshim's virtual SO_PEERCRED).
             val logindBin = File(nativeDir, "liblogindshim.so")
             if (logindBin.exists()) {
                 Thread({

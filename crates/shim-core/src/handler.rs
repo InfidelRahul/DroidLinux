@@ -305,7 +305,7 @@ fn do_openat(
                     };
                 }
             }
-            // Prevent opening host `libubuntushim.so` via `openat(dirfd("/proc/self"), "exe", ...)`.
+            // Prevent opening host `liblinuxshim.so` via `openat(dirfd("/proc/self"), "exe", ...)`.
             if eq_bytes(&raw[..len], b"exe") || raw[..len].ends_with(b"/exe") {
                 let mut probe = [0u8; PATH_MAX_LEN];
                 let pn = unsafe {
@@ -594,7 +594,7 @@ fn do_execve(
     ) {
         Ok(img) => {
             if state.trace_exec {
-                log_stderr(b"[ubuntushim exec ok] ");
+                log_stderr(b"[linuxshim exec ok] ");
                 log_stderr(&path_buf[..path_len]);
                 log_stderr(b" argv0=");
                 if arg_count > 0 {
@@ -626,7 +626,7 @@ fn do_execve(
         Err(e) => {
             if state.trace_exec {
                 let mut num = [0u8; 20];
-                log_stderr(b"[ubuntushim exec err=");
+                log_stderr(b"[linuxshim exec err=");
                 log_stderr(fmt_u64((-e) as u64, &mut num));
                 log_stderr(b"] ");
                 log_stderr(&path_buf[..path_len]);
@@ -1787,7 +1787,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
         SYS_PRCTL => {
             if a[0] == PR_GET_AUXV {
                 // Linux 6.4+ prctl(PR_GET_AUXV, addr, size, 0, 0): return guest saved_auxv so
-                // uutils/coreutils (via rustix) never sees host AT_EXECFN -> libubuntushim.so.
+                // uutils/coreutils (via rustix) never sees host AT_EXECFN -> liblinuxshim.so.
                 if a[3] != 0 || a[4] != 0 {
                     -EINVAL
                 } else {

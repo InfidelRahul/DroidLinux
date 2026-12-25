@@ -6,7 +6,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ROOTFS="${1:-}"
-SHIM="${DROIDLINUX_SHIM:-$ROOT/target/aarch64-linux-android/release/ubuntushim}"
+SHIM="${DROIDLINUX_SHIM:-$ROOT/target/aarch64-linux-android/release/linuxshim}"
 RUN_DIR="$(mktemp -d)"
 trap 'rm -rf "$RUN_DIR"' EXIT
 
@@ -15,7 +15,7 @@ if [[ -z "$ROOTFS" || ! -d "$ROOTFS" ]]; then
     exit 1
 fi
 if [[ ! -x "$SHIM" ]]; then
-    echo "ERROR: ubuntushim not built at $SHIM" >&2
+    echo "ERROR: linuxshim not built at $SHIM" >&2
     exit 1
 fi
 

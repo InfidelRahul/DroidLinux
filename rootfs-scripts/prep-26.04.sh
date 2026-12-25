@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prepare a prebuilt Ubuntu 26.04.1 LTS minimal desktop arm64 rootfs for DroidLinux.
 # Usage: sudo ./rootfs-scripts/prep-26.04.sh /path/to/extracted-ubuntu-26.04.1-rootfs
-#    or: ./ubuntushim --root --rootfs /path/to/rootfs -- /bin/bash /tmp/prep-26.04.sh
+#    or: ./linuxshim --root --rootfs /path/to/rootfs -- /bin/bash /tmp/prep-26.04.sh
 
 set -euo pipefail
 
@@ -80,7 +80,7 @@ context.properties = {
 }
 EOF
 
-# 7. Provide unprivileged sudo wrapper delegating to ubuntushim --root when invoked in-guest.
+# 7. Provide unprivileged sudo wrapper delegating to linuxshim --root when invoked in-guest.
 mkdir -p "$ROOTFS/usr/local/bin"
 cat > "$ROOTFS/usr/local/bin/droidlinux-sudo" <<'EOF'
 #!/usr/bin/env bash

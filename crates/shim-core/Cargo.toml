@@ -11,7 +11,7 @@ name = "shim_core"
 path = "src/lib.rs"
 
 [[bin]]
-name = "ubuntushim"
+name = "linuxshim"
 path = "src/main.rs"
 
 [dependencies]

@@ -99,7 +99,7 @@ pub struct VfsState {
     pub comm_guest: [u8; 64],
     pub comm_len: usize,
 
-    // Real host executable path (e.g. `.../libubuntushim.so`), captured before seccomp.
+    // Real host executable path (e.g. `.../liblinuxshim.so`), captured before seccomp.
     pub host_exe: [u8; PATH_MAX_LEN],
     pub host_exe_len: usize,
 }

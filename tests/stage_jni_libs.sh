@@ -14,7 +14,7 @@ echo "==> Building full DroidLinux workspace for $TARGET"
 cargo build --release --workspace --manifest-path "$ROOT/Cargo.toml" --target "$TARGET"
 
 cp "$OUT_DIR/libdesktop_host.so"     "$JNI_DIR/libdesktop_host.so"
-cp "$OUT_DIR/ubuntushim"             "$JNI_DIR/libubuntushim.so"
+cp "$OUT_DIR/linuxshim"              "$JNI_DIR/liblinuxshim.so"
 cp "$OUT_DIR/host-probe"             "$JNI_DIR/libhostprobe.so"
 cp "$OUT_DIR/gpu-host"               "$JNI_DIR/libgpuhost.so"
 cp "$OUT_DIR/logind-shim"            "$JNI_DIR/liblogindshim.so"

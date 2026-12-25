@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-contained live Phase 1/2/4 verification on Android arm64 without requiring
 # an extracted Ubuntu 26.04.1 tarball. Compiles a tiny freestanding arm64 ELF64 guest
-# binary and runs it under `ubuntushim` to verify:
+# binary and runs it under `linuxshim` to verify:
 #   - seccomp-BPF + SIGSYS handler + userland ELF64 loading
 #   - VFS rootfs translation, `..` clamping, absolute symlink re-anchoring
 #   - /proc/self/exe virtualization & synthetic /proc/mounts memfd
@@ -13,7 +13,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SHIM="$ROOT/target/aarch64-linux-android/release/ubuntushim"
+SHIM="$ROOT/target/aarch64-linux-android/release/linuxshim"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 

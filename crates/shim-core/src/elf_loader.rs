@@ -847,7 +847,7 @@ pub fn load_guest_exec(
     }
 
     // Save guest auxiliary vector so prctl(PR_GET_AUXV) and /proc/self/auxv return
-    // guest AT_EXECFN/AT_PHDR/AT_ENTRY/AT_UID instead of host libubuntushim.so metadata.
+    // guest AT_EXECFN/AT_PHDR/AT_ENTRY/AT_UID instead of host liblinuxshim.so metadata.
     let mut aoff = 0usize;
     for &(key, val) in &auxv {
         if aoff + 16 > MAX_SAVED_AUXV_BYTES {
@@ -873,7 +873,7 @@ pub fn load_guest_exec(
     }
     vfs.set_cmdline(&cmd_refs[..arg_count]);
     // Update Linux kernel task comm (PR_SET_NAME) so /proc/self/comm and multicall binaries
-    // (such as Ubuntu 26.04's Rust uutils/coreutils) see the guest tool name, not libubuntushim.
+    // (such as Ubuntu 26.04's Rust uutils/coreutils) see the guest tool name, not liblinuxshim.
     if vfs.comm_len > 0 {
         unsafe { let _ = sc2(SYS_PRCTL, PR_SET_NAME, vfs.comm_guest.as_ptr() as usize); }
     }
