@@ -452,15 +452,45 @@ if command -v gnome-shell >/dev/null 2>&1; then
                     echo "[session] mutter-devkit --help:"
                     "${'$'}MDK_BIN" --help 2>&1 || true
                     if command -v gdbus >/dev/null 2>&1; then
-                        echo "[session] probe ScreenCast.CreateSession:"
-                        gdbus call --session --timeout 5 \
+                        echo "[session] probe RemoteDesktop.GetAll (before mdk):"
+                        gdbus call --session --timeout 3 \
+                            --dest org.gnome.Mutter.RemoteDesktop \
+                            --object-path /org/gnome/Mutter/RemoteDesktop \
+                            --method org.freedesktop.DBus.Properties.GetAll org.gnome.Mutter.RemoteDesktop 2>&1 || true
+                        echo "[session] probe ScreenCast.GetAll (before mdk):"
+                        gdbus call --session --timeout 3 \
                             --dest org.gnome.Mutter.ScreenCast \
                             --object-path /org/gnome/Mutter/ScreenCast \
-                            --method org.gnome.Mutter.ScreenCast.CreateSession '{}' 2>&1 || true
+                            --method org.freedesktop.DBus.Properties.GetAll org.gnome.Mutter.ScreenCast 2>&1 || true
                     fi
                     echo "[session] starting mutter-devkit with G_DBUS_DEBUG=call"
                     G_DBUS_DEBUG=call "${'$'}MDK_BIN" &
                     MDK_PID=${'$'}!
+                    (
+                        sleep 2
+                        if kill -0 "${'$'}GS_PID" 2>/dev/null; then
+                            echo "[session] gs_health(+2s): alive pid=${'$'}GS_PID stat=$(cat "/proc/${'$'}GS_PID/stat" 2>/dev/null || echo unknown)"
+                        else
+                            echo "[session] gs_health(+2s): EXITED pid=${'$'}GS_PID"
+                        fi
+                        if command -v gdbus >/dev/null 2>&1; then
+                            echo "[session] gs_ping(+2s) ScreenCast:"
+                            gdbus call --session --timeout 3 \
+                                --dest org.gnome.Mutter.ScreenCast \
+                                --object-path /org/gnome/Mutter/ScreenCast \
+                                --method org.freedesktop.DBus.Peer.Ping 2>&1 || true
+                            echo "[session] gs_ping(+2s) RemoteDesktop:"
+                            gdbus call --session --timeout 3 \
+                                --dest org.gnome.Mutter.RemoteDesktop \
+                                --object-path /org/gnome/Mutter/RemoteDesktop \
+                                --method org.freedesktop.DBus.Peer.Ping 2>&1 || true
+                            echo "[session] gs_ping(+2s) Shell:"
+                            gdbus call --session --timeout 3 \
+                                --dest org.gnome.Shell \
+                                --object-path /org/gnome/Shell \
+                                --method org.freedesktop.DBus.Peer.Ping 2>&1 || true
+                        fi
+                    ) &
                     MDK_RC=0
                     wait "${'$'}MDK_PID" || MDK_RC=${'$'}?
                     echo "[session] mutter-devkit exited rc=${'$'}MDK_RC"
