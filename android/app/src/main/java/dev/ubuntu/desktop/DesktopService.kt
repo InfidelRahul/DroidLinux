@@ -195,6 +195,9 @@ class DesktopService : Service() {
             val boot = rootfs.resolveBootConfig()
             activeOsName = boot.name
             rootfs.ensureRuntimeDirs(boot.uid)
+            // Mirror tmpfs /run/user/<uid> semantics on fresh boot so stale lock/flag files
+            // (e.g. gnome-shell-disable-extensions or old sockets) do not persist across sessions.
+            File(rootfs.runDir, "user-${boot.uid}").listFiles()?.forEach { it.deleteRecursively() }
             rootfs.sessionLogFile.writeText("")
             File(rootfs.runDir, "session-raw.log").writeText("")
             appendLog("[service] Booting ${boot.name} (${width}x${height} @ ${refreshHz}Hz, user=${boot.user}:${boot.uid}, seamless=$seamless)")
