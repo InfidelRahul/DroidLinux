@@ -105,13 +105,19 @@ if [[ -f "$SCRIPT_DIR/check-packages.sh" ]]; then
     chmod 0755 "$ROOTFS/usr/local/bin/droidlinux-check-packages"
 fi
 
-# 10. Provide session launcher for nested GNOME Shell (GNOME 49+ --devkit or legacy --nested).
+# 10. Provide session launcher for headless GNOME Shell 49+/50 + mutter-devkit (or legacy --nested).
 cat > "$ROOTFS/usr/local/bin/droidlinux-gnome-session" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/bash
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export HOME="${HOME:-/home/ubuntu}"
+export USER="${USER:-ubuntu}"
+export LOGNAME="${LOGNAME:-ubuntu}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
+export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-/run/android-bridge/wayland-0}"
-export DBUS_SYSTEM_BUS_ADDRESS="${DBUS_SYSTEM_BUS_ADDRESS:-unix:path=/run/dbus/system_bus_socket}"
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=GNOME
 export GDK_BACKEND=wayland
 export GDK_DEBUG=no-portals
 export NO_AT_BRIDGE=1
@@ -122,12 +128,13 @@ export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/android-bridge/system_bus_socket"
 export LIBGL_ALWAYS_SOFTWARE=1
 export GSK_RENDERER=cairo
 unset DISPLAY SESSION_MANAGER
+
 mkdir -p "$XDG_RUNTIME_DIR" /run/dbus /run/android-bridge
 chmod 0700 "$XDG_RUNTIME_DIR"
 
 SYS_BUS_PID=""
 cleanup_session() {
-    if [[ -n "$SYS_BUS_PID" ]]; then
+    if [ -n "$SYS_BUS_PID" ]; then
         kill "$SYS_BUS_PID" 2>/dev/null || true
     fi
 }
@@ -155,73 +162,147 @@ DBUS_EOF
     dbus-daemon --nofork --nopidfile --config-file="$SYS_BUS_CONF" &
     SYS_BUS_PID=$!
     i=0
-    while [[ "$i" -lt 40 ]]; do
-        [[ -S "$SYS_BUS_SOCK" ]] && break
+    while [ "$i" -lt 40 ]; do
+        [ -S "$SYS_BUS_SOCK" ] && break
         sleep 0.05
         i=$((i + 1))
     done
-    if [[ -S "$SYS_BUS_SOCK" ]]; then
+    if [ -S "$SYS_BUS_SOCK" ]; then
         ln -sf "$SYS_BUS_SOCK" /run/dbus/system_bus_socket 2>/dev/null || true
+        echo "[session] system dbus-daemon ready at $SYS_BUS_SOCK (pid=$SYS_BUS_PID)"
     fi
+fi
+
+if [ ! -S "$WAYLAND_DISPLAY" ]; then
+    echo "[session] ERROR: Wayland socket missing at $WAYLAND_DISPLAY" >&2
+    exit 10
 fi
 
 HELP_OUT="$(gnome-shell --help 2>&1 || true)"
-if printf '%s' "$HELP_OUT" | grep -q -- '--devkit'; then
-    if [[ -x /usr/libexec/mutter-devkit ]] || command -v mutter-devkit >/dev/null 2>&1; then
-        GS_ARGS=(--devkit --wayland)
-        if printf '%s' "$HELP_OUT" | grep -q -- '--no-x11'; then
-            GS_ARGS+=(--no-x11)
-        fi
-        if printf '%s' "$HELP_OUT" | grep -q -- '--wayland-display'; then
-            GS_ARGS+=(--wayland-display wayland-1)
-        fi
-        dbus-run-session -- /bin/bash -c '
-            PW_PID=""
-            WP_PID=""
-            cleanup_pw() {
-                [[ -n "$WP_PID" ]] && kill "$WP_PID" 2>/dev/null || true
-                [[ -n "$PW_PID" ]] && kill "$PW_PID" 2>/dev/null || true
-            }
-            trap cleanup_pw EXIT INT TERM
-            rm -f "$XDG_RUNTIME_DIR/pipewire-0" "$XDG_RUNTIME_DIR/pipewire-0.lock" \
-                  "$XDG_RUNTIME_DIR/pipewire-0-manager" "$XDG_RUNTIME_DIR/pipewire-0-manager.lock"
-            if command -v pipewire >/dev/null 2>&1; then
-                pipewire &
-                PW_PID=$!
-                j=0
-                while [[ "$j" -lt 40 ]]; do
-                    [[ -S "$XDG_RUNTIME_DIR/pipewire-0" ]] && break
-                    sleep 0.05
-                    j=$((j + 1))
-                done
-                if command -v wireplumber >/dev/null 2>&1; then
-                    wireplumber &
-                    WP_PID=$!
-                    sleep 0.1
-                fi
-            fi
-            GS_RC=0
-            gnome-shell "$@" || GS_RC=$?
-            exit "$GS_RC"
-        ' droidlinux-session "${GS_ARGS[@]}"
-        exit $?
+GS_MODE="direct"
+GS_ARGS=""
+if printf '%s' "$HELP_OUT" | grep -q -- '--headless' && \
+   { [ -x /usr/libexec/mutter-devkit ] || command -v mutter-devkit >/dev/null 2>&1; }; then
+    # Omit --virtual-monitor so mutter-devkit's RecordVirtual() becomes primary Meta-0 at (0,0).
+    GS_MODE="headless-devkit"
+    GS_ARGS="--headless"
+    if printf '%s' "$HELP_OUT" | grep -q -- '--no-x11'; then
+        GS_ARGS="$GS_ARGS --no-x11"
     fi
-    echo "ERROR: gnome-shell supports --devkit (GNOME 49+), but mutter-devkit is missing. Install mutter-dev-bin." >&2
-    if [[ -x /usr/local/bin/droidlinux-check-packages ]]; then
-        /usr/local/bin/droidlinux-check-packages --check-only >&2 || true
+    if printf '%s' "$HELP_OUT" | grep -q -- '--wayland-display'; then
+        GS_ARGS="$GS_ARGS --wayland-display wayland-1"
     fi
-    exit 12
+elif printf '%s' "$HELP_OUT" | grep -q -- '--devkit' && \
+     { [ -x /usr/libexec/mutter-devkit ] || command -v mutter-devkit >/dev/null 2>&1; }; then
+    GS_ARGS="--devkit --wayland"
+    if printf '%s' "$HELP_OUT" | grep -q -- '--no-x11'; then
+        GS_ARGS="$GS_ARGS --no-x11"
+    fi
+    if printf '%s' "$HELP_OUT" | grep -q -- '--wayland-display'; then
+        GS_ARGS="$GS_ARGS --wayland-display wayland-1"
+    fi
 elif printf '%s' "$HELP_OUT" | grep -q -- '--nested'; then
-    dbus-run-session -- gnome-shell --nested --wayland
-    exit $?
+    GS_ARGS="--nested --wayland"
+else
+    echo "[session] ERROR: Unsupported gnome-shell flags (install mutter-dev-bin for GNOME 49+/50)." >&2
+    exit 12
 fi
-echo "ERROR: Unsupported gnome-shell flags:" >&2
-printf '%s\n' "$HELP_OUT" >&2
-exit 12
+
+dbus-run-session -- /bin/bash -c '
+    PW_PID=""
+    WP_PID=""
+    GS_PID=""
+    MDK_PID=""
+    cleanup_session_children() {
+        [ -n "$MDK_PID" ] && kill "$MDK_PID" 2>/dev/null || true
+        [ -n "$GS_PID" ] && kill "$GS_PID" 2>/dev/null || true
+        [ -n "$WP_PID" ] && kill "$WP_PID" 2>/dev/null || true
+        [ -n "$PW_PID" ] && kill "$PW_PID" 2>/dev/null || true
+    }
+    trap cleanup_session_children EXIT INT TERM
+    MODE="$1"
+    shift
+    rm -f "$XDG_RUNTIME_DIR/pipewire-0" "$XDG_RUNTIME_DIR/pipewire-0.lock" \
+          "$XDG_RUNTIME_DIR/pipewire-0-manager" "$XDG_RUNTIME_DIR/pipewire-0-manager.lock"
+    if command -v pipewire >/dev/null 2>&1; then
+        pipewire &
+        PW_PID=$!
+        j=0
+        while [ "$j" -lt 40 ]; do
+            [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break
+            sleep 0.05
+            j=$((j + 1))
+        done
+        if command -v wireplumber >/dev/null 2>&1; then
+            wireplumber &
+            WP_PID=$!
+            sleep 0.1
+        fi
+    fi
+    if [ "$MODE" = "headless-devkit" ]; then
+        gnome-shell "$@" &
+        GS_PID=$!
+        READY=0
+        k=0
+        while [ "$k" -lt 40 ]; do
+            if ! kill -0 "$GS_PID" 2>/dev/null; then
+                GS_RC=0
+                wait "$GS_PID" || GS_RC=$?
+                echo "[session] ERROR: gnome-shell exited early (rc=$GS_RC)"
+                exit "$GS_RC"
+            fi
+            if command -v gdbus >/dev/null 2>&1; then
+                if gdbus call --session --dest org.gnome.Mutter.ScreenCast \
+                    --object-path /org/gnome/Mutter/ScreenCast \
+                    --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1 && \
+                   gdbus call --session --dest org.gnome.Mutter.RemoteDesktop \
+                    --object-path /org/gnome/Mutter/RemoteDesktop \
+                    --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
+                    READY=1
+                    break
+                fi
+            elif [ -S "$XDG_RUNTIME_DIR/wayland-1" ]; then
+                READY=1
+                break
+            fi
+            sleep 0.2
+            k=$((k + 1))
+        done
+        [ "$READY" -ne 1 ] && echo "[session] WARNING: ScreenCast/RemoteDesktop ping timed out"
+        MDK_BIN="/usr/libexec/mutter-devkit"
+        [ -x "$MDK_BIN" ] || MDK_BIN="$(command -v mutter-devkit || true)"
+        "$MDK_BIN" &
+        MDK_PID=$!
+        MDK_RC=0
+        wait "$MDK_PID" || MDK_RC=$?
+        if ! kill -0 "$GS_PID" 2>/dev/null; then
+            GS_RC=0
+            wait "$GS_PID" || GS_RC=$?
+            echo "[session] gnome-shell exited rc=$GS_RC"
+        fi
+        exit "$MDK_RC"
+    fi
+    GS_RC=0
+    gnome-shell "$@" || GS_RC=$?
+    exit "$GS_RC"
+' droidlinux-session "$GS_MODE" $GS_ARGS
 EOF
 chmod 0755 "$ROOTFS/usr/local/bin/droidlinux-gnome-session"
+ln -sf /usr/local/bin/droidlinux-gnome-session "$ROOTFS/usr/local/bin/droidlinux-session"
 
-# 11. Remind user to run the package checker inside DroidLinux (as virtual root).
+# 11. Write DroidLinux OS boot manifest so the Android host requires zero Ubuntu hardcoding.
+mkdir -p "$ROOTFS/etc/droidlinux"
+cat > "$ROOTFS/etc/droidlinux/boot.conf" <<'EOF'
+NAME=Ubuntu 26.04.1 LTS
+INIT=/bin/bash /usr/local/bin/droidlinux-session
+USER=ubuntu
+UID=1000
+GID=1000
+HOME=/home/ubuntu
+ROOT=0
+EOF
+
+# 12. Remind user to run the package checker inside DroidLinux (as virtual root).
 cat <<'EOF'
 ==> Rootfs preparation complete.
 Recommended next step inside DroidLinux (as virtual root):
