@@ -11,6 +11,7 @@ members = [
     "crates/shim-core",
     "crates/fakeroot-shm",
     "crates/logind-shim",
+    "crates/gdm-shim",
     "crates/wayland-bridge",
     "crates/android-jni",
     "crates/gpu-host",
