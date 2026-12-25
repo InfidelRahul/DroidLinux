@@ -263,7 +263,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             btnPrimary.setText(R.string.btn_start_desktop)
             val boot = rootfs.resolveBootConfig()
             val mode = if (seamlessMode) " · seamless" else ""
-            statusText.text = "${boot.name} · ${rootfs.activeProfileName()}$mode"
+            statusText.text = "${boot.name} · direct RW$mode"
         } else {
             btnPrimary.setText(R.string.btn_import_rootfs)
             statusText.setText(R.string.status_no_rootfs)
