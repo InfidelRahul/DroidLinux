@@ -250,7 +250,6 @@ export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/android-bridge/system_bus_socket"
 export LIBGL_ALWAYS_SOFTWARE=1
 export GSK_RENDERER=cairo
 $dummyModeLine
-export G_MESSAGES_DEBUG="libmutter,St,gnome-shell,mdk"
 unset DISPLAY SESSION_MANAGER
 
 echo "[session] shell started"
@@ -317,17 +316,6 @@ fi
 if [ -f /etc/os-release ]; then
     grep -E '^(PRETTY_NAME|VERSION)=' /etc/os-release || true
 fi
-
-echo "[session] asset_diag:"
-ls -la /usr/lib/aarch64-linux-gnu/gdk-pixbuf-2.0/*/loaders.cache /usr/lib/aarch64-linux-gnu/gdk-pixbuf-2.0/*/loaders /usr/share/mime/mime.cache /usr/share/glycin-loaders/2+/conf.d 2>&1 || true
-echo "[session] loaders.cache:"
-cat /usr/lib/aarch64-linux-gnu/gdk-pixbuf-2.0/*/loaders.cache 2>&1 || true
-echo "[session] glycin-svg.conf:"
-cat /usr/share/glycin-loaders/2+/conf.d/glycin-svg.conf 2>&1 || true
-echo "[session] adwaita_actions:"
-ls /usr/share/icons/Adwaita/symbolic/actions 2>&1 | head -n 8 || true
-command -v bwrap gdk-pixbuf-query-loaders update-mime-database gdb 2>&1 || true
-dpkg-query -W librsvg2-common libgdk-pixbuf2.0-bin libgdk-pixbuf-2.0-0 shared-mime-info adwaita-icon-theme yaru-theme-icon glycin-loaders libglycin-2-0 2>&1 || true
 
 if command -v gsettings >/dev/null 2>&1; then
     if gsettings list-schemas 2>/dev/null | grep -qx 'org.gnome.shell'; then
@@ -462,191 +450,16 @@ if command -v gnome-shell >/dev/null 2>&1; then
                     if [ "${'$'}READY" -eq 1 ]; then
                         echo "[session] gnome-shell headless ready; starting mutter-devkit viewer"
                     else
-                        echo "[session] WARNING: ScreenCast/RemoteDesktop ping timed out"
-                    fi
-                    RD_OUT=""
-                    SC_OUT=""
-                    if command -v gdbus >/dev/null 2>&1; then
-                        echo "[session] probe RemoteDesktop.GetAll (before mdk):"
-                        RD_OUT="$(gdbus call --session --timeout 3 \
-                            --dest org.gnome.Mutter.RemoteDesktop \
-                            --object-path /org/gnome/Mutter/RemoteDesktop \
-                            --method org.freedesktop.DBus.Properties.GetAll org.gnome.Mutter.RemoteDesktop 2>&1 || true)"
-                        echo "[session] RemoteDesktop.GetAll -> ${'$'}RD_OUT"
-                        echo "[session] probe ScreenCast.GetAll (before mdk):"
-                        SC_OUT="$(gdbus call --session --timeout 3 \
-                            --dest org.gnome.Mutter.ScreenCast \
-                            --object-path /org/gnome/Mutter/ScreenCast \
-                            --method org.freedesktop.DBus.Properties.GetAll org.gnome.Mutter.ScreenCast 2>&1 || true)"
-                        echo "[session] ScreenCast.GetAll -> ${'$'}SC_OUT"
-                        DL_TRIG=0
-                        [ "${'$'}READY" -ne 1 ] && DL_TRIG=1
-                        case "${'$'}RD_OUT ${'$'}SC_OUT" in
-                            *Timeout*|*ServiceUnknown*|*Error:*) DL_TRIG=1 ;;
-                        esac
-                        if [ "${'$'}DL_TRIG" -eq 1 ]; then
-                            echo "[session] DL_ENTER ready=${'$'}READY gs_pid=${'$'}GS_PID"
-                            SC_LINE=""
-                            IFS= read -r SC_LINE < "/proc/${'$'}GS_PID/syscall" 2>/dev/null || true
-                            [ -z "${'$'}SC_LINE" ] && SC_LINE=unreadable
-                            WCHAN=""
-                            IFS= read -r WCHAN < "/proc/${'$'}GS_PID/wchan" 2>/dev/null || true
-                            [ -z "${'$'}WCHAN" ] && WCHAN=unreadable
-                            echo "[session] DEADLOCK gs_pid=${'$'}GS_PID ready=${'$'}READY wchan=${'$'}WCHAN syscall=${'$'}SC_LINE"
-                            set -- ${'$'}SC_LINE
-                            NR="${'$'}{1:-}"
-                            ARG0="${'$'}{2:-}"
-                            PC="${'$'}{9:-}"
-                            echo "[session] DL_STEP=procs"
-                            for p in /proc/[0-9]*; do
-                                [ -r "${'$'}p/status" ] || continue
-                                pcomm=""
-                                IFS= read -r pcomm < "${'$'}p/comm" 2>/dev/null || true
-                                [ -z "${'$'}pcomm" ] && pcomm="?"
-                                pppid=""
-                                while IFS= read -r sline; do
-                                    case "${'$'}sline" in
-                                        PPid:*) pppid="${'$'}sline"; break ;;
-                                    esac
-                                done < "${'$'}p/status" 2>/dev/null || true
-                                pwch=""
-                                IFS= read -r pwch < "${'$'}p/wchan" 2>/dev/null || true
-                                [ -z "${'$'}pwch" ] && pwch="?"
-                                psysc=""
-                                IFS= read -r psysc < "${'$'}p/syscall" 2>/dev/null || true
-                                [ -z "${'$'}psysc" ] && psysc="?"
-                                pcmd=""
-                                if [ -r "${'$'}p/cmdline" ]; then
-                                    while IFS= read -r -d "" arg; do
-                                        pcmd="${'$'}{pcmd}${'$'}{arg} "
-                                    done < "${'$'}p/cmdline" 2>/dev/null || true
-                                fi
-                                echo "[session]   proc pid=${'$'}{p#/proc/} ${'$'}pppid comm=${'$'}pcomm wchan=${'$'}pwch syscall=${'$'}psysc cmd=${'$'}pcmd"
-                            done
-                            echo "[session] DL_STEP=gs_pc_map pc=${'$'}PC"
-                            if [ -n "${'$'}PC" ] && [ -r "/proc/${'$'}GS_PID/maps" ]; then
-                                case "${'$'}PC" in
-                                    0x*)
-                                        while IFS= read -r mline; do
-                                            mrange="${'$'}{mline%% *}"
-                                            case "${'$'}mrange" in
-                                                *[!0-9a-fA-F-]*|"") continue ;;
-                                                *-*) ;;
-                                                *) continue ;;
-                                            esac
-                                            mstart="0x${'$'}{mrange%%-*}"
-                                            mend="0x${'$'}{mrange##*-}"
-                                            if [ ${'$'}((PC)) -ge ${'$'}((mstart)) ] && [ ${'$'}((PC)) -lt ${'$'}((mend)) ]; then
-                                                moff=${'$'}((PC - mstart))
-                                                printf "[session] GS_PC_MAP: %s (off=0x%x)\n" "${'$'}mline" "${'$'}moff"
-                                            fi
-                                        done < "/proc/${'$'}GS_PID/maps"
-                                        ;;
-                                esac
-                            fi
-                            echo "[session] DL_STEP=gs_threads"
-                            for t in "/proc/${'$'}GS_PID/task/"*; do
-                                [ -d "${'$'}t" ] || continue
-                                tcomm=""
-                                IFS= read -r tcomm < "${'$'}t/comm" 2>/dev/null || true
-                                [ -z "${'$'}tcomm" ] && tcomm="?"
-                                twch=""
-                                IFS= read -r twch < "${'$'}t/wchan" 2>/dev/null || true
-                                [ -z "${'$'}twch" ] && twch="?"
-                                tsysc=""
-                                IFS= read -r tsysc < "${'$'}t/syscall" 2>/dev/null || true
-                                [ -z "${'$'}tsysc" ] && tsysc="?"
-                                echo "[session]   tid=${'$'}{t##*/} comm=${'$'}tcomm wchan=${'$'}twch syscall=${'$'}tsysc"
-                            done
-                            echo "[session] DL_STEP=blocked_fd"
-                            FD_TARGET=""
-                            if { [ "${'$'}NR" = "63" ] || [ "${'$'}NR" = "207" ] || [ "${'$'}NR" = "212" ]; } && [ -n "${'$'}ARG0" ]; then
-                                FD_DEC=${'$'}((ARG0))
-                                FD_TARGET="$(readlink "/proc/${'$'}GS_PID/fd/${'$'}FD_DEC" 2>/dev/null || echo unreadable)"
-                                echo "[session] BLOCKED_FD nr=${'$'}NR fd=${'$'}FD_DEC (${'$'}ARG0) target=${'$'}FD_TARGET"
-                            fi
-                            echo "[session] DL_STEP=gs_fds"
-                            NL="
-"
-                            if [ -d "/proc/${'$'}GS_PID/fd" ]; then
-                                FD_LIST="$(ls -l "/proc/${'$'}GS_PID/fd" 2>/dev/null || true)"
-                                OLD_IFS="${'$'}IFS"
-                                IFS="${'$'}NL"
-                                for fline in ${'$'}FD_LIST; do
-                                    case "${'$'}fline" in
-                                        *pipe:*|*eventfd*|*socket:*)
-                                            echo "[session]   ${'$'}fline"
-                                            ;;
-                                    esac
-                                done
-                                IFS="${'$'}OLD_IFS"
-                            fi
-                            case "${'$'}FD_TARGET" in
-                                pipe:*|socket:*)
-                                    echo "[session] DL_STEP=holders target=${'$'}FD_TARGET"
-                                    for p in /proc/[0-9]*; do
-                                        [ -d "${'$'}p/fd" ] || continue
-                                        pcomm=""
-                                        IFS= read -r pcomm < "${'$'}p/comm" 2>/dev/null || true
-                                        [ -z "${'$'}pcomm" ] && pcomm="?"
-                                        FD_LIST="$(ls -l "${'$'}p/fd" 2>/dev/null || true)"
-                                        OLD_IFS="${'$'}IFS"
-                                        IFS="${'$'}NL"
-                                        for fline in ${'$'}FD_LIST; do
-                                            case "${'$'}fline" in
-                                                *"${'$'}FD_TARGET"*)
-                                                    echo "[session]   holder pid=${'$'}{p#/proc/} comm=${'$'}pcomm ${'$'}fline"
-                                                    ;;
-                                            esac
-                                        done
-                                        IFS="${'$'}OLD_IFS"
-                                    done
-                                    ;;
-                            esac
-                            echo "[session] DL_DONE exiting 99"
-                            exit 99
-                        else
-                            echo "[session] DL_SKIPPED ready=${'$'}READY"
-                        fi
+                        echo "[session] WARNING: ScreenCast/RemoteDesktop ping timed out; launching mutter-devkit anyway"
                     fi
                     MDK_BIN="/usr/libexec/mutter-devkit"
                     [ -x "${'$'}MDK_BIN" ] || MDK_BIN="$(command -v mutter-devkit || true)"
-                    echo "[session] mutter-devkit --help:"
-                    "${'$'}MDK_BIN" --help 2>&1 || true
-                    echo "[session] starting mutter-devkit"
                     "${'$'}MDK_BIN" &
                     MDK_PID=${'$'}!
-                    (
-                        sleep 2
-                        if kill -0 "${'$'}GS_PID" 2>/dev/null; then
-                            echo "[session] gs_health(+2s): alive pid=${'$'}GS_PID stat=$(cat "/proc/${'$'}GS_PID/stat" 2>/dev/null || echo unknown)"
-                        else
-                            echo "[session] gs_health(+2s): EXITED pid=${'$'}GS_PID"
-                        fi
-                        if command -v gdbus >/dev/null 2>&1; then
-                            echo "[session] gs_ping(+2s) ScreenCast:"
-                            gdbus call --session --timeout 3 \
-                                --dest org.gnome.Mutter.ScreenCast \
-                                --object-path /org/gnome/Mutter/ScreenCast \
-                                --method org.freedesktop.DBus.Peer.Ping 2>&1 || true
-                            echo "[session] gs_ping(+2s) RemoteDesktop:"
-                            gdbus call --session --timeout 3 \
-                                --dest org.gnome.Mutter.RemoteDesktop \
-                                --object-path /org/gnome/Mutter/RemoteDesktop \
-                                --method org.freedesktop.DBus.Peer.Ping 2>&1 || true
-                            echo "[session] gs_ping(+2s) Shell:"
-                            gdbus call --session --timeout 3 \
-                                --dest org.gnome.Shell \
-                                --object-path /org/gnome/Shell \
-                                --method org.freedesktop.DBus.Peer.Ping 2>&1 || true
-                        fi
-                    ) &
                     MDK_RC=0
                     wait "${'$'}MDK_PID" || MDK_RC=${'$'}?
                     echo "[session] mutter-devkit exited rc=${'$'}MDK_RC"
-                    if kill -0 "${'$'}GS_PID" 2>/dev/null; then
-                        echo "[session] gnome-shell still alive pid=${'$'}GS_PID after mdk exit"
-                    else
+                    if ! kill -0 "${'$'}GS_PID" 2>/dev/null; then
                         GS_RC=0
                         wait "${'$'}GS_PID" || GS_RC=${'$'}?
                         echo "[session] gnome-shell exited rc=${'$'}GS_RC"
