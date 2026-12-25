@@ -334,7 +334,19 @@ if command -v gnome-shell >/dev/null 2>&1; then
     echo "[session] $(gnome-shell --version 2>&1 || echo 'gnome-shell version unknown')"
     HELP_OUT="$(gnome-shell --help 2>&1 || true)"
     GS_ARGS=""
-    if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--devkit'; then
+    if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--headless' && \
+       printf '%s' "${'$'}HELP_OUT" | grep -q -- '--virtual-monitor' && \
+       { [ -x /usr/libexec/mutter-devkit ] || command -v mutter-devkit >/dev/null 2>&1; }; then
+        GS_MODE="headless-devkit"
+        GS_ARGS="--headless --virtual-monitor ${'$'}MUTTER_DEBUG_DUMMY_MODE_SPECS"
+        if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--no-x11'; then
+            GS_ARGS="${'$'}GS_ARGS --no-x11"
+        fi
+        if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--wayland-display'; then
+            GS_ARGS="${'$'}GS_ARGS --wayland-display wayland-1"
+        fi
+    elif printf '%s' "${'$'}HELP_OUT" | grep -q -- '--devkit'; then
+        GS_MODE="direct"
         if [ -x /usr/libexec/mutter-devkit ] || command -v mutter-devkit >/dev/null 2>&1; then
             GS_ARGS="--devkit --wayland"
             if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--no-x11'; then
@@ -355,20 +367,27 @@ if command -v gnome-shell >/dev/null 2>&1; then
             fi
         fi
     elif printf '%s' "${'$'}HELP_OUT" | grep -q -- '--nested'; then
+        GS_MODE="direct"
         GS_ARGS="--nested --wayland"
     fi
 
     if [ -n "${'$'}GS_ARGS" ]; then
-        echo "[session] Launching gnome-shell ${'$'}GS_ARGS"
+        echo "[session] Launching gnome-shell (${'$'}{GS_MODE:-direct}) ${'$'}GS_ARGS"
         if command -v dbus-run-session >/dev/null 2>&1; then
             dbus-run-session -- /bin/bash -c '
                 PW_PID=""
                 WP_PID=""
-                cleanup_pw() {
+                GS_PID=""
+                MDK_PID=""
+                cleanup_session_children() {
+                    if [ -n "${'$'}MDK_PID" ]; then kill "${'$'}MDK_PID" 2>/dev/null || true; fi
+                    if [ -n "${'$'}GS_PID" ]; then kill "${'$'}GS_PID" 2>/dev/null || true; fi
                     if [ -n "${'$'}WP_PID" ]; then kill "${'$'}WP_PID" 2>/dev/null || true; fi
                     if [ -n "${'$'}PW_PID" ]; then kill "${'$'}PW_PID" 2>/dev/null || true; fi
                 }
-                trap cleanup_pw EXIT INT TERM
+                trap cleanup_session_children EXIT INT TERM
+                MODE="${'$'}1"
+                shift
                 rm -f "${'$'}XDG_RUNTIME_DIR/pipewire-0" "${'$'}XDG_RUNTIME_DIR/pipewire-0.lock" \
                       "${'$'}XDG_RUNTIME_DIR/pipewire-0-manager" "${'$'}XDG_RUNTIME_DIR/pipewire-0-manager.lock"
                 if command -v pipewire >/dev/null 2>&1; then
@@ -394,10 +413,55 @@ if command -v gnome-shell >/dev/null 2>&1; then
                 else
                     echo "[session] WARNING: pipewire binary missing"
                 fi
+                if [ "${'$'}MODE" = "headless-devkit" ]; then
+                    gnome-shell "${'$'}@" &
+                    GS_PID=${'$'}!
+                    echo "[session] waiting for gnome-shell D-Bus ScreenCast/RemoteDesktop (pid=${'$'}GS_PID)"
+                    READY=0
+                    k=0
+                    while [ "${'$'}k" -lt 100 ]; do
+                        if ! kill -0 "${'$'}GS_PID" 2>/dev/null; then
+                            wait "${'$'}GS_PID" || GS_RC=${'$'}?
+                            echo "[session] ERROR: gnome-shell exited early (rc=${'$'}{GS_RC:-0})"
+                            exit "${'$'}{GS_RC:-1}"
+                        fi
+                        if command -v gdbus >/dev/null 2>&1; then
+                            if gdbus call --session --dest org.gnome.Mutter.ScreenCast \
+                                --object-path /org/gnome/Mutter/ScreenCast \
+                                --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1 && \
+                               gdbus call --session --dest org.gnome.Mutter.RemoteDesktop \
+                                --object-path /org/gnome/Mutter/RemoteDesktop \
+                                --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
+                                READY=1
+                                break
+                            fi
+                        elif [ -S "${'$'}XDG_RUNTIME_DIR/wayland-1" ]; then
+                            READY=1
+                            break
+                        fi
+                        sleep 0.2
+                        k=${'$'}((k + 1))
+                    done
+                    if [ "${'$'}READY" -eq 1 ]; then
+                        echo "[session] gnome-shell headless ready; starting mutter-devkit viewer"
+                    else
+                        echo "[session] WARNING: ScreenCast/RemoteDesktop ping timed out; launching mutter-devkit anyway"
+                    fi
+                    MDK_BIN="/usr/libexec/mutter-devkit"
+                    [ -x "${'$'}MDK_BIN" ] || MDK_BIN="$(command -v mutter-devkit || true)"
+                    echo "[session] mutter-devkit --help:"
+                    "${'$'}MDK_BIN" --help 2>&1 || true
+                    "${'$'}MDK_BIN" &
+                    MDK_PID=${'$'}!
+                    MDK_RC=0
+                    wait "${'$'}MDK_PID" || MDK_RC=${'$'}?
+                    echo "[session] mutter-devkit exited rc=${'$'}MDK_RC"
+                    exit "${'$'}MDK_RC"
+                fi
                 GS_RC=0
                 gnome-shell "${'$'}@" || GS_RC=${'$'}?
                 exit "${'$'}GS_RC"
-            ' droidlinux-session ${'$'}GS_ARGS
+            ' droidlinux-session "${'$'}{GS_MODE:-direct}" ${'$'}GS_ARGS
         else
             echo "[session] WARNING: dbus-run-session missing; starting gnome-shell directly"
             gnome-shell ${'$'}GS_ARGS
