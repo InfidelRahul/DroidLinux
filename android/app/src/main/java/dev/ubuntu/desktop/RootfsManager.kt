@@ -419,7 +419,7 @@ if command -v gnome-shell >/dev/null 2>&1; then
                     echo "[session] waiting for gnome-shell D-Bus ScreenCast/RemoteDesktop (pid=${'$'}GS_PID)"
                     READY=0
                     k=0
-                    while [ "${'$'}k" -lt 100 ]; do
+                    while [ "${'$'}k" -lt 40 ]; do
                         if ! kill -0 "${'$'}GS_PID" 2>/dev/null; then
                             wait "${'$'}GS_PID" || GS_RC=${'$'}?
                             echo "[session] ERROR: gnome-shell exited early (rc=${'$'}{GS_RC:-0})"
@@ -445,12 +445,10 @@ if command -v gnome-shell >/dev/null 2>&1; then
                     if [ "${'$'}READY" -eq 1 ]; then
                         echo "[session] gnome-shell headless ready; starting mutter-devkit viewer"
                     else
-                        echo "[session] WARNING: ScreenCast/RemoteDesktop ping timed out; launching mutter-devkit anyway"
+                        echo "[session] WARNING: ScreenCast/RemoteDesktop ping timed out"
                     fi
-                    MDK_BIN="/usr/libexec/mutter-devkit"
-                    [ -x "${'$'}MDK_BIN" ] || MDK_BIN="$(command -v mutter-devkit || true)"
-                    echo "[session] mutter-devkit --help:"
-                    "${'$'}MDK_BIN" --help 2>&1 || true
+                    RD_OUT=""
+                    SC_OUT=""
                     if command -v gdbus >/dev/null 2>&1; then
                         echo "[session] probe RemoteDesktop.GetAll (before mdk):"
                         RD_OUT="$(gdbus call --session --timeout 3 \
@@ -464,18 +462,18 @@ if command -v gnome-shell >/dev/null 2>&1; then
                             --object-path /org/gnome/Mutter/ScreenCast \
                             --method org.freedesktop.DBus.Properties.GetAll org.gnome.Mutter.ScreenCast 2>&1 || true)"
                         echo "[session] ScreenCast.GetAll -> ${'$'}SC_OUT"
-                        if echo "${'$'}RD_OUT ${'$'}SC_OUT" | grep -q "Timeout"; then
+                        if [ "${'$'}READY" -ne 1 ] || echo "${'$'}RD_OUT ${'$'}SC_OUT" | grep -qE "Timeout|ServiceUnknown|Error:"; then
                             SC_LINE="$(cat "/proc/${'$'}GS_PID/syscall" 2>/dev/null || echo unreadable)"
                             WCHAN="$(cat "/proc/${'$'}GS_PID/wchan" 2>/dev/null || echo unreadable)"
-                            echo "[session] DEADLOCK gs_pid=${'$'}GS_PID wchan=${'$'}WCHAN syscall=${'$'}SC_LINE"
+                            echo "[session] DEADLOCK gs_pid=${'$'}GS_PID ready=${'$'}READY wchan=${'$'}WCHAN syscall=${'$'}SC_LINE"
                             set -- ${'$'}SC_LINE
                             NR="${'$'}{1:-}"
                             ARG0="${'$'}{2:-}"
                             PC="${'$'}{9:-}"
-                            if [ "${'$'}NR" = "63" ] && [ -n "${'$'}ARG0" ]; then
+                            if { [ "${'$'}NR" = "63" ] || [ "${'$'}NR" = "207" ] || [ "${'$'}NR" = "212" ]; } && [ -n "${'$'}ARG0" ]; then
                                 FD_DEC=${'$'}((ARG0))
                                 FD_TARGET="$(readlink "/proc/${'$'}GS_PID/fd/${'$'}FD_DEC" 2>/dev/null || echo unreadable)"
-                                echo "[session] BLOCKED_FD fd=${'$'}FD_DEC (${'$'}ARG0) target=${'$'}FD_TARGET"
+                                echo "[session] BLOCKED_FD nr=${'$'}NR fd=${'$'}FD_DEC (${'$'}ARG0) target=${'$'}FD_TARGET"
                                 case "${'$'}FD_TARGET" in
                                     pipe:*|socket:*)
                                         echo "[session] HOLDERS of ${'$'}FD_TARGET:"
@@ -487,13 +485,36 @@ if command -v gnome-shell >/dev/null 2>&1; then
                                                 if [ "${'$'}ft" = "${'$'}FD_TARGET" ]; then
                                                     fdnum="${'$'}{f##*/}"
                                                     fflags="$(grep "^flags:" "${'$'}p/fdinfo/${'$'}fdnum" 2>/dev/null || true)"
-                                                    echo "[session]   pid=${'$'}{p#/proc/} comm=${'$'}pcomm fd=${'$'}fdnum ${'$'}fflags -> ${'$'}ft"
+                                                    pcmd=""
+                                                    if [ -r "${'$'}p/cmdline" ]; then
+                                                        while IFS= read -r -d "" arg; do
+                                                            pcmd="${'$'}{pcmd}${'$'}{arg} "
+                                                        done < "${'$'}p/cmdline" 2>/dev/null || true
+                                                    fi
+                                                    echo "[session]   pid=${'$'}{p#/proc/} comm=${'$'}pcomm fd=${'$'}fdnum ${'$'}fflags -> ${'$'}ft cmd=${'$'}pcmd"
                                                 fi
                                             done
                                         done
                                         ;;
                                 esac
                             fi
+                            echo "[session] GS_CHILDREN (ppid=${'$'}GS_PID):"
+                            for p in /proc/[0-9]*; do
+                                [ -r "${'$'}p/status" ] || continue
+                                pppid="$(grep "^PPid:" "${'$'}p/status" 2>/dev/null || true)"
+                                if [ "${'$'}pppid" = "PPid:	${'$'}GS_PID" ]; then
+                                    pcomm="$(cat "${'$'}p/comm" 2>/dev/null || echo ?)"
+                                    pwch="$(cat "${'$'}p/wchan" 2>/dev/null || echo ?)"
+                                    psysc="$(cat "${'$'}p/syscall" 2>/dev/null || echo ?)"
+                                    pcmd=""
+                                    if [ -r "${'$'}p/cmdline" ]; then
+                                        while IFS= read -r -d "" arg; do
+                                            pcmd="${'$'}{pcmd}${'$'}{arg} "
+                                        done < "${'$'}p/cmdline" 2>/dev/null || true
+                                    fi
+                                    echo "[session]   child=${'$'}{p#/proc/} comm=${'$'}pcomm wchan=${'$'}pwch syscall=${'$'}psysc cmd=${'$'}pcmd"
+                                fi
+                            done
                             echo "[session] GS_FDS (pipes/eventfd/sockets):"
                             for f in "/proc/${'$'}GS_PID/fd/"*; do
                                 ft="$(readlink "${'$'}f" 2>/dev/null || true)"
@@ -537,6 +558,10 @@ if command -v gnome-shell >/dev/null 2>&1; then
                             exit 99
                         fi
                     fi
+                    MDK_BIN="/usr/libexec/mutter-devkit"
+                    [ -x "${'$'}MDK_BIN" ] || MDK_BIN="$(command -v mutter-devkit || true)"
+                    echo "[session] mutter-devkit --help:"
+                    "${'$'}MDK_BIN" --help 2>&1 || true
                     echo "[session] starting mutter-devkit with G_DBUS_DEBUG=call"
                     G_DBUS_DEBUG=call "${'$'}MDK_BIN" &
                     MDK_PID=${'$'}!
