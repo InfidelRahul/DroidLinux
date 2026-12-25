@@ -8,7 +8,7 @@
 mod dbus_wire;
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -18,7 +18,7 @@ use std::thread;
 use std::time::Duration;
 
 use dbus_wire::{
-    read_message, sasl_client_auth, sasl_server_auth, send_message, DBusMessage, Reader, Writer,
+    read_message, sasl_client_auth, send_message, DBusMessage, Reader, Writer,
     MSG_ERROR, MSG_METHOD_CALL, MSG_METHOD_RETURN, MSG_SIGNAL,
 };
 
@@ -441,15 +441,45 @@ impl PeerState {
         }
     }
 
+    fn resolve_greetd_socket(cfg: &Config) -> String {
+        if Path::new(&cfg.greetd_socket).exists() {
+            return cfg.greetd_socket.clone();
+        }
+        if let Some(root) = &cfg.rootfs_dir {
+            let run_dir = Path::new(root).join("run");
+            if let Ok(entries) = fs::read_dir(&run_dir) {
+                let mut best: Option<(std::time::SystemTime, String)> = None;
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("greetd-") && name.ends_with(".sock") {
+                        let path = entry.path();
+                        let mtime = fs::symlink_metadata(&path)
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        let pstr = path.to_string_lossy().into_owned();
+                        if best.as_ref().map(|(t, _)| mtime >= *t).unwrap_or(true) {
+                            best = Some((mtime, pstr));
+                        }
+                    }
+                }
+                if let Some((_, p)) = best {
+                    return p;
+                }
+            }
+        }
+        cfg.greetd_socket.clone()
+    }
+
     fn begin_for_user(&mut self, stream: &mut UnixStream, shared: &Shared, service: &str, username: &str) {
         self.close_greetd(true);
         self.active_service = service.into();
         self.selected_user = username.into();
         eprintln!("gdm-shim: begin_for_user service={service} user={username}");
-        let mut s = match UnixStream::connect(&shared.cfg.greetd_socket) {
+        let sock_path = Self::resolve_greetd_socket(&shared.cfg);
+        let mut s = match UnixStream::connect(&sock_path) {
             Ok(sock) => sock,
             Err(e) => {
-                eprintln!("gdm-shim: connect {} failed: {e}", shared.cfg.greetd_socket);
+                eprintln!("gdm-shim: connect {sock_path} failed: {e}");
                 Self::emit_ss(stream, shared, IFACE_VERIFIER, "ServiceUnavailable", service, &e.to_string());
                 return;
             }
@@ -470,8 +500,40 @@ impl PeerState {
     }
 }
 
+/// GDBus peer-to-peer SASL server handshake: bare `AUTH` probes supported mechanisms
+/// (`REJECTED EXTERNAL ANONYMOUS`), followed by `AUTH EXTERNAL ...` or `AUTH ANONYMOUS ...`.
+fn sasl_peer_auth(stream: &mut UnixStream) -> io::Result<()> {
+    let mut nul = [0u8; 1];
+    stream.read_exact(&mut nul)?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "auth closed"));
+        }
+        let trimmed = line.trim();
+        if trimmed == "AUTH" {
+            stream.write_all(b"REJECTED EXTERNAL ANONYMOUS\r\n")?;
+            stream.flush()?;
+        } else if trimmed.starts_with("AUTH EXTERNAL") || trimmed.starts_with("AUTH ANONYMOUS") {
+            stream.write_all(b"OK 64726f69646c696e757867646d736869\r\n")?;
+            stream.flush()?;
+        } else if trimmed == "NEGOTIATE_UNIX_FD" {
+            stream.write_all(b"ERROR\r\n")?;
+            stream.flush()?;
+        } else if trimmed == "BEGIN" {
+            return Ok(());
+        } else {
+            stream.write_all(b"REJECTED EXTERNAL ANONYMOUS\r\n")?;
+            stream.flush()?;
+        }
+    }
+}
+
 fn handle_peer_connection(mut stream: UnixStream, shared: Arc<Shared>) {
-    if let Err(e) = sasl_server_auth(&mut stream) {
+    if let Err(e) = sasl_peer_auth(&mut stream) {
         eprintln!("gdm-shim: peer SASL auth failed: {e}");
         return;
     }
