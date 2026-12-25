@@ -196,14 +196,17 @@ class DesktopService : Service() {
         executor.execute {
             val boot = rootfs.resolveBootConfig()
             activeOsName = boot.name
-            rootfs.ensureRuntimeDirs(boot.uid)
+            rootfs.ensureRuntimeDirs(if (boot.runAsRoot && !seamless) 0 else boot.uid)
             // Mirror tmpfs /run/user/<uid> semantics on fresh boot so stale lock/flag files
-            // (e.g. gnome-shell-disable-extensions or old sockets) do not persist across sessions.
-            File(rootfs.runDir, "user-${boot.uid}").listFiles()?.forEach { it.deleteRecursively() }
+            // (e.g. gnome-shell-disable-extensions or old sockets) do not persist across sessions
+            // for any guest user (greeter or logged-in account).
+            rootfs.runDir.listFiles { f -> f.isDirectory && f.name.startsWith("user-") }
+                ?.forEach { it.listFiles()?.forEach { child -> child.deleteRecursively() } }
             rootfs.sessionLogFile.writeText("")
             File(rootfs.runDir, "session-raw.log").writeText("")
-            appendLog("[service] Booting ${boot.name} (${width}x${height} @ ${refreshHz}Hz, user=${boot.user}:${boot.uid}, seamless=$seamless)")
-            rootfs.applyMinimalGuestPrep(boot.uid, boot.home)
+            val bootMode = if (boot.runAsRoot && !seamless) "os-managed" else "user=${boot.user}:${boot.uid}"
+            appendLog("[service] Booting ${boot.name} (${width}x${height} @ ${refreshHz}Hz, $bootMode, seamless=$seamless)")
+            rootfs.applyMinimalGuestPrep(if (boot.runAsRoot && !seamless) 0 else boot.uid, if (boot.runAsRoot && !seamless) "" else boot.home)
 
             val nativeDir = File(applicationInfo.nativeLibraryDir)
             val runDir = rootfs.runDir.absolutePath
@@ -240,14 +243,21 @@ class DesktopService : Service() {
                 boot.initCmd
             }
 
+            val osManaged = boot.runAsRoot && !seamless
+            val launchUid = if (osManaged) 0 else boot.uid
+            val launchGid = if (osManaged) 0 else boot.gid
+            val launchUser = if (osManaged) "root" else boot.user
+
             if (shimBin.exists() && rootfs.isRootfsReady()) {
                 val cmd = buildList {
                     add(shimBin.absolutePath)
                     if (boot.runAsRoot) add("--root")
-                    add("--uid"); add(boot.uid.toString())
-                    add("--gid"); add(boot.gid.toString())
-                    add("--user"); add(boot.user)
-                    add("--home"); add(boot.home)
+                    if (!osManaged) {
+                        add("--uid"); add(boot.uid.toString())
+                        add("--gid"); add(boot.gid.toString())
+                        add("--user"); add(boot.user)
+                        add("--home"); add(boot.home)
+                    }
                     add("--shell"); add(boot.shell)
                     boot.extraEnv.forEach { kv ->
                         add("--env"); add(kv)
@@ -263,7 +273,7 @@ class DesktopService : Service() {
                     addAll(guestCmd)
                 }
                 appendLog("[service] Spawning guest: ${guestCmd.joinToString(" ")}")
-                spawn("linuxshim", cmd, boot.uid, boot.gid, trackExit = true)
+                spawn("linuxshim", cmd, launchUid, launchGid, trackExit = true)
             } else {
                 appendLog("[service] ERROR: missing liblinuxshim.so (${shimBin.exists()}) or rootfs (${rootfs.isRootfsReady()})")
             }
@@ -277,19 +287,19 @@ class DesktopService : Service() {
                         if (systemBusSock.exists()) {
                             runCatching { Thread.sleep(100) }
                             if (!running) return@Thread
-                            appendLog("[service] Attaching logind-shim (user=${boot.user}, uid=${boot.uid})")
+                            appendLog("[service] Attaching logind-shim (auth_uid=$launchUid, mode=${if (osManaged) "dynamic" else "static"})")
                             spawn(
                                 "logind-shim",
-                                listOf(
-                                    logindBin.absolutePath,
-                                    "--bus-socket", systemBusSock.absolutePath,
-                                    "--uid", boot.uid.toString(),
-                                    "--auth-uid", boot.uid.toString(),
-                                    "--user", boot.user,
-                                    "--shutdown-file", powerMarker.absolutePath,
-                                ),
-                                boot.uid,
-                                boot.gid,
+                                buildList {
+                                    add(logindBin.absolutePath)
+                                    add("--bus-socket"); add(systemBusSock.absolutePath)
+                                    add("--uid"); add(launchUid.toString())
+                                    add("--auth-uid"); add(launchUid.toString())
+                                    add("--user"); add(launchUser)
+                                    add("--shutdown-file"); add(powerMarker.absolutePath)
+                                },
+                                launchUid,
+                                launchGid,
                             )
                             return@Thread
                         }
