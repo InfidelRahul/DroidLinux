@@ -29,6 +29,8 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import java.util.concurrent.Executors
 
 /**
@@ -64,6 +66,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private var importing = false
     private var sessionActive = false
     private var activeOsName = "Linux"
+    private var startRequestedAtMs = 0L
+    private var backCallback: Any? = null
 
     private val bootPollRunnable = object : Runnable {
         override fun run() {
@@ -138,23 +142,43 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         syncClipboardToGuest()
         refreshExternalDisplay()
         displayManager.registerDisplayListener(this, null)
-        refreshStartupState()
+        if (DesktopService.isRunning) {
+            restoreActiveSessionUi()
+        } else {
+            refreshStartupState()
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        if (!importing && !sessionActive) {
+        if (importing) return
+        if (DesktopService.isRunning) {
+            restoreActiveSessionUi()
+        } else if (sessionActive && System.currentTimeMillis() - startRequestedAtMs > 2500L) {
+            restoreStartupUi()
+        } else if (!sessionActive) {
             refreshStartupState()
         }
     }
 
     override fun onDestroy() {
+        updateBackHandler(false)
         handler.removeCallbacks(bootPollRunnable)
         displayManager.unregisterDisplayListener(this)
         presentation?.dismiss()
         presentation = null
         io.shutdownNow()
         super.onDestroy()
+    }
+
+    @Deprecated("Fallback for API < 33; API 33+ uses OnBackInvokedDispatcher")
+    override fun onBackPressed() {
+        if (sessionActive) {
+            moveTaskToBack(true)
+        } else {
+            @Suppress("DEPRECATION")
+            super.onBackPressed()
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -377,6 +401,56 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         return kotlin.math.round(rate).toInt().coerceIn(30, 240)
     }
 
+    private fun updateBackHandler(minimizeOnBack: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val existing = backCallback as? OnBackInvokedCallback
+        if (minimizeOnBack && existing == null) {
+            val cb = OnBackInvokedCallback { moveTaskToBack(true) }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                cb,
+            )
+            backCallback = cb
+        } else if (!minimizeOnBack && existing != null) {
+            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(existing)
+            backCallback = null
+        }
+    }
+
+    private fun restoreActiveSessionUi() {
+        sessionActive = true
+        activeOsName = DesktopService.activeOsName.ifBlank { rootfs.resolveBootConfig().name }
+        seamlessMode = DesktopService.activeSeamless
+        updateBackHandler(true)
+        setImmersiveFullscreen(true)
+        startupOverlay.visibility = View.GONE
+        floatingChip.visibility = View.VISIBLE
+        trackpadBanner.visibility = if (trackpadMode) View.VISIBLE else View.GONE
+        val frames = runCatching { NativeBridge.nativeGetFrameCount() }.getOrDefault(0L)
+        if (frames > 0L) {
+            handler.removeCallbacks(bootPollRunnable)
+            bootOverlay.visibility = View.GONE
+        } else {
+            bootSpinner.visibility = View.VISIBLE
+            bootStatusText.text = "Booting $activeOsName…"
+            bootOverlay.visibility = View.VISIBLE
+            handler.removeCallbacks(bootPollRunnable)
+            handler.postDelayed(bootPollRunnable, 300L)
+        }
+    }
+
+    private fun restoreStartupUi() {
+        handler.removeCallbacks(bootPollRunnable)
+        sessionActive = false
+        updateBackHandler(false)
+        setImmersiveFullscreen(false)
+        floatingChip.visibility = View.GONE
+        bootOverlay.visibility = View.GONE
+        trackpadBanner.visibility = View.GONE
+        startupOverlay.visibility = View.VISIBLE
+        refreshStartupState()
+    }
+
     private fun startDesktopService() {
         val (outWidth, outHeight) = currentOutputSize()
         val refreshHz = currentRefreshHz()
@@ -388,7 +462,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             putExtra(DesktopService.EXTRA_SEAMLESS, seamlessMode)
         }
         startForegroundService(intent)
+        startRequestedAtMs = System.currentTimeMillis()
         sessionActive = true
+        updateBackHandler(true)
         setImmersiveFullscreen(true)
         startupOverlay.visibility = View.GONE
         activeOsName = rootfs.resolveBootConfig().name
@@ -405,18 +481,11 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     }
 
     private fun shutdownDesktopSession() {
-        handler.removeCallbacks(bootPollRunnable)
         val intent = Intent(this, DesktopService::class.java).apply {
             action = DesktopService.ACTION_SHUTDOWN
         }
         startService(intent)
-        sessionActive = false
-        setImmersiveFullscreen(false)
-        floatingChip.visibility = View.GONE
-        bootOverlay.visibility = View.GONE
-        trackpadBanner.visibility = View.GONE
-        startupOverlay.visibility = View.VISIBLE
-        refreshStartupState()
+        restoreStartupUi()
     }
 
     private fun resetOverlayProfile() {

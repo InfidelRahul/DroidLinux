@@ -62,9 +62,15 @@ class DesktopService : Service() {
     }
 
     override fun onDestroy() {
+        appendLog("[service] Service destroyed")
         stopDesktop()
         executor.shutdownNow()
         super.onDestroy()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep the user-controlled foreground desktop session alive when minimized or swiped.
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -180,8 +186,14 @@ class DesktopService : Service() {
     ) {
         if (running) return
         running = true
+        isRunning = true
+        activeSeamless = seamless
+        if (activeOsName.isBlank()) {
+            activeOsName = runCatching { rootfs.resolveBootConfig().name }.getOrDefault("Linux")
+        }
         executor.execute {
             val boot = rootfs.resolveBootConfig()
+            activeOsName = boot.name
             rootfs.ensureRuntimeDirs(boot.uid)
             rootfs.sessionLogFile.writeText("")
             File(rootfs.runDir, "session-raw.log").writeText("")
@@ -201,6 +213,9 @@ class DesktopService : Service() {
             if (!hostOk) {
                 appendLog("[service] ERROR: NativeBridge.nativeStartHost failed")
                 running = false
+                isRunning = false
+                activeOsName = ""
+                activeSeamless = false
                 return@execute
             }
             appendLog("[service] Wayland compositor listening at $runDir/wayland-0")
@@ -346,7 +361,14 @@ class DesktopService : Service() {
     }
 
     private fun stopDesktop() {
+        val wasRunning = running || isRunning
         running = false
+        isRunning = false
+        activeOsName = ""
+        activeSeamless = false
+        if (wasRunning) {
+            appendLog("[service] DesktopService stopped")
+        }
         synchronized(childProcs) {
             childProcs.forEach { runCatching { it.destroy() } }
             childProcs.clear()
@@ -367,7 +389,9 @@ class DesktopService : Service() {
     }
 
     private fun buildNotification(status: String): Notification {
-        val openIntent = Intent(this, DesktopActivity::class.java)
+        val openIntent = Intent(this, DesktopActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
         val openPending = PendingIntent.getActivity(
             this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
@@ -390,6 +414,18 @@ class DesktopService : Service() {
         private const val TAG = "DroidLinuxService"
         private const val CHANNEL_ID = "droidlinux_session"
         private const val NOTIFICATION_ID = 1001
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        @Volatile
+        var activeOsName: String = ""
+            private set
+
+        @Volatile
+        var activeSeamless: Boolean = false
+            private set
 
         const val ACTION_START = "dev.ubuntu.desktop.action.START"
         const val ACTION_SHUTDOWN = "dev.ubuntu.desktop.action.SHUTDOWN"
