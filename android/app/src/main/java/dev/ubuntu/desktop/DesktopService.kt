@@ -126,6 +126,7 @@ class DesktopService : Service() {
             line.startsWith("[pkg-setup] ") -> "PACKAGES" to line.removePrefix("[pkg-setup] ").removePrefix("[packages] ")
             line.startsWith("[gpu-host] ") -> "GPU" to line.removePrefix("[gpu-host] ").removePrefix("gpu-host: ")
             line.startsWith("[logind-shim] ") -> "LOGIND" to line.removePrefix("[logind-shim] ").removePrefix("logind-shim: ")
+            line.startsWith("[gdm-shim] ") -> "GDM" to line.removePrefix("[gdm-shim] ").removePrefix("gdm-shim: ")
             line.startsWith("[wayland] ") -> "WAYLAND" to line.removePrefix("[wayland] ")
             line.startsWith("[linuxshim] ") -> "DESKTOP" to line.removePrefix("[linuxshim] ").removePrefix("[session] ")
             else -> "DESKTOP" to line
@@ -212,6 +213,8 @@ class DesktopService : Service() {
             val runDir = rootfs.runDir.absolutePath
             val powerMarker = File(rootfs.runDir, "power_action").apply { delete() }
             val systemBusSock = File(rootfs.runDir, "system_bus_socket").apply { delete() }
+            val gdmReadyMarker = File(rootfs.runDir, "gdm-session-ready").apply { delete() }
+            File(rootfs.runDir, "gdm-dbus.sock").delete()
             val waylandTrace = File(rootfs.runDir, "wayland.log").apply { delete() }
             val sandboxTrace = File(rootfs.runDir, "sandbox.log").apply { delete() }
 
@@ -277,31 +280,53 @@ class DesktopService : Service() {
                 appendLog("[service] ERROR: missing liblinuxshim.so (${shimBin.exists()}) or rootfs (${rootfs.isRootfsReady()})")
             }
 
-            // 4. Attach logind-shim only if the guest OS brings up a system D-Bus socket.
+            // 4. Attach logind-shim (and opt-in gdm-shim if guest has GNOME Shell)
+            //    only if the guest OS brings up a system D-Bus socket.
             val logindBin = File(nativeDir, "liblogindshim.so")
-            if (logindBin.exists()) {
+            val gdmBin = File(nativeDir, "libgdmshim.so")
+            val guestHasGnome = osManaged &&
+                (rootfs.guestPathExists("/usr/bin/gnome-shell") || rootfs.guestPathExists("/usr/sbin/gdm3"))
+            if (logindBin.exists() || (guestHasGnome && gdmBin.exists())) {
                 Thread({
                     var attempts = 0
                     while (running && attempts < 200) {
                         if (systemBusSock.exists()) {
                             runCatching { Thread.sleep(100) }
                             if (!running) return@Thread
-                            appendLog("[service] Attaching logind-shim (auth_uid=$launchUid, mode=${if (osManaged) "dynamic" else "static"})")
-                            spawn(
-                                "logind-shim",
-                                buildList {
-                                    add(logindBin.absolutePath)
-                                    add("--bus-socket"); add(systemBusSock.absolutePath)
-                                    add("--uid"); add(launchUid.toString())
-                                    add("--auth-uid"); add(launchUid.toString())
-                                    add("--user"); add(launchUser)
-                                    add("--run-dir"); add(runDir)
-                                    add("--rootfs"); add(rootfs.rootfsDir.absolutePath)
-                                    add("--shutdown-file"); add(powerMarker.absolutePath)
-                                },
-                                launchUid,
-                                launchGid,
-                            )
+                            if (logindBin.exists()) {
+                                appendLog("[service] Attaching logind-shim (auth_uid=$launchUid, mode=${if (osManaged) "dynamic" else "static"})")
+                                spawn(
+                                    "logind-shim",
+                                    buildList {
+                                        add(logindBin.absolutePath)
+                                        add("--bus-socket"); add(systemBusSock.absolutePath)
+                                        add("--uid"); add(launchUid.toString())
+                                        add("--auth-uid"); add(launchUid.toString())
+                                        add("--user"); add(launchUser)
+                                        add("--run-dir"); add(runDir)
+                                        add("--rootfs"); add(rootfs.rootfsDir.absolutePath)
+                                        add("--shutdown-file"); add(powerMarker.absolutePath)
+                                    },
+                                    launchUid,
+                                    launchGid,
+                                )
+                            }
+                            if (guestHasGnome && gdmBin.exists()) {
+                                appendLog("[service] Attaching opt-in gdm-shim (guest has gnome-shell)")
+                                spawn(
+                                    "gdm-shim",
+                                    buildList {
+                                        add(gdmBin.absolutePath)
+                                        add("--bus-socket"); add(systemBusSock.absolutePath)
+                                        add("--run-dir"); add(runDir)
+                                        add("--rootfs"); add(rootfs.rootfsDir.absolutePath)
+                                        add("--auth-uid"); add(launchUid.toString())
+                                        add("--ready-file"); add(gdmReadyMarker.absolutePath)
+                                    },
+                                    launchUid,
+                                    launchGid,
+                                )
+                            }
                             return@Thread
                         }
                         attempts++
