@@ -636,6 +636,48 @@ unsafe fn close_cloexec_fds(state: &mut ShimState) {
     }
 }
 
+/// Emulate Linux `execve(2)` signal-disposition reset: every caught handler
+/// (anything other than `SIG_DFL=0` or `SIG_IGN=1`) points into the old ELF
+/// image and would SIGSEGV once unmapped (e.g. parent `SIGCHLD` handlers in
+/// `greetd`/`dpkg` crashing `gtkgreet`/`python3`). Preserve `SIGSYS` so
+/// `shim-core` stays installed.
+unsafe fn reset_signals_for_exec() {
+    let dfl = KernelSigAction {
+        sa_handler: 0,
+        sa_flags: 0,
+        sa_restorer: 0,
+        sa_mask: 0,
+    };
+    let mut old = KernelSigAction {
+        sa_handler: 0,
+        sa_flags: 0,
+        sa_restorer: 0,
+        sa_mask: 0,
+    };
+    let mut sig = 1usize;
+    while sig <= 64 {
+        if sig != 9 && sig != 19 && sig != SIGSYS {
+            let rc = sc4(
+                SYS_RT_SIGACTION,
+                sig,
+                0,
+                &mut old as *mut KernelSigAction as usize,
+                8,
+            );
+            if rc == 0 && old.sa_handler != 0 && old.sa_handler != 1 {
+                let _ = sc4(
+                    SYS_RT_SIGACTION,
+                    sig,
+                    &dfl as *const KernelSigAction as usize,
+                    0,
+                    8,
+                );
+            }
+        }
+        sig += 1;
+    }
+}
+
 fn do_execve(
     state: &mut ShimState,
     dirfd: i32,
@@ -733,8 +775,9 @@ fn do_execve(
                 log_stderr(b"\n");
             }
             unsafe {
-                // Emulate Linux execve close-on-exec semantics after the image load succeeds.
+                // Emulate Linux execve close-on-exec and signal-reset semantics after load succeeds.
                 close_cloexec_fds(state);
+                reset_signals_for_exec();
                 // Give each newly exec'd guest image a fresh sandbox trace budget.
                 state.sandbox_trace_count = 0;
                 if state.sandbox_child {
