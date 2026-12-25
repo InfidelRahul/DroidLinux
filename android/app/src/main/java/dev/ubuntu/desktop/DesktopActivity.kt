@@ -647,6 +647,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             v.setPadding(p + left, p + top, p + right, p + bottom)
             insets
         }
+        surfaceContainer.requestApplyInsets()
     }
 
     /** Hardware cutout + rounded-corner safe area (active even when system bars are hidden). */
