@@ -13,13 +13,16 @@ fi
 
 echo "==> Preparing Ubuntu 26.04.1 LTS minimal desktop rootfs at: $ROOTFS"
 
-# 1. Disable and pin snapd so only .deb APT packages are used.
+# 1. Disable and pin snapd (preserving any stricter distro debloat pins already present).
 mkdir -p "$ROOTFS/etc/apt/preferences.d"
-cat > "$ROOTFS/etc/apt/preferences.d/nosnap.pref" <<'EOF'
+if [[ ! -s "$ROOTFS/etc/apt/preferences.d/nosnap.pref" ]]; then
+    cat > "$ROOTFS/etc/apt/preferences.d/nosnap.pref" <<'EOF'
 Package: snapd
 Pin: release a=*
 Pin-Priority: -10
 EOF
+    chmod 644 "$ROOTFS/etc/apt/preferences.d/nosnap.pref"
+fi
 rm -rf "$ROOTFS/snap" "$ROOTFS/var/lib/snapd" "$ROOTFS/var/cache/snapd" 2>/dev/null || true
 
 # 2. Ensure core runtime mountpoints and DroidLinux bridge directories exist.
@@ -290,9 +293,70 @@ EOF
 chmod 0755 "$ROOTFS/usr/local/bin/droidlinux-gnome-session"
 ln -sf /usr/local/bin/droidlinux-gnome-session "$ROOTFS/usr/local/bin/droidlinux-session"
 
-# 11. Write DroidLinux OS boot manifest so the Android host requires zero Ubuntu hardcoding.
+# 11. Write OS boot manifest: prefer OS-managed root init + greetd login when installed,
+# otherwise fall back to direct user session (legacy ROOT=0).
 mkdir -p "$ROOTFS/etc/droidlinux"
-cat > "$ROOTFS/etc/droidlinux/boot.conf" <<'EOF'
+if [[ -x "$ROOTFS/usr/sbin/greetd" && -x "$ROOTFS/usr/bin/gtkgreet" ]]; then
+    cat > "$ROOTFS/usr/local/bin/droidlinux-init" <<'EOF'
+#!/bin/bash
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root
+export USER=root
+export LOGNAME=root
+export WAYLAND_DISPLAY=/run/android-bridge/wayland-0
+export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/android-bridge/system_bus_socket"
+
+mkdir -p /run/dbus /run/android-bridge /run/user/0
+chmod 0700 /run/user/0
+
+SYS_BUS_PID=""
+trap '[ -n "$SYS_BUS_PID" ] && kill "$SYS_BUS_PID" 2>/dev/null || true' EXIT INT TERM
+SYS_BUS_SOCK="/run/android-bridge/system_bus_socket"
+SYS_BUS_CONF="/run/android-bridge/system-bus.conf"
+rm -f "$SYS_BUS_SOCK" /run/dbus/system_bus_socket /run/greetd.sock
+if command -v dbus-daemon >/dev/null 2>&1; then
+    cat > "$SYS_BUS_CONF" <<'DBUS_EOF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>system</type>
+  <listen>unix:path=/run/android-bridge/system_bus_socket</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow user="*"/>
+    <allow own="*"/>
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+  </policy>
+</busconfig>
+DBUS_EOF
+    dbus-daemon --nofork --nopidfile --config-file="$SYS_BUS_CONF" &
+    SYS_BUS_PID=$!
+    i=0
+    while [ "$i" -lt 40 ]; do [ -S "$SYS_BUS_SOCK" ] && break; sleep 0.05; i=$((i + 1)); done
+    [ -S "$SYS_BUS_SOCK" ] && ln -sf "$SYS_BUS_SOCK" /run/dbus/system_bus_socket 2>/dev/null || true
+    if command -v gdbus >/dev/null 2>&1; then
+        j=0
+        while [ "$j" -lt 50 ]; do
+            gdbus call --system --dest org.freedesktop.login1 \
+                --object-path /org/freedesktop/login1 \
+                --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1 && break
+            sleep 0.1
+            j=$((j + 1))
+        done
+    fi
+fi
+/usr/sbin/greetd --config /etc/greetd/config.toml --socket-path /run/greetd.sock
+EOF
+    chmod 0755 "$ROOTFS/usr/local/bin/droidlinux-init"
+    cat > "$ROOTFS/etc/droidlinux/boot.conf" <<'EOF'
+NAME=Ubuntu 26.04.1 LTS
+INIT=/bin/bash /usr/local/bin/droidlinux-init
+ROOT=1
+EOF
+else
+    cat > "$ROOTFS/etc/droidlinux/boot.conf" <<'EOF'
 NAME=Ubuntu 26.04.1 LTS
 INIT=/bin/bash /usr/local/bin/droidlinux-session
 USER=ubuntu
@@ -302,6 +366,8 @@ HOME=/home/ubuntu
 SHELL=/bin/bash
 ROOT=0
 EOF
+fi
+chmod 0644 "$ROOTFS/etc/droidlinux/boot.conf"
 
 # 12. Remind user to run the package checker inside DroidLinux (as virtual root).
 cat <<'EOF'
