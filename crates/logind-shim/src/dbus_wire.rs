@@ -3,11 +3,44 @@
 #![allow(dead_code)]
 
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 
 pub const MSG_METHOD_CALL: u8 = 1;
 pub const MSG_METHOD_RETURN: u8 = 2;
 pub const MSG_ERROR: u8 = 3;
+pub const MSG_SIGNAL: u8 = 4;
+
+const SOL_SOCKET: i32 = 1;
+const SCM_RIGHTS: i32 = 1;
+
+#[repr(C)]
+struct IoVec {
+    iov_base: *mut u8,
+    iov_len: usize,
+}
+
+#[repr(C)]
+struct MsgHdr {
+    msg_name: *mut u8,
+    msg_namelen: u32,
+    msg_iov: *mut IoVec,
+    msg_iovlen: usize,
+    msg_control: *mut u8,
+    msg_controllen: usize,
+    msg_flags: i32,
+}
+
+#[repr(C)]
+struct CmsgHdr {
+    cmsg_len: usize,
+    cmsg_level: i32,
+    cmsg_type: i32,
+}
+
+extern "C" {
+    fn sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> isize;
+}
 
 const FIELD_PATH: u8 = 1;
 const FIELD_INTERFACE: u8 = 2;
@@ -33,6 +66,7 @@ pub struct DBusMessage {
     pub sender: Option<String>,
     pub signature: String,
     pub body: Vec<u8>,
+    pub fds: Vec<i32>,
 }
 
 /// Binary writer respecting D-Bus v1 alignment rules (little-endian).
@@ -251,11 +285,85 @@ pub fn encode_message(msg: &DBusMessage) -> Vec<u8> {
         if !msg.signature.is_empty() {
             hw.write_header_field_sig(FIELD_SIGNATURE, &msg.signature);
         }
+        if !msg.fds.is_empty() {
+            hw.write_header_field_u32(FIELD_UNIX_FDS, msg.fds.len() as u32);
+        }
     });
 
     w.align(8);
     w.buf.extend_from_slice(&msg.body);
     w.buf
+}
+
+/// Write an encoded D-Bus message, attaching any Unix file descriptors via `SCM_RIGHTS`.
+pub fn send_message(stream: &mut UnixStream, msg: &DBusMessage) -> io::Result<()> {
+    let bytes = encode_message(msg);
+    if msg.fds.is_empty() {
+        stream.write_all(&bytes)?;
+        return stream.flush();
+    }
+    let fd = stream.as_raw_fd();
+    let fds_bytes = msg.fds.len() * std::mem::size_of::<i32>();
+    let cmsg_len = std::mem::size_of::<CmsgHdr>() + fds_bytes;
+    let align = std::mem::size_of::<usize>();
+    let cmsg_space = (cmsg_len + align - 1) & !(align - 1);
+    let mut ctrl = vec![0u8; cmsg_space];
+    let hdr = CmsgHdr {
+        cmsg_len,
+        cmsg_level: SOL_SOCKET,
+        cmsg_type: SCM_RIGHTS,
+    };
+    unsafe {
+        std::ptr::write_unaligned(ctrl.as_mut_ptr() as *mut CmsgHdr, hdr);
+        std::ptr::copy_nonoverlapping(
+            msg.fds.as_ptr() as *const u8,
+            ctrl.as_mut_ptr().add(std::mem::size_of::<CmsgHdr>()),
+            fds_bytes,
+        );
+    }
+    let mut offset = 0usize;
+    let mut sent_fds = false;
+    while offset < bytes.len() {
+        let mut iov = IoVec {
+            iov_base: bytes[offset..].as_ptr() as *mut u8,
+            iov_len: bytes.len() - offset,
+        };
+        let mh = if !sent_fds {
+            MsgHdr {
+                msg_name: std::ptr::null_mut(),
+                msg_namelen: 0,
+                msg_iov: &mut iov,
+                msg_iovlen: 1,
+                msg_control: ctrl.as_mut_ptr(),
+                msg_controllen: ctrl.len(),
+                msg_flags: 0,
+            }
+        } else {
+            MsgHdr {
+                msg_name: std::ptr::null_mut(),
+                msg_namelen: 0,
+                msg_iov: &mut iov,
+                msg_iovlen: 1,
+                msg_control: std::ptr::null_mut(),
+                msg_controllen: 0,
+                msg_flags: 0,
+            }
+        };
+        let n = unsafe { sendmsg(fd, &mh, 0) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "sendmsg returned 0"));
+        }
+        sent_fds = true;
+        offset += n as usize;
+    }
+    Ok(())
 }
 
 pub fn read_message<R: Read>(stream: &mut R) -> io::Result<DBusMessage> {
@@ -327,7 +435,8 @@ pub fn read_message<R: Read>(stream: &mut R) -> io::Result<DBusMessage> {
 }
 
 /// Perform client-side D-Bus SASL `EXTERNAL` handshake against `dbus-daemon`.
-pub fn sasl_client_auth(stream: &mut UnixStream, uid: u32) -> io::Result<()> {
+/// Returns `true` if `NEGOTIATE_UNIX_FD` succeeded (`AGREE_UNIX_FD`).
+pub fn sasl_client_auth(stream: &mut UnixStream, uid: u32) -> io::Result<bool> {
     let uid_str = uid.to_string();
     let mut hex_uid = String::with_capacity(uid_str.len() * 2);
     for b in uid_str.bytes() {
@@ -346,9 +455,15 @@ pub fn sasl_client_auth(stream: &mut UnixStream, uid: u32) -> io::Result<()> {
             format!("SASL EXTERNAL auth rejected: {}", line.trim()),
         ));
     }
+    stream.write_all(b"NEGOTIATE_UNIX_FD\r\n")?;
+    stream.flush()?;
+    line.clear();
+    reader.read_line(&mut line)?;
+    let unix_fd_ok = line.starts_with("AGREE_UNIX_FD");
+
     stream.write_all(b"BEGIN\r\n")?;
     stream.flush()?;
-    Ok(())
+    Ok(unix_fd_ok)
 }
 
 /// Perform server-side D-Bus SASL `EXTERNAL` handshake for standalone `--listen` mode.
