@@ -322,7 +322,7 @@ class DesktopService : Service() {
             var loggedFrame = false
             var waylandLinesSeen = 0
             var sandboxLinesSeen = 0
-            while (running) {
+            fun flushTraces() {
                 if (waylandTrace.exists()) {
                     val wlLines = runCatching { waylandTrace.readLines() }.getOrDefault(emptyList())
                     if (wlLines.size > waylandLinesSeen) {
@@ -337,6 +337,9 @@ class DesktopService : Service() {
                         sandboxLinesSeen = sbLines.size
                     }
                 }
+            }
+            while (running) {
+                flushTraces()
                 if (!loggedClient) {
                     val c = runCatching { NativeBridge.nativeGetClientCount() }.getOrDefault(0L)
                     if (c > 0L) {
@@ -354,12 +357,14 @@ class DesktopService : Service() {
                 if (powerMarker.exists()) {
                     val action = powerMarker.readText().trim()
                     appendLog("[service] Power action from logind-shim: $action")
+                    flushTraces()
                     stopDesktop()
                     stopSelf()
                     break
                 }
                 runCatching { Thread.sleep(500) }
             }
+            flushTraces()
         }
     }
 
