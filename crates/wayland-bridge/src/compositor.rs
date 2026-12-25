@@ -15,6 +15,7 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 
 use crate::wire::{close_fd, recv_with_fds, send_with_fds, verify_peer_uid, WlEvent, WlReader};
 
@@ -395,8 +396,10 @@ fn emit_toplevel_configure(
     height: u32,
     serial: u32,
 ) -> io::Result<()> {
-    // xdg_toplevel.configure (opcode 0): activated (4)
-    let states = 4u32.to_le_bytes();
+    // xdg_toplevel.configure (opcode 0): fullscreen (2) | activated (4) for borderless 1:1 output
+    let mut states = [0u8; 8];
+    states[0..4].copy_from_slice(&2u32.to_le_bytes());
+    states[4..8].copy_from_slice(&4u32.to_le_bytes());
     let mut top = WlEvent::new(toplevel_id, 0);
     top.i32(width as i32).i32(height as i32).array(&states);
     send_event(stream, top)?;
@@ -425,11 +428,60 @@ fn read_shm_buffer(pool_fd: RawFd, pool_size: usize, offset: usize, height: u32,
     Some(pixels)
 }
 
+struct InputDispatchState {
+    pointer_id: Option<u32>,
+    keyboard_id: Option<u32>,
+    touch_id: Option<u32>,
+    toplevel_surface_id: Option<u32>,
+    pointer_entered: bool,
+    keyboard_entered: bool,
+    last_x: f64,
+    last_y: f64,
+    active_touch_id: Option<i32>,
+    start: Instant,
+}
+
+fn ensure_pointer_enter(
+    stream: &mut UnixStream,
+    inp: &mut InputDispatchState,
+    serial: &mut u32,
+    x: f64,
+    y: f64,
+) {
+    if inp.pointer_entered {
+        return;
+    }
+    if let (Some(pid), Some(sid)) = (inp.pointer_id, inp.toplevel_surface_id) {
+        *serial = serial.wrapping_add(1);
+        let mut enter = WlEvent::new(pid, 0); // wl_pointer.enter
+        enter.u32(*serial).u32(sid).fixed(x).fixed(y);
+        let _ = send_event(stream, enter);
+        let _ = send_event(stream, WlEvent::new(pid, 5)); // frame
+        inp.pointer_entered = true;
+    }
+}
+
+fn ensure_keyboard_enter(
+    stream: &mut UnixStream,
+    inp: &mut InputDispatchState,
+    serial: &mut u32,
+) {
+    if inp.keyboard_entered {
+        return;
+    }
+    if let (Some(kid), Some(sid)) = (inp.keyboard_id, inp.toplevel_surface_id) {
+        *serial = serial.wrapping_add(1);
+        let mut enter = WlEvent::new(kid, 1); // wl_keyboard.enter
+        enter.u32(*serial).u32(sid).array(&[]);
+        let _ = send_event(stream, enter);
+        inp.keyboard_entered = true;
+    }
+}
+
 fn flush_inputs(
     stream: &mut UnixStream,
     shared: &Arc<Mutex<CompositorShared>>,
-    pointer_id: Option<u32>,
-    keyboard_id: Option<u32>,
+    inp: &mut InputDispatchState,
     serial: &mut u32,
 ) {
     let events: Vec<InputEvent> = {
@@ -437,37 +489,116 @@ fn flush_inputs(
         st.pending_inputs.drain(..).collect()
     };
     for ev in events {
-        *serial = serial.wrapping_add(1);
+        let t_ms = inp.start.elapsed().as_millis() as u32;
         match ev {
             InputEvent::PointerMotion { x, y } => {
-                if let Some(pid) = pointer_id {
+                inp.last_x = x;
+                inp.last_y = y;
+                ensure_pointer_enter(stream, inp, serial, x, y);
+                if let Some(pid) = inp.pointer_id {
                     let mut m = WlEvent::new(pid, 2); // wl_pointer.motion
-                    m.u32(*serial).fixed(x).fixed(y);
+                    m.u32(t_ms).fixed(x).fixed(y);
                     let _ = send_event(stream, m);
                     let _ = send_event(stream, WlEvent::new(pid, 5)); // frame
                 }
             }
             InputEvent::PointerButton { button, pressed } => {
-                if let Some(pid) = pointer_id {
+                ensure_pointer_enter(stream, inp, serial, inp.last_x, inp.last_y);
+                if pressed {
+                    ensure_keyboard_enter(stream, inp, serial);
+                }
+                if let Some(pid) = inp.pointer_id {
+                    *serial = serial.wrapping_add(1);
                     let mut m = WlEvent::new(pid, 3); // wl_pointer.button
-                    m.u32(*serial).u32(*serial).u32(button).u32(u32::from(pressed));
+                    m.u32(*serial).u32(t_ms).u32(button).u32(u32::from(pressed));
                     let _ = send_event(stream, m);
                     let _ = send_event(stream, WlEvent::new(pid, 5));
                 }
             }
-            InputEvent::PointerAxis { vertical, horizontal: _ } => {
-                if let Some(pid) = pointer_id {
-                    let mut m = WlEvent::new(pid, 4); // wl_pointer.axis
-                    m.u32(*serial).u32(0).fixed(vertical);
-                    let _ = send_event(stream, m);
+            InputEvent::PointerAxis { vertical, horizontal } => {
+                ensure_pointer_enter(stream, inp, serial, inp.last_x, inp.last_y);
+                if let Some(pid) = inp.pointer_id {
+                    if vertical != 0.0 {
+                        let mut m = WlEvent::new(pid, 4); // wl_pointer.axis vertical
+                        m.u32(t_ms).u32(0).fixed(vertical);
+                        let _ = send_event(stream, m);
+                    }
+                    if horizontal != 0.0 {
+                        let mut m = WlEvent::new(pid, 4); // wl_pointer.axis horizontal
+                        m.u32(t_ms).u32(1).fixed(horizontal);
+                        let _ = send_event(stream, m);
+                    }
                     let _ = send_event(stream, WlEvent::new(pid, 5));
                 }
             }
             InputEvent::Key { keycode, pressed } => {
-                if let Some(kid) = keyboard_id {
+                ensure_keyboard_enter(stream, inp, serial);
+                if let Some(kid) = inp.keyboard_id {
+                    *serial = serial.wrapping_add(1);
                     let mut m = WlEvent::new(kid, 3); // wl_keyboard.key
-                    m.u32(*serial).u32(*serial).u32(keycode).u32(u32::from(pressed));
+                    m.u32(*serial).u32(t_ms).u32(keycode).u32(u32::from(pressed));
                     let _ = send_event(stream, m);
+                }
+            }
+            InputEvent::TouchDown { id, x, y } => {
+                if let (Some(tid), Some(sid)) = (inp.touch_id, inp.toplevel_surface_id) {
+                    *serial = serial.wrapping_add(1);
+                    let mut m = WlEvent::new(tid, 0); // wl_touch.down
+                    m.u32(*serial).u32(t_ms).u32(sid).i32(id).fixed(x).fixed(y);
+                    let _ = send_event(stream, m);
+                    let _ = send_event(stream, WlEvent::new(tid, 3)); // frame
+                } else if inp.active_touch_id.is_none() {
+                    inp.active_touch_id = Some(id);
+                    inp.last_x = x;
+                    inp.last_y = y;
+                    ensure_pointer_enter(stream, inp, serial, x, y);
+                    ensure_keyboard_enter(stream, inp, serial);
+                    if let Some(pid) = inp.pointer_id {
+                        let mut mm = WlEvent::new(pid, 2);
+                        mm.u32(t_ms).fixed(x).fixed(y);
+                        let _ = send_event(stream, mm);
+                        *serial = serial.wrapping_add(1);
+                        let mut mb = WlEvent::new(pid, 3);
+                        mb.u32(*serial).u32(t_ms).u32(0x110).u32(1); // BTN_LEFT down
+                        let _ = send_event(stream, mb);
+                        let _ = send_event(stream, WlEvent::new(pid, 5));
+                    }
+                }
+            }
+            InputEvent::TouchMotion { id, x, y } => {
+                if let Some(tid) = inp.touch_id {
+                    let mut m = WlEvent::new(tid, 2); // wl_touch.motion
+                    m.u32(t_ms).i32(id).fixed(x).fixed(y);
+                    let _ = send_event(stream, m);
+                    let _ = send_event(stream, WlEvent::new(tid, 3));
+                } else if inp.active_touch_id == Some(id) {
+                    inp.last_x = x;
+                    inp.last_y = y;
+                    ensure_pointer_enter(stream, inp, serial, x, y);
+                    if let Some(pid) = inp.pointer_id {
+                        let mut mm = WlEvent::new(pid, 2);
+                        mm.u32(t_ms).fixed(x).fixed(y);
+                        let _ = send_event(stream, mm);
+                        let _ = send_event(stream, WlEvent::new(pid, 5));
+                    }
+                }
+            }
+            InputEvent::TouchUp { id } => {
+                if let Some(tid) = inp.touch_id {
+                    *serial = serial.wrapping_add(1);
+                    let mut m = WlEvent::new(tid, 1); // wl_touch.up
+                    m.u32(*serial).u32(t_ms).i32(id);
+                    let _ = send_event(stream, m);
+                    let _ = send_event(stream, WlEvent::new(tid, 3));
+                } else if inp.active_touch_id == Some(id) {
+                    inp.active_touch_id = None;
+                    if let Some(pid) = inp.pointer_id {
+                        *serial = serial.wrapping_add(1);
+                        let mut mb = WlEvent::new(pid, 3);
+                        mb.u32(*serial).u32(t_ms).u32(0x110).u32(0); // BTN_LEFT up
+                        let _ = send_event(stream, mb);
+                        let _ = send_event(stream, WlEvent::new(pid, 5));
+                    }
                 }
             }
             InputEvent::ClipboardSet { text } => {
@@ -490,8 +621,18 @@ fn handle_client(
     let mut fd_queue: VecDeque<RawFd> = VecDeque::new();
     let mut tmp = [0u8; 8192];
     let mut serial: u32 = 1;
-    let mut pointer_id: Option<u32> = None;
-    let mut keyboard_id: Option<u32> = None;
+    let mut inp = InputDispatchState {
+        pointer_id: None,
+        keyboard_id: None,
+        touch_id: None,
+        toplevel_surface_id: None,
+        pointer_entered: false,
+        keyboard_entered: false,
+        last_x: 0.0,
+        last_y: 0.0,
+        active_touch_id: None,
+        start: Instant::now(),
+    };
     let mut output_id: Option<u32> = None;
 
     loop {
@@ -506,7 +647,7 @@ fn handle_client(
             break;
         }
         if prc == 0 {
-            flush_inputs(&mut stream, &shared, pointer_id, keyboard_id, &mut serial);
+            flush_inputs(&mut stream, &shared, &mut inp, &mut serial);
             continue;
         }
         let (n, fds) = recv_with_fds(&stream, &mut tmp)?;
@@ -788,6 +929,9 @@ fn handle_client(
                             },
                         );
                         let cfg = shared.lock().unwrap().config;
+                        inp.toplevel_surface_id = Some(surface_id);
+                        inp.pointer_entered = false;
+                        inp.keyboard_entered = false;
                         serial = serial.wrapping_add(1);
                         wl_trace(&shared, trace_count, &format!("xdg.get_toplevel id={tid} xdg={obj_id} surf={surface_id} configure={}x{} serial={serial}", cfg.width, cfg.height));
                         emit_toplevel_configure(&mut stream, tid, obj_id, cfg.width, cfg.height, serial)?;
@@ -909,13 +1053,15 @@ fn handle_client(
                 (ObjectKind::Seat, 0) => {
                     if let Some(pid) = r.u32() {
                         objects.insert(pid, ObjectKind::Pointer);
-                        pointer_id = Some(pid);
+                        inp.pointer_id = Some(pid);
+                        inp.pointer_entered = false;
                     }
                 }
                 (ObjectKind::Seat, 1) => {
                     if let Some(kid) = r.u32() {
                         objects.insert(kid, ObjectKind::Keyboard);
-                        keyboard_id = Some(kid);
+                        inp.keyboard_id = Some(kid);
+                        inp.keyboard_entered = false;
                         // GTK/Mutter/GNOME Shell expect a valid XKB keymap upon binding wl_keyboard.
                         let _ = send_keyboard_keymap(&mut stream, kid);
                     }
@@ -923,7 +1069,41 @@ fn handle_client(
                 (ObjectKind::Seat, 2) => {
                     if let Some(tid) = r.u32() {
                         objects.insert(tid, ObjectKind::Touch);
+                        inp.touch_id = Some(tid);
                     }
+                }
+                // wl_pointer.{set_cursor,release}
+                (ObjectKind::Pointer, 0) => {}
+                (ObjectKind::Pointer, 1) => {
+                    if inp.pointer_id == Some(obj_id) {
+                        inp.pointer_id = None;
+                        inp.pointer_entered = false;
+                    }
+                    objects.remove(&obj_id);
+                    let mut del = WlEvent::new(WL_DISPLAY_ID, 1);
+                    del.u32(obj_id);
+                    let _ = send_event(&mut stream, del);
+                }
+                // wl_keyboard.release
+                (ObjectKind::Keyboard, 0) => {
+                    if inp.keyboard_id == Some(obj_id) {
+                        inp.keyboard_id = None;
+                        inp.keyboard_entered = false;
+                    }
+                    objects.remove(&obj_id);
+                    let mut del = WlEvent::new(WL_DISPLAY_ID, 1);
+                    del.u32(obj_id);
+                    let _ = send_event(&mut stream, del);
+                }
+                // wl_touch.release
+                (ObjectKind::Touch, 0) => {
+                    if inp.touch_id == Some(obj_id) {
+                        inp.touch_id = None;
+                    }
+                    objects.remove(&obj_id);
+                    let mut del = WlEvent::new(WL_DISPLAY_ID, 1);
+                    del.u32(obj_id);
+                    let _ = send_event(&mut stream, del);
                 }
                 // wl_data_device_manager
                 (ObjectKind::DataDeviceManager, 0) => {
@@ -948,7 +1128,7 @@ fn handle_client(
             }
         }
 
-        flush_inputs(&mut stream, &shared, pointer_id, keyboard_id, &mut serial);
+        flush_inputs(&mut stream, &shared, &mut inp, &mut serial);
     }
 
     // Release any remaining open pool/dmabuf/timeline FDs.
