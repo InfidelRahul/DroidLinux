@@ -32,11 +32,156 @@ struct PollFd {
 
 const MINIMAL_XKB_KEYMAP: &[u8] = b"\
 xkb_keymap {\n\
-  xkb_keycodes \"(unnamed)\" { minimum = 8; maximum = 255; <ESC> = 9; <BKSP> = 22; <TAB> = 23; <RTRN> = 36; <LCTL> = 37; <LFSH> = 50; <RTSH> = 62; <LALT> = 64; <SPCE> = 65; <LWIN> = 133; };\n\
-  xkb_types \"(unnamed)\" { type \"ONE_LEVEL\" { modifiers = none; }; type \"TWO_LEVEL\" { modifiers = Shift; map[Shift] = Level2; }; };\n\
-  xkb_compatibility \"(unnamed)\" {};\n\
-  xkb_symbols \"(unnamed)\" { key <ESC> { [ Escape ] }; key <BKSP> { [ BackSpace ] }; key <TAB> { [ Tab ] }; key <RTRN> { [ Return ] }; key <SPCE> { [ space ] }; key <LFSH> { [ Shift_L ] }; key <RTSH> { [ Shift_R ] }; key <LCTL> { [ Control_L ] }; key <LALT> { [ Alt_L ] }; key <LWIN> { [ Super_L ] }; };\n\
+  xkb_keycodes \"(unnamed)\" {\n\
+    minimum = 8; maximum = 255;\n\
+    <ESC> = 9; <AE01> = 10; <AE02> = 11; <AE03> = 12; <AE04> = 13; <AE05> = 14;\n\
+    <AE06> = 15; <AE07> = 16; <AE08> = 17; <AE09> = 18; <AE10> = 19; <AE11> = 20;\n\
+    <AE12> = 21; <BKSP> = 22; <TAB> = 23;\n\
+    <AD01> = 24; <AD02> = 25; <AD03> = 26; <AD04> = 27; <AD05> = 28; <AD06> = 29;\n\
+    <AD07> = 30; <AD08> = 31; <AD09> = 32; <AD10> = 33; <AD11> = 34; <AD12> = 35;\n\
+    <RTRN> = 36; <LCTL> = 37;\n\
+    <AC01> = 38; <AC02> = 39; <AC03> = 40; <AC04> = 41; <AC05> = 42; <AC06> = 43;\n\
+    <AC07> = 44; <AC08> = 45; <AC09> = 46; <AC10> = 47; <AC11> = 48; <TLDE> = 49;\n\
+    <LFSH> = 50; <BKSL> = 51;\n\
+    <AB01> = 52; <AB02> = 53; <AB03> = 54; <AB04> = 55; <AB05> = 56; <AB06> = 57;\n\
+    <AB07> = 58; <AB08> = 59; <AB09> = 60; <AB10> = 61; <RTSH> = 62;\n\
+    <LALT> = 64; <SPCE> = 65; <CAPS> = 66;\n\
+    <FK01> = 67; <FK02> = 68; <FK03> = 69; <FK04> = 70; <FK05> = 71; <FK06> = 72;\n\
+    <FK07> = 73; <FK08> = 74; <FK09> = 75; <FK10> = 76; <FK11> = 95; <FK12> = 96;\n\
+    <RCTL> = 105; <RALT> = 108; <HOME> = 110; <UP> = 111; <PGUP> = 112;\n\
+    <LEFT> = 113; <RGHT> = 114; <END> = 115; <DOWN> = 116; <PGDN> = 117;\n\
+    <INS> = 118; <DELE> = 119; <LWIN> = 133;\n\
+  };\n\
+  xkb_types \"(unnamed)\" {\n\
+    type \"ONE_LEVEL\" { modifiers = none; };\n\
+    type \"TWO_LEVEL\" { modifiers = Shift; map[Shift] = Level2; };\n\
+    type \"ALPHABETIC\" { modifiers = Shift + Lock; map[Shift] = Level2; map[Lock] = Level2; };\n\
+  };\n\
+  xkb_compatibility \"(unnamed)\" {\n\
+    interpret Shift_L { action = SetMods(modifiers=Shift); };\n\
+    interpret Shift_R { action = SetMods(modifiers=Shift); };\n\
+    interpret Control_L { action = SetMods(modifiers=Control); };\n\
+    interpret Control_R { action = SetMods(modifiers=Control); };\n\
+    interpret Alt_L { action = SetMods(modifiers=Mod1); };\n\
+    interpret Alt_R { action = SetMods(modifiers=Mod1); };\n\
+    interpret Super_L { action = SetMods(modifiers=Mod4); };\n\
+    interpret Caps_Lock { action = LockMods(modifiers=Lock); };\n\
+  };\n\
+  xkb_symbols \"(unnamed)\" {\n\
+    key <ESC> { [ Escape ] }; key <BKSP> { [ BackSpace ] }; key <TAB> { [ Tab, ISO_Left_Tab ] };\n\
+    key <RTRN> { [ Return ] }; key <SPCE> { [ space ] };\n\
+    key <AE01> { [ 1, exclam ] }; key <AE02> { [ 2, at ] }; key <AE03> { [ 3, numbersign ] };\n\
+    key <AE04> { [ 4, dollar ] }; key <AE05> { [ 5, percent ] }; key <AE06> { [ 6, asciicircum ] };\n\
+    key <AE07> { [ 7, ampersand ] }; key <AE08> { [ 8, asterisk ] }; key <AE09> { [ 9, parenleft ] };\n\
+    key <AE10> { [ 0, parenright ] }; key <AE11> { [ minus, underscore ] }; key <AE12> { [ equal, plus ] };\n\
+    key <AD01> { [ q, Q ] }; key <AD02> { [ w, W ] }; key <AD03> { [ e, E ] }; key <AD04> { [ r, R ] };\n\
+    key <AD05> { [ t, T ] }; key <AD06> { [ y, Y ] }; key <AD07> { [ u, U ] }; key <AD08> { [ i, I ] };\n\
+    key <AD09> { [ o, O ] }; key <AD10> { [ p, P ] }; key <AD11> { [ bracketleft, braceleft ] };\n\
+    key <AD12> { [ bracketright, braceright ] };\n\
+    key <AC01> { [ a, A ] }; key <AC02> { [ s, S ] }; key <AC03> { [ d, D ] }; key <AC04> { [ f, F ] };\n\
+    key <AC05> { [ g, G ] }; key <AC06> { [ h, H ] }; key <AC07> { [ j, J ] }; key <AC08> { [ k, K ] };\n\
+    key <AC09> { [ l, L ] }; key <AC10> { [ semicolon, colon ] }; key <AC11> { [ apostrophe, quotedbl ] };\n\
+    key <TLDE> { [ grave, asciitilde ] }; key <BKSL> { [ backslash, bar ] };\n\
+    key <AB01> { [ z, Z ] }; key <AB02> { [ x, X ] }; key <AB03> { [ c, C ] }; key <AB04> { [ v, V ] };\n\
+    key <AB05> { [ b, B ] }; key <AB06> { [ n, N ] }; key <AB07> { [ m, M ] };\n\
+    key <AB08> { [ comma, less ] }; key <AB09> { [ period, greater ] }; key <AB10> { [ slash, question ] };\n\
+    key <FK01> { [ F1 ] }; key <FK02> { [ F2 ] }; key <FK03> { [ F3 ] }; key <FK04> { [ F4 ] };\n\
+    key <FK05> { [ F5 ] }; key <FK06> { [ F6 ] }; key <FK07> { [ F7 ] }; key <FK08> { [ F8 ] };\n\
+    key <FK09> { [ F9 ] }; key <FK10> { [ F10 ] }; key <FK11> { [ F11 ] }; key <FK12> { [ F12 ] };\n\
+    key <HOME> { [ Home ] }; key <UP> { [ Up ] }; key <PGUP> { [ Prior ] };\n\
+    key <LEFT> { [ Left ] }; key <RGHT> { [ Right ] }; key <END> { [ End ] };\n\
+    key <DOWN> { [ Down ] }; key <PGDN> { [ Next ] }; key <INS> { [ Insert ] }; key <DELE> { [ Delete ] };\n\
+    key <LFSH> { [ Shift_L ] }; key <RTSH> { [ Shift_R ] };\n\
+    key <LCTL> { [ Control_L ] }; key <RCTL> { [ Control_R ] };\n\
+    key <LALT> { [ Alt_L ] }; key <RALT> { [ Alt_R ] };\n\
+    key <LWIN> { [ Super_L ] }; key <CAPS> { [ Caps_Lock ] };\n\
+    modifier_map Shift { <LFSH>, <RTSH> };\n\
+    modifier_map Lock { <CAPS> };\n\
+    modifier_map Control { <LCTL>, <RCTL> };\n\
+    modifier_map Mod1 { <LALT>, <RALT> };\n\
+    modifier_map Mod4 { <LWIN> };\n\
+  };\n\
 };\n\0";
+
+fn char_to_evdev(ch: char) -> Option<(u32, bool)> {
+    Some(match ch {
+        'a' => (30, false), 'A' => (30, true),
+        'b' => (48, false), 'B' => (48, true),
+        'c' => (46, false), 'C' => (46, true),
+        'd' => (32, false), 'D' => (32, true),
+        'e' => (18, false), 'E' => (18, true),
+        'f' => (33, false), 'F' => (33, true),
+        'g' => (34, false), 'G' => (34, true),
+        'h' => (35, false), 'H' => (35, true),
+        'i' => (23, false), 'I' => (23, true),
+        'j' => (36, false), 'J' => (36, true),
+        'k' => (37, false), 'K' => (37, true),
+        'l' => (38, false), 'L' => (38, true),
+        'm' => (50, false), 'M' => (50, true),
+        'n' => (49, false), 'N' => (49, true),
+        'o' => (24, false), 'O' => (24, true),
+        'p' => (25, false), 'P' => (25, true),
+        'q' => (16, false), 'Q' => (16, true),
+        'r' => (19, false), 'R' => (19, true),
+        's' => (31, false), 'S' => (31, true),
+        't' => (20, false), 'T' => (20, true),
+        'u' => (22, false), 'U' => (22, true),
+        'v' => (47, false), 'V' => (47, true),
+        'w' => (17, false), 'W' => (17, true),
+        'x' => (45, false), 'X' => (45, true),
+        'y' => (21, false), 'Y' => (21, true),
+        'z' => (44, false), 'Z' => (44, true),
+        '1' => (2, false),  '!' => (2, true),
+        '2' => (3, false),  '@' => (3, true),
+        '3' => (4, false),  '#' => (4, true),
+        '4' => (5, false),  '$' => (5, true),
+        '5' => (6, false),  '%' => (6, true),
+        '6' => (7, false),  '^' => (7, true),
+        '7' => (8, false),  '&' => (8, true),
+        '8' => (9, false),  '*' => (9, true),
+        '9' => (10, false), '(' => (10, true),
+        '0' => (11, false), ')' => (11, true),
+        '-' => (12, false), '_' => (12, true),
+        '=' => (13, false), '+' => (13, true),
+        '[' => (26, false), '{' => (26, true),
+        ']' => (27, false), '}' => (27, true),
+        '\\' => (43, false), '|' => (43, true),
+        ';' => (39, false), ':' => (39, true),
+        '\'' => (40, false), '"' => (40, true),
+        '`' => (41, false), '~' => (41, true),
+        ',' => (51, false), '<' => (51, true),
+        '.' => (52, false), '>' => (52, true),
+        '/' => (53, false), '?' => (53, true),
+        ' ' => (57, false),
+        '\n' | '\r' => (28, false),
+        '\t' => (15, false),
+        '\x08' | '\x7f' => (14, false),
+        _ => return None,
+    })
+}
+
+fn modifier_bit_for_evdev(keycode: u32) -> u32 {
+    match keycode {
+        42 | 54 => 1,  // Shift
+        29 | 97 => 4,  // Control
+        56 | 100 => 8, // Mod1 (Alt)
+        125 => 64,     // Mod4 (Super)
+        _ => 0,
+    }
+}
+
+fn send_keyboard_modifiers(
+    stream: &mut UnixStream,
+    keyboard_id: u32,
+    serial: &mut u32,
+    depressed: u32,
+    locked: u32,
+) {
+    *serial = serial.wrapping_add(1);
+    let mut ev = WlEvent::new(keyboard_id, 4); // wl_keyboard.modifiers
+    ev.u32(*serial).u32(depressed).u32(0).u32(locked).u32(0);
+    let _ = send_event(stream, ev);
+}
 
 // Well-known object IDs & fixed global names
 const WL_DISPLAY_ID: u32 = 1;
@@ -452,6 +597,8 @@ struct InputDispatchState {
     active_touch_id: Option<i32>,
     cursor_surface_id: Option<u32>,
     button_trace_count: u32,
+    mods_depressed: u32,
+    mods_locked: u32,
     start: Instant,
 }
 
@@ -575,10 +722,54 @@ fn flush_inputs(
             InputEvent::Key { keycode, pressed } => {
                 ensure_keyboard_enter(stream, inp, serial);
                 if let Some(kid) = inp.keyboard_id {
+                    let bit = modifier_bit_for_evdev(keycode);
                     *serial = serial.wrapping_add(1);
                     let mut m = WlEvent::new(kid, 3); // wl_keyboard.key
                     m.u32(*serial).u32(t_ms).u32(keycode).u32(u32::from(pressed));
                     let _ = send_event(stream, m);
+                    if bit != 0 {
+                        if pressed {
+                            inp.mods_depressed |= bit;
+                        } else {
+                            inp.mods_depressed &= !bit;
+                        }
+                        send_keyboard_modifiers(stream, kid, serial, inp.mods_depressed, inp.mods_locked);
+                    } else if keycode == 58 && pressed {
+                        inp.mods_locked ^= 2; // Lock (Caps)
+                        send_keyboard_modifiers(stream, kid, serial, inp.mods_depressed, inp.mods_locked);
+                    }
+                }
+            }
+            InputEvent::TextCommit { text } => {
+                ensure_keyboard_enter(stream, inp, serial);
+                if let Some(kid) = inp.keyboard_id {
+                    for ch in text.chars() {
+                        if let Some((kc, shift)) = char_to_evdev(ch) {
+                            let need_temp_shift = shift && (inp.mods_depressed & 1) == 0;
+                            if need_temp_shift {
+                                *serial = serial.wrapping_add(1);
+                                let mut sd = WlEvent::new(kid, 3);
+                                sd.u32(*serial).u32(t_ms).u32(42).u32(1); // LFSH down
+                                let _ = send_event(stream, sd);
+                                send_keyboard_modifiers(stream, kid, serial, inp.mods_depressed | 1, inp.mods_locked);
+                            }
+                            *serial = serial.wrapping_add(1);
+                            let mut kd = WlEvent::new(kid, 3);
+                            kd.u32(*serial).u32(t_ms).u32(kc).u32(1);
+                            let _ = send_event(stream, kd);
+                            *serial = serial.wrapping_add(1);
+                            let mut ku = WlEvent::new(kid, 3);
+                            ku.u32(*serial).u32(t_ms).u32(kc).u32(0);
+                            let _ = send_event(stream, ku);
+                            if need_temp_shift {
+                                *serial = serial.wrapping_add(1);
+                                let mut su = WlEvent::new(kid, 3);
+                                su.u32(*serial).u32(t_ms).u32(42).u32(0); // LFSH up
+                                let _ = send_event(stream, su);
+                                send_keyboard_modifiers(stream, kid, serial, inp.mods_depressed, inp.mods_locked);
+                            }
+                        }
+                    }
                 }
             }
             InputEvent::TouchDown { id, x, y } => {
@@ -681,6 +872,8 @@ fn handle_client(
         active_touch_id: None,
         cursor_surface_id: None,
         button_trace_count: 0,
+        mods_depressed: 0,
+        mods_locked: 0,
         start: Instant::now(),
     };
 
