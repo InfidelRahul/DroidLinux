@@ -19,6 +19,7 @@ const OFF_ARCH: u32 = 4;
 const OFF_IP_LO: u32 = 8;
 const OFF_IP_HI: u32 = 12;
 const OFF_ARG0_LO: u32 = 16;
+const OFF_ARG2_LO: u32 = 32;
 
 /// Syscalls always trapped by `shim-core`.
 pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
@@ -64,6 +65,13 @@ pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
     SYS_PRCTL,
     SYS_SETRLIMIT,
     SYS_PRLIMIT64,
+    // Android enforces tiny RLIMIT_MEMLOCK for untrusted apps; trap mlock* so login/keyring
+    // daemons (e.g. greetd, gnome-keyring, gpg-agent) do not fail on unswapped mobile RAM.
+    SYS_MLOCK,
+    SYS_MUNLOCK,
+    SYS_MLOCKALL,
+    SYS_MUNLOCKALL,
+    SYS_MLOCK2,
     // Virtual credentials / capabilities
     SYS_GETUID,
     SYS_GETEUID,
@@ -119,9 +127,10 @@ pub fn build_filter(
         0
     };
     let nr_count = TRAPPED_SYSCALLS_CORE.len() + sysv_count;
-    // Header: 7 insns ([0..7]), clone3/clone special handling: 6 insns,
-    // comparisons: nr_count, trailer: ALLOW, TRAP, ENOSYS (3 insns)
-    let total = 7 + 6 + nr_count + 3;
+    // Header: 7 insns ([0..7]), clone3/clone special handling: 6 insns ([7..13]),
+    // socket(AF_NETLINK, _, NETLINK_AUDIT) -> EPROTONOSUPPORT: 5 insns ([13..18]),
+    // comparisons: nr_count, trailer: ALLOW, TRAP, ENOSYS, EPROTONOSUPPORT (4 insns)
+    let total = 7 + 6 + 5 + nr_count + 4;
     if total > out.len() {
         return None;
     }
@@ -129,12 +138,14 @@ pub fn build_filter(
     let ip_lo = (whitelist_ip & 0xFFFF_FFFF) as u32;
     let ip_hi = (whitelist_ip >> 32) as u32;
     let clone_check_idx = 7 + 1;
-    let chain_idx = 7 + 6;
+    let socket_check_idx = 7 + 6;
+    let chain_idx = socket_check_idx + 5;
     // Place ALLOW immediately after the comparison chain so the final `jf=0`
     // falls through to ALLOW instead of TRAP.
     let allow_idx = chain_idx + nr_count;
     let trap_idx = allow_idx + 1;
     let enosys_idx = trap_idx + 1;
+    let eprotonosupport_idx = enosys_idx + 1;
 
     // [0] Load arch
     out[0] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_ARCH };
@@ -167,11 +178,11 @@ pub fn build_filter(
         jf: 0,
         k: SYS_CLONE3 as u32,
     };
-    // [8] If nr == SYS_CLONE -> inspect flags in arg0; else jump to normal syscall chain.
+    // [8] If nr == SYS_CLONE -> inspect flags in arg0; else jump to socket check ([13]).
     out[clone_check_idx] = SockFilter {
         code: BPF_JMP_JEQ_K,
         jt: 0,
-        jf: (chain_idx - (clone_check_idx + 1)) as u8,
+        jf: (socket_check_idx - (clone_check_idx + 1)) as u8,
         k: SYS_CLONE as u32,
     };
     // [9] Load clone flags (args[0] low 32 bits).
@@ -197,6 +208,32 @@ pub fn build_filter(
         jt: (allow_idx - 13) as u8,
         jf: (allow_idx - 13) as u8,
         k: 0,
+    };
+    // [13] If nr == SYS_SOCKET -> inspect (domain, protocol) so NETLINK_AUDIT returns
+    // EPROTONOSUPPORT instead of Android SELinux EACCES (which makes libpam abort with SYSTEM_ERR).
+    out[socket_check_idx] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: 0,
+        jf: (chain_idx - (socket_check_idx + 1)) as u8,
+        k: SYS_SOCKET as u32,
+    };
+    // [14] Load socket domain (args[0] low 32 bits).
+    out[socket_check_idx + 1] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_ARG0_LO };
+    // [15] If domain != AF_NETLINK -> ALLOW natively (zero overhead for TCP/UDP/Unix sockets).
+    out[socket_check_idx + 2] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: 0,
+        jf: (allow_idx - (socket_check_idx + 3)) as u8,
+        k: AF_NETLINK as u32,
+    };
+    // [16] Load socket protocol (args[2] low 32 bits).
+    out[socket_check_idx + 3] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_ARG2_LO };
+    // [17] If protocol == NETLINK_AUDIT -> EPROTONOSUPPORT, else ALLOW.
+    out[socket_check_idx + 4] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (eprotonosupport_idx - (socket_check_idx + 5)) as u8,
+        jf: (allow_idx - (socket_check_idx + 5)) as u8,
+        k: NETLINK_AUDIT,
     };
 
     let mut idx = chain_idx;
@@ -228,6 +265,12 @@ pub fn build_filter(
         jt: 0,
         jf: 0,
         k: SECCOMP_RET_ERRNO | (ENOSYS as u32),
+    };
+    out[eprotonosupport_idx] = SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ERRNO | (EPROTONOSUPPORT as u32),
     };
 
     Some(total)

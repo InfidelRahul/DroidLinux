@@ -1852,6 +1852,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             0
         }
         SYS_CAPSET => 0,
+        SYS_MLOCK | SYS_MUNLOCK | SYS_MLOCKALL | SYS_MUNLOCKALL | SYS_MLOCK2 => 0,
 
         // Sockets: Unix path rewrite + non-root bind port < 1024 remap
         SYS_BIND => {
