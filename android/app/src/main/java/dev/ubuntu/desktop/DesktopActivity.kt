@@ -26,6 +26,8 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -34,6 +36,7 @@ import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import java.io.File
 import java.util.concurrent.Executors
 
 /**
@@ -347,6 +350,125 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             .show()
     }
 
+    private fun showRunCommandDialog() {
+        if (!rootfs.isRootfsReady()) {
+            Toast.makeText(this, "Import a rootfs first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val shimBin = File(applicationInfo.nativeLibraryDir, "liblinuxshim.so")
+        if (!shimBin.exists()) {
+            Toast.makeText(this, "liblinuxshim.so missing", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        var activeProc: Process? = null
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 16, 24, 8)
+        }
+        val input = EditText(this).apply {
+            hint = "Command (e.g. ls /usr/share/applications)"
+            setTextColor(0xFFF0F6FC.toInt())
+            setHintTextColor(0xFF8B949E.toInt())
+            textSize = 13f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setSingleLine(false)
+            maxLines = 4
+        }
+        val rootCheck = CheckBox(this).apply {
+            text = "Run as virtual root (--root)"
+            setTextColor(0xFFC9D1D9.toInt())
+            textSize = 13f
+        }
+        val outputView = TextView(this).apply {
+            text = "Output will appear here…"
+            typeface = android.graphics.Typeface.MONOSPACE
+            textSize = 10.5f
+            setTextColor(0xFFD0D7DE.toInt())
+            setTextIsSelectable(true)
+            setPadding(8, 16, 8, 16)
+        }
+        val outScroll = ScrollView(this).apply { addView(outputView) }
+        root.addView(input)
+        root.addView(rootCheck)
+        root.addView(
+            outScroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.42).toInt(),
+            ),
+        )
+
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Run Shell Command")
+            .setView(root)
+            .setPositiveButton("Run", null)
+            .setNeutralButton("Copy") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("DroidLinux command output", outputView.text.toString()))
+                Toast.makeText(this, "Copied output", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .create()
+
+        dialog.setOnDismissListener {
+            runCatching { activeProc?.destroy() }
+            activeProc = null
+        }
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val command = input.text.toString().trim()
+            if (command.isEmpty()) return@setOnClickListener
+            runCatching { activeProc?.destroy() }
+            outputView.text = "$ $command\n"
+            val asRoot = rootCheck.isChecked
+            val boot = rootfs.resolveBootConfig()
+            rootfs.ensureRuntimeDirs(boot.uid)
+            val shell = if (File(rootfs.lowerDir, "bin/bash").exists() ||
+                File(rootfs.lowerDir, "usr/bin/bash").exists()
+            ) "/bin/bash" else "/bin/sh"
+            val cmd = buildList {
+                add(shimBin.absolutePath)
+                if (asRoot) add("--root")
+                add("--overlay-lower"); add(rootfs.lowerDir.absolutePath)
+                add("--overlay-upper"); add(rootfs.activeUpperDir().absolutePath)
+                add("--run-dir"); add(rootfs.runDir.absolutePath)
+                add("--android-dir"); add(rootfs.savedAndroidFolderPath())
+                add("--fakeroot-file"); add(rootfs.fakerootFile.absolutePath)
+                add("--clean-env")
+                add("--sync-dns")
+                add("--")
+                add(shell); add("-lc"); add(command)
+            }
+            Thread {
+                val sb = StringBuilder("$ $command\n")
+                runCatching {
+                    val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+                    val proc = pb.start()
+                    activeProc = proc
+                    proc.inputStream.bufferedReader().forEachLine { line ->
+                        sb.append(line).append('\n')
+                        if (sb.length > 32768) sb.delete(0, sb.length - 32768)
+                        val snap = sb.toString()
+                        runOnUiThread {
+                            outputView.text = snap
+                            outScroll.post { outScroll.fullScroll(View.FOCUS_DOWN) }
+                        }
+                    }
+                    val rc = runCatching { proc.waitFor() }.getOrDefault(-1)
+                    sb.append("\n[exit=$rc]")
+                    val finalText = sb.toString()
+                    runOnUiThread {
+                        outputView.text = finalText
+                        outScroll.post { outScroll.fullScroll(View.FOCUS_DOWN) }
+                    }
+                }.onFailure { err ->
+                    runOnUiThread { outputView.text = "ERROR: ${err.message}" }
+                }
+            }.start()
+        }
+    }
+
     private fun showSettingsDialog() {
         val seamlessLabel = if (seamlessMode) "Seamless App Mode: ON" else "Seamless App Mode: OFF"
         val items = mutableListOf(
@@ -356,6 +478,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             "Reset OverlayFS Profile",
             "Battery Optimization",
             "Host Probe Diagnostics",
+            "Run Shell Command",
             "View Session Log",
         )
         if (sessionActive) items.add("Shut Down Desktop")
@@ -363,19 +486,20 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("DroidLinux")
             .setItems(items.toTypedArray()) { _, which ->
-                when (which) {
-                    0 -> pickRootfsTarball()
-                    1 -> pickSafAndroidFolder()
-                    2 -> {
+                when (items[which]) {
+                    "Import Rootfs (.tar.xz / .tar.gz / .tar)" -> pickRootfsTarball()
+                    "Link ~/Android Folder" -> pickSafAndroidFolder()
+                    seamlessLabel -> {
                         seamlessMode = !seamlessMode
                         refreshStartupState()
                         Toast.makeText(this, "Seamless mode: ${if (seamlessMode) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
                     }
-                    3 -> resetOverlayProfile()
-                    4 -> requestBatteryOptimizationExemption()
-                    5 -> startActivity(Intent(this, HostProbeActivity::class.java))
-                    6 -> showSessionLogDialog()
-                    7 -> shutdownDesktopSession()
+                    "Reset OverlayFS Profile" -> resetOverlayProfile()
+                    "Battery Optimization" -> requestBatteryOptimizationExemption()
+                    "Host Probe Diagnostics" -> startActivity(Intent(this, HostProbeActivity::class.java))
+                    "Run Shell Command" -> showRunCommandDialog()
+                    "View Session Log" -> showSessionLogDialog()
+                    "Shut Down Desktop" -> shutdownDesktopSession()
                 }
             }
             .setNegativeButton("Close", null)
