@@ -438,6 +438,7 @@ struct InputDispatchState {
     last_x: f64,
     last_y: f64,
     active_touch_id: Option<i32>,
+    cursor_surface_id: Option<u32>,
     start: Instant,
 }
 
@@ -621,6 +622,8 @@ fn handle_client(
     let mut fd_queue: VecDeque<RawFd> = VecDeque::new();
     let mut tmp = [0u8; 8192];
     let mut serial: u32 = 1;
+    let mut frame_trace_count: u32 = 0;
+    let mut shm_trace_count: u32 = 0;
     let mut inp = InputDispatchState {
         pointer_id: None,
         keyboard_id: None,
@@ -631,6 +634,7 @@ fn handle_client(
         last_x: 0.0,
         last_y: 0.0,
         active_touch_id: None,
+        cursor_surface_id: None,
         start: Instant::now(),
     };
     let mut output_id: Option<u32> = None;
@@ -772,7 +776,10 @@ fn handle_client(
                 (ObjectKind::Shm, 0) => {
                     if let (Some(pid), Some(size)) = (r.u32(), r.i32()) {
                         let fd = fd_queue.pop_front().unwrap_or(-1);
-                        wl_trace(&shared, trace_count, &format!("shm.create_pool id={pid} fd={fd} size={size}"));
+                        if shm_trace_count < 6 {
+                            shm_trace_count += 1;
+                            wl_trace(&shared, trace_count, &format!("shm.create_pool id={pid} fd={fd} size={size}"));
+                        }
                         objects.insert(pid, ObjectKind::ShmPool { fd, size: size.max(0) as usize });
                     }
                 }
@@ -781,7 +788,10 @@ fn handle_client(
                     if let (Some(bid), Some(off), Some(w), Some(h), Some(stride), Some(fmt)) =
                         (r.u32(), r.i32(), r.i32(), r.i32(), r.i32(), r.u32())
                     {
-                        wl_trace(&shared, trace_count, &format!("shm_pool.create_buffer id={bid} pool={obj_id} {w}x{h} stride={stride} fmt={fmt}"));
+                        if shm_trace_count < 6 {
+                            shm_trace_count += 1;
+                            wl_trace(&shared, trace_count, &format!("shm_pool.create_buffer id={bid} pool={obj_id} {w}x{h} stride={stride} fmt={fmt}"));
+                        }
                         objects.insert(
                             bid,
                             ObjectKind::BufferShm {
@@ -840,8 +850,8 @@ fn handle_client(
                         *attached_buffer = buf_id;
                     }
                 }
-                (ObjectKind::Surface { .. }, 2 | 4 | 5 | 9) => {
-                    // damage, set_opaque_region, set_input_region, damage_buffer (full-frame blit)
+                (ObjectKind::Surface { .. }, 2 | 4 | 5 | 9 | 10) => {
+                    // damage, set_opaque_region, set_input_region, damage_buffer, offset
                 }
                 (ObjectKind::Surface { .. }, 3) => {
                     // frame(callback)
@@ -886,22 +896,31 @@ fn handle_client(
                     };
 
                     if let Some(frame) = payload {
-                        wl_trace(&shared, trace_count, &format!("surface.commit surf={obj_id} buf={attached_buffer} -> FRAME"));
-                        let cb_opt = {
-                            let mut st = shared.lock().unwrap();
-                            st.frames_committed += 1;
-                            st.on_frame.clone()
-                        };
-                        if let Some(cb) = cb_opt {
-                            cb(frame);
+                        let is_cursor = inp.cursor_surface_id == Some(obj_id);
+                        let is_primary = !is_cursor
+                            && (inp.toplevel_surface_id.is_none()
+                                || inp.toplevel_surface_id == Some(obj_id));
+                        if is_primary {
+                            if frame_trace_count < 3 {
+                                frame_trace_count += 1;
+                                wl_trace(&shared, trace_count, &format!("surface.commit surf={obj_id} buf={attached_buffer} -> FRAME"));
+                            }
+                            let cb_opt = {
+                                let mut st = shared.lock().unwrap();
+                                st.frames_committed += 1;
+                                st.on_frame.clone()
+                            };
+                            if let Some(cb) = cb_opt {
+                                cb(frame);
+                            }
                         }
-                        // Release buffer immediately after copy/hand-off
+                        // Release buffer immediately after copy/hand-off (including cursor surfaces).
                         if attached_buffer != 0 {
                             let _ = send_event(&mut stream, WlEvent::new(attached_buffer, 0));
                         }
                     } else if attached_buffer != 0 {
                         wl_trace(&shared, trace_count, &format!("surface.commit surf={obj_id} buf={attached_buffer} -> NULL payload"));
-                    } else {
+                    } else if frame_trace_count < 1 {
                         wl_trace(&shared, trace_count, &format!("surface.commit surf={obj_id} (no buffer)"));
                     }
                 }
@@ -1073,7 +1092,11 @@ fn handle_client(
                     }
                 }
                 // wl_pointer.{set_cursor,release}
-                (ObjectKind::Pointer, 0) => {}
+                (ObjectKind::Pointer, 0) => {
+                    let _serial = r.u32();
+                    let surf = r.u32().unwrap_or(0);
+                    inp.cursor_surface_id = if surf == 0 { None } else { Some(surf) };
+                }
                 (ObjectKind::Pointer, 1) => {
                     if inp.pointer_id == Some(obj_id) {
                         inp.pointer_id = None;
