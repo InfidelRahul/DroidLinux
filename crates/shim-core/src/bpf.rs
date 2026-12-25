@@ -53,6 +53,7 @@ pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
     // Process / execution
     SYS_EXECVE,
     SYS_EXECVEAT,
+    SYS_EXIT_GROUP,
     // Leave clone/clone3 native (SECCOMP_RET_ALLOW): kernel copies seccomp filter + SIGSYS
     // handler automatically, whereas trapping clone with child_stack != 0 breaks pthread_create.
     // Protect shim-core's SIGSYS handler and 512 KiB sigaltstack from guest overrides,

@@ -58,6 +58,7 @@ pub struct ShimState {
     pub trace_syscalls: bool,
     pub trace_boot_remaining: u32,
     pub sandbox_trace_count: u32,
+    pub sandbox_child: bool,
     pub alt_stack_addr: usize,
     pub initialized: bool,
 }
@@ -77,6 +78,7 @@ impl ShimState {
             trace_syscalls: false,
             trace_boot_remaining: 0,
             sandbox_trace_count: 0,
+            sandbox_child: false,
             alt_stack_addr: 0,
             initialized: false,
         }
@@ -222,7 +224,7 @@ unsafe fn patch_statx(ptr: usize, state: &ShimState) {
 
 #[inline(never)]
 unsafe fn append_sandbox_log(state: &ShimState, msg: &[u8]) {
-    const MAX_SANDBOX_LOG_BYTES: i64 = 32 * 1024;
+    const MAX_SANDBOX_LOG_BYTES: i64 = 64 * 1024;
     if state.vfs.run_dir_len == 0 {
         log_stderr(msg);
         return;
@@ -258,7 +260,7 @@ unsafe fn append_sandbox_log(state: &ShimState, msg: &[u8]) {
 
 #[inline(never)]
 unsafe fn log_sandbox_call(state: &mut ShimState, name: &[u8], a0: usize, a1: usize, rc: isize) {
-    if state.sandbox_trace_count >= 32 {
+    if state.sandbox_trace_count >= 48 {
         return;
     }
     state.sandbox_trace_count += 1;
@@ -294,7 +296,7 @@ unsafe fn log_sandbox_call(state: &mut ShimState, name: &[u8], a0: usize, a1: us
 
 #[inline(never)]
 unsafe fn log_sandbox_path(state: &mut ShimState, name: &[u8], path: &[u8], rc: isize) {
-    if state.sandbox_trace_count >= 32 {
+    if state.sandbox_trace_count >= 48 {
         return;
     }
     state.sandbox_trace_count += 1;
@@ -507,13 +509,15 @@ fn do_openat(
     };
     if fd < 0 {
         let p = &raw[..len];
-        if eq_bytes(p, b"uid_map")
+        let is_id_map = eq_bytes(p, b"uid_map")
             || p.ends_with(b"/uid_map")
             || eq_bytes(p, b"gid_map")
             || p.ends_with(b"/gid_map")
             || eq_bytes(p, b"setgroups")
-            || p.ends_with(b"/setgroups")
-        {
+            || p.ends_with(b"/setgroups");
+        let is_sandbox_meta = state.sandbox_child
+            && (starts_with(p, b"/proc/") || starts_with(p, b"/dev/") || starts_with(p, b"/sys/"));
+        if is_id_map || is_sandbox_meta {
             unsafe { log_sandbox_path(state, b"openat_err", p, fd); }
         }
     }
@@ -732,6 +736,9 @@ fn do_execve(
                 close_cloexec_fds(state);
                 // Give each newly exec'd guest image a fresh sandbox trace budget.
                 state.sandbox_trace_count = 0;
+                if state.sandbox_child {
+                    log_sandbox_path(state, b"exec_ok", &path_buf[..path_len], arg_count as isize);
+                }
                 // Rewrite ucontext so rt_sigreturn jumps directly into the loaded guest image.
                 core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_PC) as *mut u64, img.entry_pc);
                 core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_SP) as *mut u64, img.stack_sp);
@@ -747,7 +754,7 @@ fn do_execve(
             0
         }
         Err(e) => {
-            if e != -ENOENT && e != -ENOTDIR {
+            if state.sandbox_child || (e != -ENOENT && e != -ENOTDIR) {
                 unsafe { log_sandbox_path(state, b"exec_err", &path_buf[..path_len], e); }
             }
             if state.trace_exec {
@@ -1939,6 +1946,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                     // Userland execve retains parent mappings (e.g. gnome-shell libraries/JS heap),
                     // so finite RLIMIT_AS/RLIMIT_DATA caps set in pre_exec (e.g. glycin) would fail
                     // execve("/usr/bin/bwrap") mmap() with -ENOMEM.
+                    state.sandbox_child = true;
                     log_sandbox_call(state, b"rlimit_skip", resource, cur as usize, 0);
                     return (0, false);
                 }
@@ -1957,6 +1965,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                     } else {
                         0
                     };
+                    state.sandbox_child = true;
                     log_sandbox_call(state, b"prlimit_skip", resource, cur as usize, old_rc);
                     return (old_rc, false);
                 }
@@ -1989,8 +1998,18 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                 *dst.add(n) = 0;
                 0
             } else {
-                sc5(SYS_PRCTL, a[0], a[1], a[2], a[3], a[4])
+                let rc = sc5(SYS_PRCTL, a[0], a[1], a[2], a[3], a[4]);
+                if state.sandbox_child && rc < 0 {
+                    log_sandbox_call(state, b"prctl_err", a[0], a[1], rc);
+                }
+                rc
             }
+        }
+        SYS_EXIT_GROUP => {
+            if state.sandbox_child {
+                log_sandbox_call(state, b"exit_group", a[0], 0, 0);
+            }
+            sc1(SYS_EXIT_GROUP, a[0])
         }
 
         // Process creation & execution
