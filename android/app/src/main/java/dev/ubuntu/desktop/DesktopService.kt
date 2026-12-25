@@ -205,6 +205,7 @@ class DesktopService : Service() {
             val powerMarker = File(rootfs.runDir, "power_action").apply { delete() }
             val systemBusSock = File(rootfs.runDir, "system_bus_socket").apply { delete() }
             val waylandTrace = File(rootfs.runDir, "wayland.log").apply { delete() }
+            val sandboxTrace = File(rootfs.runDir, "sandbox.log").apply { delete() }
 
             // 1. Start in-process Wayland compositor + AAudio + VA-API bridges
             val hostOk = runCatching {
@@ -298,12 +299,20 @@ class DesktopService : Service() {
             var loggedClient = false
             var loggedFrame = false
             var waylandLinesSeen = 0
+            var sandboxLinesSeen = 0
             while (running) {
                 if (waylandTrace.exists()) {
                     val wlLines = runCatching { waylandTrace.readLines() }.getOrDefault(emptyList())
                     if (wlLines.size > waylandLinesSeen) {
                         wlLines.drop(waylandLinesSeen).forEach { appendLog("[wayland] $it") }
                         waylandLinesSeen = wlLines.size
+                    }
+                }
+                if (sandboxTrace.exists()) {
+                    val sbLines = runCatching { sandboxTrace.readLines() }.getOrDefault(emptyList())
+                    if (sbLines.size > sandboxLinesSeen) {
+                        sbLines.drop(sandboxLinesSeen).forEach { appendLog("[linuxshim] sandbox $it") }
+                        sandboxLinesSeen = sbLines.size
                     }
                 }
                 if (!loggedClient) {

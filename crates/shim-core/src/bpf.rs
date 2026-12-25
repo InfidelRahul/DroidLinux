@@ -78,7 +78,7 @@ pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
     SYS_GETGROUPS,
     SYS_CAPGET,
     SYS_CAPSET,
-    // Network & mount
+    // Network, mount & sandbox namespace tracing
     SYS_BIND,
     SYS_CONNECT,
     SYS_GETSOCKOPT,
@@ -86,6 +86,10 @@ pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
     SYS_RECVMSG,
     SYS_MOUNT,
     SYS_UMOUNT2,
+    SYS_PIVOT_ROOT,
+    SYS_UNSHARE,
+    SYS_SETNS,
+    SYS_SECCOMP,
 ];
 
 /// SysV IPC syscalls trapped when `CONFIG_SYSVIPC` is absent or blocked by Android Zygote seccomp.
@@ -176,13 +180,13 @@ pub fn build_filter(
         jf: 0,
         k: CLONE_THREAD as u32,
     };
-    // [11] If CLONE_VM or CLONE_VFORK is set without CLONE_THREAD (vfork / posix_spawn) -> TRAP
-    // so handler strips CLONE_VM|CLONE_VFORK and prevents child execve from unmapping parent.
+    // [11] If CLONE_VM/CLONE_VFORK (without CLONE_THREAD) or CLONE_NEW* is set -> TRAP
+    // so handler isolates vfork/posix_spawn and records namespace creation errors.
     out[11] = SockFilter {
         code: BPF_JMP_JSET_K,
         jt: (trap_idx - 12) as u8,
         jf: 0,
-        k: (CLONE_VM | CLONE_VFORK) as u32,
+        k: (CLONE_VM | CLONE_VFORK | CLONE_NEW_MASK) as u32,
     };
     // [12] Plain fork() -> ALLOW natively.
     out[12] = SockFilter {

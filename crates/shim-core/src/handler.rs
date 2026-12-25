@@ -57,6 +57,7 @@ pub struct ShimState {
     pub trace_exec: bool,
     pub trace_syscalls: bool,
     pub trace_boot_remaining: u32,
+    pub sandbox_trace_count: u32,
     pub alt_stack_addr: usize,
     pub initialized: bool,
 }
@@ -75,6 +76,7 @@ impl ShimState {
             trace_exec: false,
             trace_syscalls: false,
             trace_boot_remaining: 0,
+            sandbox_trace_count: 0,
             alt_stack_addr: 0,
             initialized: false,
         }
@@ -218,6 +220,112 @@ unsafe fn patch_statx(ptr: usize, state: &ShimState) {
     core::ptr::write_unaligned(base.add(24) as *mut u32, gid);
 }
 
+#[inline(never)]
+unsafe fn append_sandbox_log(state: &ShimState, msg: &[u8]) {
+    const MAX_SANDBOX_LOG_BYTES: i64 = 32 * 1024;
+    if state.vfs.run_dir_len == 0 {
+        log_stderr(msg);
+        return;
+    }
+    let mut path = [0u8; PATH_MAX_LEN];
+    let p1 = match copy_slice(&mut path, 0, &state.vfs.run_dir_host[..state.vfs.run_dir_len]) {
+        Some(n) => n,
+        None => return,
+    };
+    let p2 = match copy_slice(&mut path, p1, b"/sandbox.log\0") {
+        Some(n) => n,
+        None => return,
+    };
+    let _ = p2;
+    let fd = sc4(
+        SYS_OPENAT,
+        AT_FDCWD as usize,
+        path.as_ptr() as usize,
+        O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
+        0o600,
+    );
+    if fd < 0 {
+        return;
+    }
+    let mut st = Stat::default();
+    if sc2(SYS_FSTAT, fd as usize, &mut st as *mut Stat as usize) == 0
+        && st.st_size < MAX_SANDBOX_LOG_BYTES
+    {
+        let _ = sc3(SYS_WRITE, fd as usize, msg.as_ptr() as usize, msg.len());
+    }
+    let _ = sc1(SYS_CLOSE, fd as usize);
+}
+
+#[inline(never)]
+unsafe fn log_sandbox_call(state: &mut ShimState, name: &[u8], a0: usize, a1: usize, rc: isize) {
+    if state.sandbox_trace_count >= 32 {
+        return;
+    }
+    state.sandbox_trace_count += 1;
+    let mut line = [0u8; 256];
+    let mut hbuf = [0u8; 18];
+    let mut nbuf = [0u8; 20];
+    let mut pos = 0usize;
+    macro_rules! push {
+        ($b:expr) => {
+            if let Some(np) = copy_slice(&mut line, pos, $b) {
+                pos = np;
+            }
+        };
+    }
+    push!(name);
+    push!(b" comm=");
+    let comm = state.vfs.comm();
+    push!(if comm.is_empty() { b"?" } else { comm });
+    push!(b" a0=");
+    push!(fmt_hex64(a0 as u64, &mut hbuf));
+    push!(b" a1=");
+    push!(fmt_hex64(a1 as u64, &mut hbuf));
+    push!(b" rc=");
+    if rc < 0 {
+        push!(b"-");
+        push!(fmt_u64((-rc) as u64, &mut nbuf));
+    } else {
+        push!(fmt_u64(rc as u64, &mut nbuf));
+    }
+    push!(b"\n");
+    append_sandbox_log(state, &line[..pos]);
+}
+
+#[inline(never)]
+unsafe fn log_sandbox_path(state: &mut ShimState, name: &[u8], path: &[u8], rc: isize) {
+    if state.sandbox_trace_count >= 32 {
+        return;
+    }
+    state.sandbox_trace_count += 1;
+    let mut line = [0u8; 320];
+    let mut nbuf = [0u8; 20];
+    let mut pos = 0usize;
+    macro_rules! push {
+        ($b:expr) => {
+            if let Some(np) = copy_slice(&mut line, pos, $b) {
+                pos = np;
+            }
+        };
+    }
+    push!(name);
+    push!(b" comm=");
+    let comm = state.vfs.comm();
+    push!(if comm.is_empty() { b"?" } else { comm });
+    push!(b" path=");
+    let plen = path.len().min(160);
+    push!(&path[..plen]);
+    push!(b" rc=");
+    if rc < 0 {
+        push!(b"-");
+        push!(fmt_u64((-rc) as u64, &mut nbuf));
+    } else {
+        push!(fmt_u64(rc as u64, &mut nbuf));
+    }
+    push!(b"\n");
+    append_sandbox_log(state, &line[..pos]);
+}
+
 fn do_openat(
     state: &mut ShimState,
     dirfd: i32,
@@ -252,7 +360,7 @@ fn do_openat(
         Err(e) => return e,
     };
 
-    match kind {
+    let fd = match kind {
         ResolvedKind::ProcMounts => open_synthetic_proc_mounts(&state.vfs),
         ResolvedKind::ProcSelfCmdline => open_synthetic_proc_cmdline(&state.vfs),
         ResolvedKind::ProcSelfComm => open_synthetic_proc_comm(&state.vfs),
@@ -396,7 +504,20 @@ fn do_openat(
             }
             fd
         }
+    };
+    if fd < 0 {
+        let p = &raw[..len];
+        if eq_bytes(p, b"uid_map")
+            || p.ends_with(b"/uid_map")
+            || eq_bytes(p, b"gid_map")
+            || p.ends_with(b"/gid_map")
+            || eq_bytes(p, b"setgroups")
+            || p.ends_with(b"/setgroups")
+        {
+            unsafe { log_sandbox_path(state, b"openat_err", p, fd); }
+        }
     }
+    fd
 }
 
 fn is_shim_internal_fd(state: &ShimState, fd: i32) -> bool {
@@ -624,6 +745,9 @@ fn do_execve(
             0
         }
         Err(e) => {
+            if e != -ENOENT && e != -ENOTDIR {
+                unsafe { log_sandbox_path(state, b"exec_err", &path_buf[..path_len], e); }
+            }
             if state.trace_exec {
                 let mut num = [0u8; 20];
                 log_stderr(b"[linuxshim exec err=");
@@ -1628,6 +1752,26 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             }
         }
         SYS_CHROOT | SYS_MOUNT | SYS_UMOUNT2 => 0,
+        SYS_PIVOT_ROOT => {
+            let rc = sc2(SYS_PIVOT_ROOT, a[0], a[1]);
+            log_sandbox_call(state, b"pivot_root", a[0], a[1], rc);
+            rc
+        }
+        SYS_UNSHARE => {
+            let rc = sc1(SYS_UNSHARE, a[0]);
+            log_sandbox_call(state, b"unshare", a[0], 0, rc);
+            rc
+        }
+        SYS_SETNS => {
+            let rc = sc2(SYS_SETNS, a[0], a[1]);
+            log_sandbox_call(state, b"setns", a[0], a[1], rc);
+            rc
+        }
+        SYS_SECCOMP => {
+            let rc = sc3(SYS_SECCOMP, a[0], a[1], a[2]);
+            log_sandbox_call(state, b"seccomp", a[0], a[1], rc);
+            rc
+        }
 
         // Virtual credentials
         SYS_GETUID => state.creds.ruid as isize,
@@ -1818,6 +1962,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
         SYS_CLONE => {
             let flags = a[0];
             let child_stack = a[1];
+            let is_newns = (flags & CLONE_NEW_MASK) != 0;
             if (flags & CLONE_THREAD) == 0 && (flags & (CLONE_VM | CLONE_VFORK)) != 0 {
                 // Convert vfork / posix_spawn(CLONE_VM|CLONE_VFORK) into an isolated COW fork so
                 // child execve never unmaps parent PT_LOAD segments or mutates shared SHIM state.
@@ -1826,6 +1971,9 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                 // glibc __clone(fn, child_stack, ...).
                 let safe_flags = flags & !(CLONE_VM | CLONE_VFORK);
                 let rc = sc5(SYS_CLONE, safe_flags, 0, a[2], a[3], a[4]);
+                if is_newns && rc != 0 {
+                    log_sandbox_call(state, b"clone_new", flags, child_stack, rc);
+                }
                 if rc == 0 && child_stack != 0 {
                     core::ptr::write_unaligned(
                         uctx.add(UCONTEXT_OFF_SP) as *mut u64,
@@ -1834,7 +1982,11 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                 }
                 rc
             } else {
-                sc5(SYS_CLONE, flags, child_stack, a[2], a[3], a[4])
+                let rc = sc5(SYS_CLONE, flags, child_stack, a[2], a[3], a[4]);
+                if is_newns && rc != 0 {
+                    log_sandbox_call(state, b"clone_new", flags, child_stack, rc);
+                }
+                rc
             }
         }
         SYS_CLONE3 => -ENOSYS,

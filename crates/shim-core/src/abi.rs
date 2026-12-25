@@ -15,6 +15,7 @@ pub const SYS_LINKAT: usize = 37;
 pub const SYS_RENAMEAT: usize = 38;
 pub const SYS_UMOUNT2: usize = 39;
 pub const SYS_MOUNT: usize = 40;
+pub const SYS_PIVOT_ROOT: usize = 41;
 pub const SYS_STATFS: usize = 43;
 pub const SYS_TRUNCATE: usize = 45;
 pub const SYS_FTRUNCATE: usize = 46;
@@ -40,6 +41,7 @@ pub const SYS_CAPGET: usize = 90;
 pub const SYS_CAPSET: usize = 91;
 pub const SYS_EXIT: usize = 93;
 pub const SYS_EXIT_GROUP: usize = 94;
+pub const SYS_UNSHARE: usize = 97;
 pub const SYS_SET_ROBUST_LIST: usize = 99;
 pub const SYS_GET_ROBUST_LIST: usize = 100;
 pub const SYS_SIGALTSTACK: usize = 132;
@@ -79,6 +81,7 @@ pub const SYS_EXECVE: usize = 221;
 pub const SYS_MMAP: usize = 222;
 pub const SYS_MPROTECT: usize = 226;
 pub const SYS_WAIT4: usize = 260;
+pub const SYS_SETNS: usize = 268;
 pub const SYS_RENAMEAT2: usize = 276;
 pub const SYS_SECCOMP: usize = 277;
 pub const SYS_MEMFD_CREATE: usize = 279;
@@ -159,6 +162,20 @@ pub const MAP_ANONYMOUS: usize = 0x20;
 pub const CLONE_VM: usize = 0x0000_0100;
 pub const CLONE_VFORK: usize = 0x0000_4000;
 pub const CLONE_THREAD: usize = 0x0001_0000;
+pub const CLONE_NEWNS: usize = 0x0002_0000;
+pub const CLONE_NEWCGROUP: usize = 0x0200_0000;
+pub const CLONE_NEWUTS: usize = 0x0400_0000;
+pub const CLONE_NEWIPC: usize = 0x0800_0000;
+pub const CLONE_NEWUSER: usize = 0x1000_0000;
+pub const CLONE_NEWPID: usize = 0x2000_0000;
+pub const CLONE_NEWNET: usize = 0x4000_0000;
+pub const CLONE_NEW_MASK: usize = CLONE_NEWNS
+    | CLONE_NEWCGROUP
+    | CLONE_NEWUTS
+    | CLONE_NEWIPC
+    | CLONE_NEWUSER
+    | CLONE_NEWPID
+    | CLONE_NEWNET;
 
 // Signal / seccomp
 pub const SIGSYS: usize = 31;
