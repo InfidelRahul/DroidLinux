@@ -82,6 +82,12 @@ pub struct VfsState {
     pub android_dir_host: [u8; PATH_MAX_LEN],
     pub android_dir_len: usize,
 
+    // Configured guest user identity & home directory (distro-agnostic).
+    pub xdg_uid: u32,
+    pub xdg_gid: u32,
+    pub home_guest: [u8; PATH_MAX_LEN],
+    pub home_guest_len: usize,
+
     // Pre-opened `O_PATH | O_DIRECTORY | O_CLOEXEC` prefix cache.
     pub prefix_cache: [PrefixEntry; 6],
 
@@ -131,6 +137,10 @@ impl VfsState {
             run_dir_len: 0,
             android_dir_host: [0u8; PATH_MAX_LEN],
             android_dir_len: 0,
+            xdg_uid: 1000,
+            xdg_gid: 1000,
+            home_guest: [0u8; PATH_MAX_LEN],
+            home_guest_len: 0,
             prefix_cache: empty_prefix_cache(),
             cwd_guest,
             cwd_len: 1,
@@ -184,6 +194,16 @@ impl VfsState {
     pub fn set_android_dir(&mut self, host_path: &[u8]) -> Result<(), isize> {
         self.android_dir_len = copy_into_nul(&mut self.android_dir_host, host_path)?;
         Ok(())
+    }
+
+    pub fn set_guest_user_dirs(&mut self, uid: u32, gid: u32, home: &[u8]) {
+        self.xdg_uid = uid;
+        self.xdg_gid = gid;
+        if !home.is_empty() && home[0] == b'/' {
+            if let Ok(n) = copy_into_nul(&mut self.home_guest, home) {
+                self.home_guest_len = n;
+            }
+        }
     }
 
     pub fn set_cwd(&mut self, guest_path: &[u8]) -> Result<(), isize> {
@@ -356,21 +376,60 @@ impl VfsState {
             return Ok(Some((ResolvedKind::HostPath, n)));
         }
 
-        // /run/user/1000 -> <run_dir>/user-1000 (XDG_RUNTIME_DIR)
-        if self.run_dir_len > 0 && starts_with_component(norm, b"/run/user/1000") {
-            let suffix = &norm[b"/run/user/1000".len()..];
-            let n = join_host_path(
-                out,
-                &self.run_dir_host[..self.run_dir_len],
-                b"/user-1000",
-                suffix,
-            )?;
-            return Ok(Some((ResolvedKind::HostPath, n)));
+        // /run/user/<uid> -> <run_dir>/user-<uid> (XDG_RUNTIME_DIR)
+        if self.run_dir_len > 0 {
+            let mut nbuf = [0u8; 20];
+            let uid_s = fmt_u64(self.xdg_uid as u64, &mut nbuf);
+            let mut gprefix = [0u8; 48];
+            let mut hsub = [0u8; 48];
+            if let (Some(gp1), Some(hs1)) = (
+                copy_slice(&mut gprefix, 0, b"/run/user/"),
+                copy_slice(&mut hsub, 0, b"/user-"),
+            ) {
+                if let (Some(gp2), Some(hs2)) = (
+                    copy_slice(&mut gprefix, gp1, uid_s),
+                    copy_slice(&mut hsub, hs1, uid_s),
+                ) {
+                    if starts_with_component(norm, &gprefix[..gp2]) {
+                        let suffix = &norm[gp2..];
+                        let n = join_host_path(
+                            out,
+                            &self.run_dir_host[..self.run_dir_len],
+                            &hsub[..hs2],
+                            suffix,
+                        )?;
+                        return Ok(Some((ResolvedKind::HostPath, n)));
+                    }
+                }
+            }
         }
 
-        // Scoped SAF folder ~/Android (/home/ubuntu/Android or /root/Android)
+        // Scoped SAF folder ~/Android (<home_guest>/Android or /root/Android)
         if self.android_dir_len > 0 {
-            for prefix in [b"/home/ubuntu/Android".as_slice(), b"/root/Android".as_slice()] {
+            let mut home_android = [0u8; PATH_MAX_LEN];
+            let home_android_len = if self.home_guest_len > 1 {
+                copy_slice(&mut home_android, 0, &self.home_guest[..self.home_guest_len])
+                    .and_then(|p| copy_slice(&mut home_android, p, b"/Android"))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if home_android_len > 0 && starts_with_component(norm, &home_android[..home_android_len]) {
+                let suffix = &norm[home_android_len..];
+                let n = join_host_path(
+                    out,
+                    &self.android_dir_host[..self.android_dir_len],
+                    b"",
+                    suffix,
+                )?;
+                return Ok(Some((ResolvedKind::HostPath, n)));
+            }
+            let fallback = if home_android_len == 0 {
+                [b"/home/ubuntu/Android".as_slice(), b"/root/Android".as_slice()]
+            } else {
+                [b"/root/Android".as_slice(), b"/root/Android".as_slice()]
+            };
+            for prefix in fallback {
                 if starts_with_component(norm, prefix) {
                     let suffix = &norm[prefix.len()..];
                     let n = join_host_path(

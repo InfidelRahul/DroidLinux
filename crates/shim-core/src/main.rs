@@ -13,7 +13,7 @@ use shim_core::elf_loader::{load_guest_exec, CredValues, MAX_EXEC_ARGS, MAX_EXEC
 use shim_core::fakeroot_bridge::init_arena;
 use shim_core::handler::{activate_runtime, state_mut};
 use shim_core::proc_net::sync_dns_resolv_conf;
-use shim_core::syscall::{copy_cstr, cstr_len, eq_bytes, fmt_hex64, log_stderr, sc1};
+use shim_core::syscall::{copy_cstr, copy_slice, cstr_len, eq_bytes, fmt_hex64, fmt_u64, log_stderr, sc1};
 
 // Link platform libc solely for CRT startup (`__libc_init`) and leaf `memcpy`/`memset`.
 // All syscalls inside `shim-core` go exclusively through `raw_host_syscall`.
@@ -90,11 +90,26 @@ fn cstr_slice<'a>(ptr: *const u8) -> &'a [u8] {
 
 fn print_usage() {
     log_stderr(
-        b"Usage: linuxshim [--root] [--rootfs DIR] [--overlay-lower DIR --overlay-upper DIR]\n\
+        b"Usage: linuxshim [--root] [--uid N] [--gid N] [--user NAME] [--home PATH] [--shell PATH]\n\
+          \x20                 [--env KEY=VAL]... [--rootfs DIR] [--overlay-lower DIR --overlay-upper DIR]\n\
           \x20                 [--run-dir DIR] [--android-dir DIR] [--preload SO] [--box64 BIN]\n\
           \x20                 [--fakeroot-file PATH] [--fakeroot-fd FD]\n\
           \x20                 [--clean-env] [--trace-exec] [--no-sysv-trap] [--sync-dns] -- <guest_cmd> [args...]\n",
     );
+}
+
+fn parse_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+    }
+    Some(val)
 }
 
 #[no_mangle]
@@ -123,6 +138,13 @@ pub extern "C" fn main(
     let mut box64_arg: Option<&[u8]> = None;
     let mut fakeroot_file: Option<&[u8]> = None;
     let mut fakeroot_fd: Option<i32> = None;
+    let mut uid_arg: Option<u32> = None;
+    let mut gid_arg: Option<u32> = None;
+    let mut user_arg: Option<&[u8]> = None;
+    let mut home_arg: Option<&[u8]> = None;
+    let mut shell_arg: Option<&[u8]> = None;
+    let mut extra_envs: [&[u8]; 32] = [&[]; 32];
+    let mut extra_env_count = 0usize;
     let mut guest_idx = 0usize;
 
     let mut i = 1usize;
@@ -133,6 +155,27 @@ pub extern "C" fn main(
             break;
         } else if eq_bytes(arg, b"--root") {
             root_mode = true;
+        } else if eq_bytes(arg, b"--uid") && (i + 1) < argc as usize {
+            i += 1;
+            uid_arg = parse_u32(cstr_slice(unsafe { *argv.add(i) }));
+        } else if eq_bytes(arg, b"--gid") && (i + 1) < argc as usize {
+            i += 1;
+            gid_arg = parse_u32(cstr_slice(unsafe { *argv.add(i) }));
+        } else if eq_bytes(arg, b"--user") && (i + 1) < argc as usize {
+            i += 1;
+            user_arg = Some(cstr_slice(unsafe { *argv.add(i) }));
+        } else if eq_bytes(arg, b"--home") && (i + 1) < argc as usize {
+            i += 1;
+            home_arg = Some(cstr_slice(unsafe { *argv.add(i) }));
+        } else if eq_bytes(arg, b"--shell") && (i + 1) < argc as usize {
+            i += 1;
+            shell_arg = Some(cstr_slice(unsafe { *argv.add(i) }));
+        } else if eq_bytes(arg, b"--env") && (i + 1) < argc as usize {
+            i += 1;
+            if extra_env_count < extra_envs.len() {
+                extra_envs[extra_env_count] = cstr_slice(unsafe { *argv.add(i) });
+                extra_env_count += 1;
+            }
         } else if eq_bytes(arg, b"--no-sysv-trap") {
             trap_sysv = false;
         } else if eq_bytes(arg, b"--sync-dns") {
@@ -193,7 +236,25 @@ pub extern "C" fn main(
     }
 
     let state = unsafe { state_mut() };
-    state.creds.set_root(root_mode);
+    let guest_uid = uid_arg.unwrap_or(1000);
+    let guest_gid = gid_arg.unwrap_or(guest_uid);
+    let guest_user = if root_mode {
+        b"root".as_slice()
+    } else {
+        user_arg.unwrap_or(b"user")
+    };
+    let guest_home = if root_mode {
+        b"/root".as_slice()
+    } else {
+        home_arg.unwrap_or(b"/home/user")
+    };
+    let guest_shell = shell_arg.unwrap_or(b"/bin/sh");
+    if root_mode {
+        state.creds.set_root(true);
+    } else {
+        state.creds.set_ids(guest_uid, guest_gid);
+    }
+    state.vfs.set_guest_user_dirs(guest_uid, guest_gid, guest_home);
     state.trace_exec = trace_exec;
     state.trace_syscalls = trace_syscalls;
     if trace_exec {
@@ -250,34 +311,48 @@ pub extern "C" fn main(
 
     let mut env_slices: [&[u8]; MAX_EXEC_ENVS] = [&[]; MAX_EXEC_ENVS];
     let mut env_count = 0usize;
+    let mut home_kv = [0u8; PATH_MAX_LEN];
+    let mut user_kv = [0u8; 128];
+    let mut logname_kv = [0u8; 128];
+    let mut shell_kv = [0u8; PATH_MAX_LEN];
+    let mut xdg_kv = [0u8; 64];
     if clean_env {
-        // Provide a clean Ubuntu desktop environment free of Android LD_*/BOOTCLASSPATH vars.
-        const GUEST_ENV: &[&[u8]] = &[
+        // Minimal OS-agnostic POSIX + Android-bridge defaults only; each guest OS owns
+        // its desktop, renderer, theme, and service environment via boot.conf or init scripts.
+        const BASE_ENV: &[&[u8]] = &[
             b"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            b"HOME=/home/ubuntu",
-            b"USER=ubuntu",
-            b"LOGNAME=ubuntu",
-            b"SHELL=/bin/bash",
             b"TERM=xterm-256color",
             b"LANG=C.UTF-8",
-            b"XDG_RUNTIME_DIR=/run/user/1000",
-            b"XDG_SESSION_TYPE=wayland",
-            b"XDG_CURRENT_DESKTOP=GNOME",
             b"WAYLAND_DISPLAY=/run/android-bridge/wayland-0",
-            b"DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket",
-            b"LIBGL_ALWAYS_SOFTWARE=1",
-            b"GSK_RENDERER=cairo",
         ];
-        let mut g = 0usize;
-        while g < GUEST_ENV.len() && env_count < MAX_EXEC_ENVS {
-            env_slices[env_count] = GUEST_ENV[g];
-            env_count += 1;
-            g += 1;
+        for &e in BASE_ENV {
+            if env_count < MAX_EXEC_ENVS {
+                env_slices[env_count] = e;
+                env_count += 1;
+            }
         }
-        if root_mode {
-            env_slices[1] = b"HOME=/root";
-            env_slices[2] = b"USER=root";
-            env_slices[3] = b"LOGNAME=root";
+        if let Some(n) = copy_slice(&mut home_kv, 0, b"HOME=").and_then(|p| copy_slice(&mut home_kv, p, guest_home)) {
+            if env_count < MAX_EXEC_ENVS { env_slices[env_count] = &home_kv[..n]; env_count += 1; }
+        }
+        if let Some(n) = copy_slice(&mut user_kv, 0, b"USER=").and_then(|p| copy_slice(&mut user_kv, p, guest_user)) {
+            if env_count < MAX_EXEC_ENVS { env_slices[env_count] = &user_kv[..n]; env_count += 1; }
+        }
+        if let Some(n) = copy_slice(&mut logname_kv, 0, b"LOGNAME=").and_then(|p| copy_slice(&mut logname_kv, p, guest_user)) {
+            if env_count < MAX_EXEC_ENVS { env_slices[env_count] = &logname_kv[..n]; env_count += 1; }
+        }
+        if let Some(n) = copy_slice(&mut shell_kv, 0, b"SHELL=").and_then(|p| copy_slice(&mut shell_kv, p, guest_shell)) {
+            if env_count < MAX_EXEC_ENVS { env_slices[env_count] = &shell_kv[..n]; env_count += 1; }
+        }
+        let mut ubuf = [0u8; 20];
+        let uid_s = fmt_u64(guest_uid as u64, &mut ubuf);
+        if let Some(n) = copy_slice(&mut xdg_kv, 0, b"XDG_RUNTIME_DIR=/run/user/").and_then(|p| copy_slice(&mut xdg_kv, p, uid_s)) {
+            if env_count < MAX_EXEC_ENVS { env_slices[env_count] = &xdg_kv[..n]; env_count += 1; }
+        }
+        let mut ei = 0usize;
+        while ei < extra_env_count && env_count < MAX_EXEC_ENVS {
+            env_slices[env_count] = extra_envs[ei];
+            env_count += 1;
+            ei += 1;
         }
     } else if !envp.is_null() {
         let mut env_i = 0usize;

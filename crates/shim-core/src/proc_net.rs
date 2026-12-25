@@ -60,6 +60,18 @@ impl CredState {
         }
     }
 
+    pub fn set_ids(&mut self, uid: u32, gid: u32) {
+        self.ruid = uid;
+        self.euid = uid;
+        self.suid = uid;
+        self.rgid = gid;
+        self.egid = gid;
+        self.sgid = gid;
+        self.groups = [0u32; MAX_GROUPS];
+        self.groups[0] = gid;
+        self.group_count = 1;
+    }
+
     pub fn setresuid(&mut self, r: u32, e: u32, s: u32) -> isize {
         if r != u32::MAX {
             self.ruid = r;
@@ -277,15 +289,37 @@ pub fn open_synthetic_proc_mounts(vfs: &VfsState) -> isize {
         )
     };
 
-    let content = b"\
+    const HEAD: &[u8] = b"\
 rootfs / ext4 rw,relatime 0 0\n\
 proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n\
 sysfs /sys sysfs ro,nosuid,nodev,noexec,relatime 0 0\n\
 tmpfs /dev/shm tmpfs rw,nosuid,nodev,mode=1777 0 0\n\
-tmpfs /run/user/1000 tmpfs rw,nosuid,nodev,mode=0700,uid=1000,gid=1000 0 0\n\
+tmpfs /run/user/";
+    const TAIL: &[u8] = b"\n\
 tmpfs /run/android-bridge tmpfs rw,nosuid,nodev,mode=0700 0 0\n";
+    let mut line = [0u8; 512];
+    let mut ubuf = [0u8; 20];
+    let mut gbuf = [0u8; 20];
+    let uid_s = fmt_u64(vfs.xdg_uid as u64, &mut ubuf);
+    let gid_s = fmt_u64(vfs.xdg_gid as u64, &mut gbuf);
+    let mut pos = 0usize;
+    macro_rules! push {
+        ($b:expr) => {
+            if let Some(np) = copy_slice(&mut line, pos, $b) {
+                pos = np;
+            }
+        };
+    }
+    push!(HEAD);
+    push!(uid_s);
+    push!(b" tmpfs rw,nosuid,nodev,mode=0700,uid=");
+    push!(uid_s);
+    push!(b",gid=");
+    push!(gid_s);
+    push!(b" 0 0");
+    push!(TAIL);
 
-    let _ = unsafe { sc3(SYS_WRITE, fd as usize, content.as_ptr() as usize, content.len()) };
+    let _ = unsafe { sc3(SYS_WRITE, fd as usize, line.as_ptr() as usize, pos) };
     let _ = unsafe { sc3(SYS_LSEEK, fd as usize, 0, SEEK_SET) };
     fd
 }
