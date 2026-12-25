@@ -22,6 +22,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -156,6 +157,13 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         presentation = null
         io.shutdownNow()
         super.onDestroy()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && sessionActive) {
+            setImmersiveFullscreen(true)
+        }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
@@ -317,6 +325,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
         startForegroundService(intent)
         sessionActive = true
+        setImmersiveFullscreen(true)
         startupOverlay.visibility = View.GONE
         bootSpinner.visibility = View.VISIBLE
         bootStatusText.text = "Starting Ubuntu desktop…"
@@ -337,6 +346,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
         startService(intent)
         sessionActive = false
+        setImmersiveFullscreen(false)
         floatingChip.visibility = View.GONE
         bootOverlay.visibility = View.GONE
         trackpadBanner.visibility = View.GONE
@@ -431,6 +441,31 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             runCatching { startActivity(intent) }
         } else {
             Toast.makeText(this, "Already exempt from battery optimization", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun setImmersiveFullscreen(enabled: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val controller = window.insetsController ?: return
+            if (enabled) {
+                controller.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            } else {
+                controller.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = if (enabled) {
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            } else {
+                View.SYSTEM_UI_FLAG_VISIBLE
+            }
         }
     }
 
