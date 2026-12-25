@@ -272,9 +272,19 @@ impl Drop for SurfaceTarget {
     }
 }
 
+struct LastShmFrame {
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+    pixels: Vec<u8>,
+}
+
 struct HostState {
     compositor: Option<Arc<WaylandCompositor>>,
     target: Arc<Mutex<Option<SurfaceTarget>>>,
+    last_frame: Arc<Mutex<Option<LastShmFrame>>>,
+    log_path: String,
 }
 
 static HOST: Mutex<Option<HostState>> = Mutex::new(None);
@@ -361,22 +371,28 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStartHost(
     let initial_target = PENDING_TARGET.lock().unwrap().take();
     let had_surface = initial_target.is_some();
     let target = Arc::new(Mutex::new(initial_target));
+    let last_frame = Arc::new(Mutex::new(None));
     let cb_target = Arc::clone(&target);
+    let cb_last_frame = Arc::clone(&last_frame);
     let log_path = format!("{run_dir}/wayland.log");
+    let cb_log_path = log_path.clone();
     append_diag(Some(&log_path), &format!("host.start surface_attached={had_surface}"));
-    comp.set_frame_callback(Arc::new(move |frame| {
-        if let Ok(guard) = cb_target.lock() {
-            if let Some(ref surf) = *guard {
-                match frame {
-                    FramePayload::Shm { width, height, stride, format, pixels, .. } => {
-                        surf.blit_shm(width, height, stride, format, &pixels, Some(&log_path));
-                    }
-                    FramePayload::DmaBuf { fd, acquire_fence_fd, .. } => {
-                        surf.submit_dmabuf(fd, acquire_fence_fd);
-                    }
+    comp.set_frame_callback(Arc::new(move |frame| match frame {
+        FramePayload::Shm { width, height, stride, format, pixels, .. } => {
+            if let Ok(guard) = cb_target.lock() {
+                if let Some(ref surf) = *guard {
+                    surf.blit_shm(width, height, stride, format, &pixels, Some(&cb_log_path));
                 }
-            } else if !BLIT_ERR_LOGGED.swap(true, Ordering::Relaxed) {
-                append_diag(Some(&log_path), "blit SKIP target=None");
+            }
+            if let Ok(mut lf) = cb_last_frame.lock() {
+                *lf = Some(LastShmFrame { width, height, stride, format, pixels });
+            }
+        }
+        FramePayload::DmaBuf { fd, acquire_fence_fd, .. } => {
+            if let Ok(guard) = cb_target.lock() {
+                if let Some(ref surf) = *guard {
+                    surf.submit_dmabuf(fd, acquire_fence_fd);
+                }
             }
         }
     }));
@@ -394,7 +410,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStartHost(
         let _ = run_vaapi_bridge(&v_dir);
     });
 
-    *host_guard = Some(HostState { compositor: Some(comp), target });
+    *host_guard = Some(HostState { compositor: Some(comp), target, last_frame, log_path });
     drop(host_guard);
     1
 }
@@ -422,13 +438,34 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeAttachSurfac
     surface: JObject,
 ) {
     if let Some(tgt) = SurfaceTarget::from_surface(env, surface) {
-        if let Ok(guard) = HOST.lock() {
-            if let Some(ref st) = *guard {
-                *st.target.lock().unwrap() = Some(tgt);
+        let host_refs = HOST.lock().ok().and_then(|guard| {
+            guard.as_ref().map(|st| {
+                (Arc::clone(&st.target), Arc::clone(&st.last_frame), st.log_path.clone())
+            })
+        });
+        if let Some((target_arc, last_arc, log_path)) = host_refs {
+            // Re-blit the last committed wl_shm frame on resume so returning from background
+            // shows the live desktop immediately even when the guest compositor is idle.
+            let cached = last_arc.lock().ok().and_then(|lf| {
+                lf.as_ref().map(|f| LastShmFrame {
+                    width: f.width,
+                    height: f.height,
+                    stride: f.stride,
+                    format: f.format,
+                    pixels: f.pixels.clone(),
+                })
+            });
+            let mut tg = target_arc.lock().unwrap();
+            if let Some(ref f) = cached {
+                append_diag(Some(&log_path), "surface.attach reblit=true");
+                tgt.blit_shm(f.width, f.height, f.stride, f.format, &f.pixels, Some(&log_path));
             } else {
-                // `surfaceCreated()` normally fires before `nativeStartHost()` is called.
-                *PENDING_TARGET.lock().unwrap() = Some(tgt);
+                append_diag(Some(&log_path), "surface.attach reblit=false");
             }
+            *tg = Some(tgt);
+        } else {
+            // `surfaceCreated()` normally fires before `nativeStartHost()` is called.
+            *PENDING_TARGET.lock().unwrap() = Some(tgt);
         }
     }
 }
