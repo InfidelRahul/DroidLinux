@@ -95,7 +95,8 @@ class DesktopService : Service() {
     }
 
     private fun categorizeAndFilter(line: String): String? {
-        if (line.startsWith("[linuxshim] [linuxshim exec ok]") ||
+        if (line == "[linuxshim]" ||
+            line.startsWith("[linuxshim] [linuxshim exec ok]") ||
             line.startsWith("[linuxshim] [linuxshim exec err=") ||
             line.startsWith("[linuxshim] [sys nr=") ||
             line.startsWith("[linuxshim]   openat:") ||
