@@ -22,7 +22,7 @@ import java.util.concurrent.Executors
  *  - `wayland-bridge` + `aaudio.sock` + `vaapi.sock` (hosted via `NativeBridge`)
  *  - `liblogindshim.so` (`org.freedesktop.login1`)
  *  - `libgpuhost.so` (Vulkan Venus/PanVK proxy & GPU selector)
- *  - `liblinuxshim.so` (`--clean-env`, nested `gnome-shell --headless --no-x11 --wayland-display wayland-1`)
+ *  - `liblinuxshim.so` (`--clean-env`, runs guest `/etc/droidlinux/boot.conf` `INIT` or detected entrypoint)
  *
  * Streams all stdout/stderr into `files/run/session.log` so boot issues are immediately visible.
  */
@@ -54,7 +54,7 @@ class DesktopService : Service() {
                 val refresh = intent.getIntExtra(EXTRA_REFRESH_HZ, 0).takeIf { it > 0 } ?: fallbackHz
                 val seamless = intent.getBooleanExtra(EXTRA_SEAMLESS, false)
                 val appCmd = intent.getStringExtra(EXTRA_APP_CMD)
-                startForeground(NOTIFICATION_ID, buildNotification("Starting Ubuntu 26.04.1 LTS…"))
+                startForeground(NOTIFICATION_ID, buildNotification("Starting Linux OS…"))
                 startDesktop(width, height, refresh, seamless, appCmd)
             }
         }
@@ -181,11 +181,12 @@ class DesktopService : Service() {
         if (running) return
         running = true
         executor.execute {
-            rootfs.ensureRuntimeDirs()
+            val boot = rootfs.resolveBootConfig()
+            rootfs.ensureRuntimeDirs(boot.uid)
             rootfs.sessionLogFile.writeText("")
             File(rootfs.runDir, "session-raw.log").writeText("")
-            appendLog("[service] DroidLinux session starting (${width}x${height} @ ${refreshHz}Hz, seamless=$seamless)")
-            rootfs.applyMinimalGuestPrep(width, height)
+            appendLog("[service] Booting ${boot.name} (${width}x${height} @ ${refreshHz}Hz, user=${boot.user}:${boot.uid}, seamless=$seamless)")
+            rootfs.applyMinimalGuestPrep(boot.uid, boot.home)
 
             val nativeDir = File(applicationInfo.nativeLibraryDir)
             val runDir = rootfs.runDir.absolutePath
@@ -210,47 +211,19 @@ class DesktopService : Service() {
                 spawn("gpu-host", listOf(gpuBin.absolutePath, "--run-dir", runDir))
             }
 
-            // 3. Launch Linux guest inside linuxshim with clean Linux env
+            // 3. Launch Linux guest inside linuxshim — OS owns packages, login, session, and desktop.
             val shimBin = File(nativeDir, "liblinuxshim.so")
-            val bashExists = File(rootfs.lowerDir, "bin/bash").exists() ||
-                File(rootfs.lowerDir, "usr/bin/bash").exists()
             val guestCmd = if (seamless && !appCmd.isNullOrBlank()) {
-                listOf("/bin/bash", "-lc", appCmd)
-            } else if (bashExists) {
-                listOf("/bin/bash", "/usr/local/bin/droidlinux-gnome-session")
+                val shell = if (File(rootfs.lowerDir, "bin/bash").exists() || File(rootfs.lowerDir, "usr/bin/bash").exists()) "/bin/bash" else "/bin/sh"
+                listOf(shell, "-lc", appCmd)
             } else {
-                listOf("/bin/sh", "/usr/local/bin/droidlinux-gnome-session")
+                boot.initCmd
             }
 
             if (shimBin.exists() && rootfs.isRootfsReady()) {
-                // Pre-flight check & install missing Ubuntu packages (e.g. mutter-dev-bin, dbus-x11)
-                // as virtual root before launching the non-root GNOME session.
-                val pkgScript = File(rootfs.lowerDir, "usr/local/bin/droidlinux-check-packages")
-                if (!seamless && pkgScript.exists()) {
-                    appendLog("[service] Checking required Ubuntu packages…")
-                    val pkgCmd = listOf(
-                        shimBin.absolutePath,
-                        "--root",
-                        "--overlay-lower", rootfs.lowerDir.absolutePath,
-                        "--overlay-upper", rootfs.activeUpperDir().absolutePath,
-                        "--run-dir", runDir,
-                        "--android-dir", rootfs.savedAndroidFolderPath(),
-                        "--fakeroot-file", rootfs.fakerootFile.absolutePath,
-                        "--clean-env",
-                        "--sync-dns",
-                        "--",
-                        "/bin/bash",
-                        "/usr/local/bin/droidlinux-check-packages",
-                    )
-                    val pkgRc = runBlockingProcess("pkg-setup", pkgCmd)
-                    if (!running) return@execute
-                    if (pkgRc != 0) {
-                        appendLog("[service] WARNING: droidlinux-check-packages exited with code=$pkgRc")
-                    }
-                }
-
                 val cmd = buildList {
                     add(shimBin.absolutePath)
+                    if (boot.runAsRoot) add("--root")
                     add("--overlay-lower"); add(rootfs.lowerDir.absolutePath)
                     add("--overlay-upper"); add(rootfs.activeUpperDir().absolutePath)
                     add("--run-dir"); add(runDir)
@@ -262,13 +235,12 @@ class DesktopService : Service() {
                     addAll(guestCmd)
                 }
                 appendLog("[service] Spawning guest: ${guestCmd.joinToString(" ")}")
-                spawn("linuxshim", cmd, trackExit = true)
+                spawn("linuxshim", cmd, boot.uid, boot.gid, trackExit = true)
             } else {
                 appendLog("[service] ERROR: missing liblinuxshim.so (${shimBin.exists()}) or rootfs (${rootfs.isRootfsReady()})")
             }
 
-            // 4. Attach logind-shim once guest dbus-daemon creates files/run/system_bus_socket
-            // (passing --auth-uid 1000 so SASL EXTERNAL matches linuxshim's virtual SO_PEERCRED).
+            // 4. Attach logind-shim only if the guest OS brings up a system D-Bus socket.
             val logindBin = File(nativeDir, "liblogindshim.so")
             if (logindBin.exists()) {
                 Thread({
@@ -277,17 +249,19 @@ class DesktopService : Service() {
                         if (systemBusSock.exists()) {
                             runCatching { Thread.sleep(100) }
                             if (!running) return@Thread
-                            appendLog("[service] Attaching logind-shim to ${systemBusSock.absolutePath}")
+                            appendLog("[service] Attaching logind-shim (user=${boot.user}, uid=${boot.uid})")
                             spawn(
                                 "logind-shim",
                                 listOf(
                                     logindBin.absolutePath,
                                     "--bus-socket", systemBusSock.absolutePath,
-                                    "--uid", "1000",
-                                    "--auth-uid", "1000",
-                                    "--user", "ubuntu",
+                                    "--uid", boot.uid.toString(),
+                                    "--auth-uid", boot.uid.toString(),
+                                    "--user", boot.user,
                                     "--shutdown-file", powerMarker.absolutePath,
                                 ),
+                                boot.uid,
+                                boot.gid,
                             )
                             return@Thread
                         }
@@ -295,17 +269,7 @@ class DesktopService : Service() {
                         runCatching { Thread.sleep(100) }
                     }
                     if (running) {
-                        appendLog("[service] WARNING: system_bus_socket not found after 20s; starting logind-shim standalone")
-                        spawn(
-                            "logind-shim",
-                            listOf(
-                                logindBin.absolutePath,
-                                "--listen", File(rootfs.runDir, "logind.sock").absolutePath,
-                                "--uid", "1000",
-                                "--user", "ubuntu",
-                                "--shutdown-file", powerMarker.absolutePath,
-                            ),
-                        )
+                        appendLog("[service] No system_bus_socket detected; skipping logind-shim")
                     }
                 }, "logind-watcher").start()
             }
@@ -313,7 +277,7 @@ class DesktopService : Service() {
             val nm = getSystemService(NotificationManager::class.java)
             nm.notify(
                 NOTIFICATION_ID,
-                buildNotification(if (seamless) "Ubuntu Seamless Mode running" else "Ubuntu GNOME Desktop running"),
+                buildNotification(if (seamless) "${boot.name} (seamless)" else "${boot.name} running"),
             )
 
             var loggedClient = false
@@ -353,31 +317,22 @@ class DesktopService : Service() {
         }
     }
 
-    private fun runBlockingProcess(tag: String, cmd: List<String>): Int {
-        return runCatching {
-            val pb = ProcessBuilder(cmd).redirectErrorStream(true)
-            val proc = pb.start()
-            synchronized(childProcs) { childProcs.add(proc) }
-            try {
-                proc.inputStream.bufferedReader().forEachLine { appendLog("[$tag] $it") }
-                proc.waitFor()
-            } finally {
-                synchronized(childProcs) { childProcs.remove(proc) }
-            }
-        }.onFailure { appendLog("[$tag] ERROR failed to spawn: ${it.message}") }
-            .getOrDefault(-1)
-    }
-
-    private fun spawn(tag: String, cmd: List<String>, trackExit: Boolean = false) {
+    private fun spawn(
+        tag: String,
+        cmd: List<String>,
+        uid: Int = 1000,
+        gid: Int = 1000,
+        trackExit: Boolean = false,
+    ) {
         if (!running) return
         runCatching {
             val pb = ProcessBuilder(cmd).redirectErrorStream(true)
             pb.environment()["WAYLAND_DISPLAY"] = "/run/android-bridge/wayland-0"
-            pb.environment()["XDG_RUNTIME_DIR"] = "/run/user/1000"
+            pb.environment()["XDG_RUNTIME_DIR"] = "/run/user/$uid"
             pb.environment()["DROIDLINUX_ROOTFS"] = rootfs.lowerDir.absolutePath
             pb.environment()["DROIDLINUX_RUN_DIR"] = rootfs.runDir.absolutePath
-            pb.environment()["DROIDLINUX_UID"] = "1000"
-            pb.environment()["DROIDLINUX_GID"] = "1000"
+            pb.environment()["DROIDLINUX_UID"] = uid.toString()
+            pb.environment()["DROIDLINUX_GID"] = gid.toString()
             val proc = pb.start()
             synchronized(childProcs) { childProcs.add(proc) }
             Thread {

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">DroidLinux</string>
-    <string name="app_subtitle">Ubuntu 26.04.1 LTS · ARM64</string>
+    <string name="app_subtitle">Linux Desktop Runtime · ARM64</string>
     <string name="btn_rerun">Re-run Probe</string>
     <string name="btn_copy">Copy Report</string>
     <string name="btn_json">Toggle JSON</string>
@@ -12,6 +12,6 @@
     <string name="chip_mouse">Mouse</string>
     <string name="chip_menu">Menu</string>
     <string name="status_ready">Ready to launch</string>
-    <string name="status_no_rootfs">Import an Ubuntu .tar.xz / .tar.gz / .tar rootfs</string>
+    <string name="status_no_rootfs">Import a Linux .tar.xz / .tar.gz / .tar rootfs</string>
     <string name="trackpad_hint">HDMI Desktop Active\n1-finger move · tap click · 2-finger scroll / right-click</string>
 </resources>

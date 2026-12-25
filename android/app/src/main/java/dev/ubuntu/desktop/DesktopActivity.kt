@@ -63,6 +63,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private var trackpadMode = false
     private var importing = false
     private var sessionActive = false
+    private var activeOsName = "Linux"
 
     private val bootPollRunnable = object : Runnable {
         override fun run() {
@@ -81,13 +82,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 bootStatusText.text = "Desktop failed to start — see log below"
             } else if (clients > 0L) {
                 bootSpinner.visibility = View.VISIBLE
-                bootStatusText.text = "Wayland client connected · waiting for first frame…"
-            } else if (tail.contains("[pkg-setup]") && !tail.contains("Spawning guest:")) {
-                bootSpinner.visibility = View.VISIBLE
-                bootStatusText.text = "Installing missing Ubuntu packages…"
+                bootStatusText.text = "Display connected · waiting for first frame…"
             } else {
                 bootSpinner.visibility = View.VISIBLE
-                bootStatusText.text = "Starting Ubuntu desktop…"
+                bootStatusText.text = "Booting $activeOsName…"
             }
             handler.postDelayed(this, 400L)
         }
@@ -204,8 +202,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         btnSettings.isEnabled = !importing
         if (ready) {
             btnPrimary.setText(R.string.btn_start_desktop)
+            val boot = rootfs.resolveBootConfig()
             val mode = if (seamlessMode) " · seamless" else ""
-            statusText.text = "Ready · ${rootfs.activeProfileName()}$mode"
+            statusText.text = "${boot.name} · ${rootfs.activeProfileName()}$mode"
         } else {
             btnPrimary.setText(R.string.btn_import_rootfs)
             statusText.setText(R.string.status_no_rootfs)
@@ -392,8 +391,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         sessionActive = true
         setImmersiveFullscreen(true)
         startupOverlay.visibility = View.GONE
+        activeOsName = rootfs.resolveBootConfig().name
         bootSpinner.visibility = View.VISIBLE
-        bootStatusText.text = "Starting Ubuntu desktop…"
+        bootStatusText.text = "Booting $activeOsName…"
         bootLogText.text = "Preparing runtime…"
         bootOverlay.visibility = View.VISIBLE
         floatingChip.visibility = View.VISIBLE
