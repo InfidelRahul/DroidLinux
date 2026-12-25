@@ -181,7 +181,7 @@
         android:id="@+id/floatingChip"
         android:layout_width="wrap_content"
         android:layout_height="36dp"
-        android:layout_gravity="top|end"
+        android:layout_gravity="bottom|end"
         android:layout_margin="12dp"
         android:background="@drawable/bg_fab_chip"
         android:gravity="center_vertical"

@@ -479,10 +479,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             insets
         }
         floatingChip.setOnApplyWindowInsetsListener { v, insets ->
-            val (_, top, right, _) = systemBarInsets(insets)
+            val (_, _, right, bottom) = systemBarInsets(insets)
             val lp = v.layoutParams as? android.widget.FrameLayout.LayoutParams
             if (lp != null) {
-                lp.topMargin = chipMargin + top
+                lp.bottomMargin = chipMargin + bottom
                 lp.rightMargin = chipMargin + right
                 v.layoutParams = lp
             }
