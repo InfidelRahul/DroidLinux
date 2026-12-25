@@ -58,16 +58,26 @@ class InputHandler {
         if (trackpadMode) {
             return onTrackpadEvent(event)
         }
-        val idx = event.actionIndex
-        val id = event.getPointerId(idx)
-        val x = event.getX(idx).toDouble()
-        val y = event.getY(idx).toDouble()
-        val action = when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> 0
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> 1
-            else -> 2
+        // Drive the desktop cursor + left button directly so pointer-only viewers
+        // (such as mutter-devkit, which unbinds libei touch) respond immediately to taps/drags.
+        val x = event.x.toDouble().coerceIn(0.0, maxW - 1.0)
+        val y = event.y.toDouble().coerceIn(0.0, maxH - 1.0)
+        cursorX = x
+        cursorY = y
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                NativeBridge.nativePointerMotion(x, y)
+                NativeBridge.nativePointerButton(BTN_LEFT, true)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                NativeBridge.nativePointerMotion(x, y)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                NativeBridge.nativePointerMotion(x, y)
+                NativeBridge.nativePointerButton(BTN_LEFT, false)
+            }
+            else -> return false
         }
-        NativeBridge.nativeTouch(id, action, x, y)
         return true
     }
 
