@@ -176,7 +176,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (!trackpadMode) {
             inputHandler.setOutputBounds(width, height)
-            runCatching { NativeBridge.nativeUpdateOutput(width, height, 60) }
+            runCatching { NativeBridge.nativeUpdateOutput(width, height, currentRefreshHz()) }
         }
     }
 
@@ -282,12 +282,37 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
     }
 
+    private fun currentOutputSize(): Pair<Int, Int> {
+        if (surfaceView.width > 0 && surfaceView.height > 0) {
+            return surfaceView.width.coerceAtLeast(320) to surfaceView.height.coerceAtLeast(240)
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            bounds.width().coerceAtLeast(320) to bounds.height().coerceAtLeast(240)
+        } else {
+            val dm = resources.displayMetrics
+            dm.widthPixels.coerceAtLeast(320) to dm.heightPixels.coerceAtLeast(240)
+        }
+    }
+
+    private fun currentRefreshHz(): Int {
+        val rate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.refreshRate ?: 60f
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay?.refreshRate ?: 60f
+        }
+        return kotlin.math.round(rate).toInt().coerceIn(30, 240)
+    }
+
     private fun startDesktopService() {
+        val (outWidth, outHeight) = currentOutputSize()
+        val refreshHz = currentRefreshHz()
         val intent = Intent(this, DesktopService::class.java).apply {
             action = DesktopService.ACTION_START
-            putExtra(DesktopService.EXTRA_WIDTH, surfaceView.width.coerceAtLeast(1280))
-            putExtra(DesktopService.EXTRA_HEIGHT, surfaceView.height.coerceAtLeast(720))
-            putExtra(DesktopService.EXTRA_REFRESH_HZ, 60)
+            putExtra(DesktopService.EXTRA_WIDTH, outWidth)
+            putExtra(DesktopService.EXTRA_HEIGHT, outHeight)
+            putExtra(DesktopService.EXTRA_REFRESH_HZ, refreshHz)
             putExtra(DesktopService.EXTRA_SEAMLESS, seamlessMode)
         }
         startForegroundService(intent)

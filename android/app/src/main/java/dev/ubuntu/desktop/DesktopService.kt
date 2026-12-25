@@ -6,9 +6,13 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.IBinder
+import android.util.DisplayMetrics
 import android.util.Log
+import android.view.Display
+import android.view.WindowManager
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.Executors
@@ -44,9 +48,10 @@ class DesktopService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                val width = intent.getIntExtra(EXTRA_WIDTH, 1280)
-                val height = intent.getIntExtra(EXTRA_HEIGHT, 720)
-                val refresh = intent.getIntExtra(EXTRA_REFRESH_HZ, 60)
+                val (fallbackW, fallbackH, fallbackHz) = resolveActiveDisplayMode()
+                val width = intent.getIntExtra(EXTRA_WIDTH, 0).takeIf { it > 0 } ?: fallbackW
+                val height = intent.getIntExtra(EXTRA_HEIGHT, 0).takeIf { it > 0 } ?: fallbackH
+                val refresh = intent.getIntExtra(EXTRA_REFRESH_HZ, 0).takeIf { it > 0 } ?: fallbackHz
                 val seamless = intent.getBooleanExtra(EXTRA_SEAMLESS, false)
                 val appCmd = intent.getStringExtra(EXTRA_APP_CMD)
                 startForeground(NOTIFICATION_ID, buildNotification("Starting Ubuntu 26.04.1 LTS…"))
@@ -75,6 +80,38 @@ class DesktopService : Service() {
         }
     }
 
+    private fun resolveActiveDisplayMode(): Triple<Int, Int, Int> {
+        val wm = getSystemService(WindowManager::class.java)
+        val dm = getSystemService(DisplayManager::class.java)
+        val defaultDisplay = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        val (w, h) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+            runCatching {
+                val bounds = wm.currentWindowMetrics.bounds
+                bounds.width().coerceAtLeast(320) to bounds.height().coerceAtLeast(240)
+            }.getOrElse {
+                if (defaultDisplay != null) {
+                    val metrics = DisplayMetrics()
+                    @Suppress("DEPRECATION")
+                    defaultDisplay.getRealMetrics(metrics)
+                    metrics.widthPixels.coerceAtLeast(320) to metrics.heightPixels.coerceAtLeast(240)
+                } else {
+                    val metrics = resources.displayMetrics
+                    metrics.widthPixels.coerceAtLeast(320) to metrics.heightPixels.coerceAtLeast(240)
+                }
+            }
+        } else if (defaultDisplay != null) {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            defaultDisplay.getRealMetrics(metrics)
+            metrics.widthPixels.coerceAtLeast(320) to metrics.heightPixels.coerceAtLeast(240)
+        } else {
+            val metrics = resources.displayMetrics
+            metrics.widthPixels.coerceAtLeast(320) to metrics.heightPixels.coerceAtLeast(240)
+        }
+        val hz = kotlin.math.round(defaultDisplay?.refreshRate ?: 60f).toInt().coerceIn(30, 240)
+        return Triple(w, h, hz)
+    }
+
     private fun startDesktop(
         width: Int,
         height: Int,
@@ -88,7 +125,7 @@ class DesktopService : Service() {
             rootfs.ensureRuntimeDirs()
             rootfs.sessionLogFile.writeText("")
             appendLog("[service] DroidLinux session starting (${width}x${height} @ ${refreshHz}Hz, seamless=$seamless)")
-            rootfs.applyMinimalGuestPrep()
+            rootfs.applyMinimalGuestPrep(width, height)
 
             val nativeDir = File(applicationInfo.nativeLibraryDir)
             val runDir = rootfs.runDir.absolutePath

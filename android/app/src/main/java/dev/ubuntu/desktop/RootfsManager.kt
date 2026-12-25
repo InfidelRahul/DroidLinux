@@ -180,7 +180,7 @@ class RootfsManager(private val context: Context) {
     }
 
     /** Ensures DroidLinux guest directories, ubuntu user, nosnap pin, DNS, and self-diagnosing session script exist. */
-    fun applyMinimalGuestPrep() {
+    fun applyMinimalGuestPrep(outputWidth: Int = 0, outputHeight: Int = 0) {
         listOf(
             "proc",
             "sys",
@@ -221,6 +221,11 @@ class RootfsManager(private val context: Context) {
             Os.chmod(pkgChecker.absolutePath, 0x1ed) // 0755
         }
 
+        val dummyModeLine = if (outputWidth > 0 && outputHeight > 0) {
+            """export MUTTER_DEBUG_DUMMY_MODE_SPECS="${outputWidth}x${outputHeight}""""
+        } else {
+            ""
+        }
         // Always refresh the session launcher so upgrades fix previous installs cleanly.
         val launcher = File(lowerDir, "usr/local/bin/droidlinux-gnome-session")
         launcher.writeText(
@@ -244,7 +249,7 @@ export ADW_DISABLE_PORTAL=1
 export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/android-bridge/system_bus_socket"
 export LIBGL_ALWAYS_SOFTWARE=1
 export GSK_RENDERER=cairo
-export MUTTER_DEBUG_DUMMY_MODE_SPECS="${'$'}{MUTTER_DEBUG_DUMMY_MODE_SPECS:-1280x720}"
+$dummyModeLine
 export G_MESSAGES_DEBUG=mdk
 unset DISPLAY SESSION_MANAGER
 
