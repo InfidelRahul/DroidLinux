@@ -657,7 +657,32 @@ fn handle_client(
                 (ObjectKind::ShmPool { fd, .. }, 1) => {
                     close_fd(fd);
                     objects.remove(&obj_id);
+                    let mut del = WlEvent::new(WL_DISPLAY_ID, 1); // delete_id
+                    del.u32(obj_id);
+                    let _ = send_event(&mut stream, del);
                 }
+                // wl_buffer.destroy()
+                (ObjectKind::BufferShm { .. }, 0) => {
+                    objects.remove(&obj_id);
+                    let mut del = WlEvent::new(WL_DISPLAY_ID, 1); // delete_id
+                    del.u32(obj_id);
+                    let _ = send_event(&mut stream, del);
+                }
+                (ObjectKind::BufferDma { fd, .. }, 0) => {
+                    close_fd(fd);
+                    objects.remove(&obj_id);
+                    let mut del = WlEvent::new(WL_DISPLAY_ID, 1); // delete_id
+                    del.u32(obj_id);
+                    let _ = send_event(&mut stream, del);
+                }
+                // wl_region.{destroy,add,subtract}
+                (ObjectKind::Region, 0) => {
+                    objects.remove(&obj_id);
+                    let mut del = WlEvent::new(WL_DISPLAY_ID, 1); // delete_id
+                    del.u32(obj_id);
+                    let _ = send_event(&mut stream, del);
+                }
+                (ObjectKind::Region, 1 | 2) => {}
                 // wl_shm_pool.resize(size) — required by GTK, Mutter, and GNOME Shell
                 (ObjectKind::ShmPool { .. }, 2) => {
                     if let Some(new_size) = r.i32() {
@@ -673,6 +698,9 @@ fn handle_client(
                     if let Some(ObjectKind::Surface { attached_buffer, .. }) = objects.get_mut(&obj_id) {
                         *attached_buffer = buf_id;
                     }
+                }
+                (ObjectKind::Surface { .. }, 2 | 4 | 5 | 9) => {
+                    // damage, set_opaque_region, set_input_region, damage_buffer (full-frame blit)
                 }
                 (ObjectKind::Surface { .. }, 3) => {
                     // frame(callback)
@@ -770,7 +798,13 @@ fn handle_client(
                         objects.insert(pid, ObjectKind::XdgPopup);
                     }
                 }
+                (ObjectKind::XdgSurface { .. }, 3 | 4) => {
+                    // set_window_geometry, ack_configure
+                }
                 // xdg_toplevel
+                (ObjectKind::XdgToplevel { .. }, 1 | 7 | 8) => {
+                    // set_parent, set_max_size, set_min_size
+                }
                 (ObjectKind::XdgToplevel { surface_id, title, app_id, .. }, 2) => {
                     let new_title = r.str().unwrap_or_default();
                     let cfg = shared.lock().unwrap().config;
