@@ -82,6 +82,11 @@ REQUIRED_PACKAGES=(
     mesa-vulkan-drivers
     libgl1-mesa-dri
     fonts-dejavu-core
+    adwaita-icon-theme
+    librsvg2-common
+    glycin-loaders
+    bubblewrap
+    ubuntu-wallpapers
 )
 
 # Pure-bash parser for dpkg status file so checks still work even if coreutils/grep fail.
