@@ -213,22 +213,87 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     }
 
     private fun showSessionLogDialog() {
-        val logText = rootfs.readFullSessionLog()
+        val fullLog = rootfs.readFullSessionLog()
+        val lines = fullLog.lines()
+        val categories = listOf(
+            "All" to "",
+            "Errors" to "[ERROR]",
+            "Warn" to "[WARN]",
+            "Desktop" to "[DESKTOP]",
+            "Wayland" to "[WAYLAND]",
+            "Services" to "[SERVICE]",
+            "Packages" to "[PACKAGES]",
+        )
+        var activeText = fullLog
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 16, 24, 8)
+        }
+        val chipsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val chipsScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(chipsRow)
+        }
         val tv = TextView(this).apply {
-            text = logText
+            text = fullLog
             typeface = android.graphics.Typeface.MONOSPACE
             textSize = 10.5f
             setTextColor(0xFFD0D7DE.toInt())
             setTextIsSelectable(true)
-            setPadding(32, 24, 32, 24)
+            setPadding(8, 16, 8, 16)
         }
-        val scroll = ScrollView(this).apply { addView(tv) }
+        val logScroll = ScrollView(this).apply {
+            addView(tv)
+        }
+
+        val chipViews = mutableListOf<TextView>()
+        fun selectFilter(index: Int) {
+            val tag = categories[index].second
+            activeText = if (tag.isEmpty()) {
+                fullLog
+            } else {
+                val filtered = lines.filter { it.contains(tag) }
+                if (filtered.isEmpty()) "No ${categories[index].first.lowercase()} entries." else filtered.joinToString("\n")
+            }
+            tv.text = activeText
+            chipViews.forEachIndexed { i, chip ->
+                chip.setBackgroundColor(if (i == index) 0xFF1F6FEB.toInt() else 0xFF21262D.toInt())
+                chip.setTextColor(if (i == index) 0xFFFFFFFF.toInt() else 0xFFC9D1D9.toInt())
+            }
+        }
+        categories.forEachIndexed { i, (label, _) ->
+            val chip = TextView(this).apply {
+                text = label
+                textSize = 12f
+                setPadding(24, 12, 24, 12)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { rightMargin = 10 }
+                setOnClickListener { selectFilter(i) }
+            }
+            chipViews.add(chip)
+            chipsRow.addView(chip)
+        }
+        selectFilter(0)
+
+        root.addView(chipsScroll)
+        root.addView(
+            logScroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.55).toInt(),
+            ),
+        )
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Session Log")
-            .setView(scroll)
+            .setView(root)
             .setPositiveButton("Copy") { _, _ ->
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("DroidLinux session log", logText))
+                cm.setPrimaryClip(ClipData.newPlainText("DroidLinux session log", activeText))
                 Toast.makeText(this, "Copied session log", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Close", null)
