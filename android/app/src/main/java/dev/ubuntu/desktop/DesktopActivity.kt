@@ -18,12 +18,15 @@ import android.provider.Settings
 import android.view.Display
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.RoundedCorner
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -46,6 +49,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private val inputHandler = InputHandler()
     private lateinit var rootfs: RootfsManager
     private lateinit var displayManager: DisplayManager
+    private lateinit var surfaceContainer: FrameLayout
     private lateinit var surfaceView: SurfaceView
     private lateinit var startupOverlay: LinearLayout
     private lateinit var bootOverlay: LinearLayout
@@ -103,6 +107,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         rootfs.ensureRuntimeDirs()
         displayManager = getSystemService(DisplayManager::class.java)
 
+        surfaceContainer = findViewById(R.id.surfaceContainer)
         surfaceView = findViewById(R.id.desktopSurface)
         startupOverlay = findViewById(R.id.startupOverlay)
         bootOverlay = findViewById(R.id.bootOverlay)
@@ -604,20 +609,34 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     }
 
     private fun applyEdgeToEdgeInsets() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        }
         val density = resources.displayMetrics.density
         val basePad = (32 * density).toInt()
         val chipMargin = (12 * density).toInt()
+        // Flutter-style SafeArea around the desktop surface so GNOME's top bar and dock
+        // never clip under camera punch-holes or rounded screen corners.
+        surfaceContainer.setOnApplyWindowInsetsListener { v, insets ->
+            val (left, top, right, bottom) = safeAreaInsets(insets)
+            v.setPadding(left, top, right, bottom)
+            insets
+        }
         startupOverlay.setOnApplyWindowInsetsListener { v, insets ->
             val (left, top, right, bottom) = systemBarInsets(insets)
             v.setPadding(basePad + left, basePad + top, basePad + right, basePad + bottom)
             insets
         }
         floatingChip.setOnApplyWindowInsetsListener { v, insets ->
-            val (_, _, right, bottom) = systemBarInsets(insets)
-            val lp = v.layoutParams as? android.widget.FrameLayout.LayoutParams
+            val sb = systemBarInsets(insets)
+            val sa = safeAreaInsets(insets)
+            val lp = v.layoutParams as? FrameLayout.LayoutParams
             if (lp != null) {
-                lp.bottomMargin = chipMargin + bottom
-                lp.rightMargin = chipMargin + right
+                lp.bottomMargin = chipMargin + maxOf(sb[3], sa[3])
+                lp.rightMargin = chipMargin + maxOf(sb[2], sa[2])
                 v.layoutParams = lp
             }
             insets
@@ -628,6 +647,46 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             v.setPadding(p + left, p + top, p + right, p + bottom)
             insets
         }
+    }
+
+    /** Hardware cutout + rounded-corner safe area (active even when system bars are hidden). */
+    private fun safeAreaInsets(insets: WindowInsets): IntArray {
+        var left = 0
+        var top = 0
+        var right = 0
+        var bottom = 0
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val cutout = insets.getInsets(WindowInsets.Type.displayCutout())
+            left = cutout.left
+            top = cutout.top
+            right = cutout.right
+            bottom = cutout.bottom
+        } else {
+            val cutout = insets.displayCutout
+            if (cutout != null) {
+                left = cutout.safeInsetLeft
+                top = cutout.safeInsetTop
+                right = cutout.safeInsetRight
+                bottom = cutout.safeInsetBottom
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val tl = insets.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)?.radius ?: 0
+            val tr = insets.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT)?.radius ?: 0
+            val bl = insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius ?: 0
+            val br = insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius ?: 0
+            val topCorner = maxOf(tl, tr)
+            val botCorner = maxOf(bl, br)
+            val isLandscape = resources.displayMetrics.widthPixels > resources.displayMetrics.heightPixels
+            if (isLandscape) {
+                left = maxOf(left, maxOf(tl, bl))
+                right = maxOf(right, maxOf(tr, br))
+            } else {
+                top = maxOf(top, topCorner)
+                bottom = maxOf(bottom, botCorner)
+            }
+        }
+        return intArrayOf(left, top, right, bottom)
     }
 
     private fun systemBarInsets(insets: WindowInsets): IntArray {

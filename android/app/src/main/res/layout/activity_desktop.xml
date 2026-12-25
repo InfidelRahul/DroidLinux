@@ -4,13 +4,21 @@
     android:layout_height="match_parent"
     android:background="#FF0D1117">
 
-    <!-- Full-bleed Wayland desktop surface -->
-    <SurfaceView
-        android:id="@+id/desktopSurface"
+    <!-- SafeArea container keeps GNOME top bar and dock clear of cutouts and rounded corners -->
+    <FrameLayout
+        android:id="@+id/surfaceContainer"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:focusable="true"
-        android:focusableInTouchMode="true" />
+        android:background="#FF000000">
+
+        <!-- Full-bleed Wayland desktop surface inside SafeArea -->
+        <SurfaceView
+            android:id="@+id/desktopSurface"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:focusable="true"
+            android:focusableInTouchMode="true" />
+    </FrameLayout>
 
     <!-- Shown on phone screen while HDMI Presentation desktop is active -->
     <TextView
