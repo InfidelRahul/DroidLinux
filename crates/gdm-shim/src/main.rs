@@ -68,7 +68,7 @@ const XML_SESSION: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Ob
     <method name="GetTimedLoginDetails"><arg name="enabled" type="b" direction="out"/><arg name="username" type="s" direction="out"/><arg name="delay" type="i" direction="out"/></method>
     <method name="StartSessionWhenReady"><arg name="service_name" type="s" direction="in"/><arg name="should_start_session" type="b" direction="in"/></method>
     <method name="StopConflictingSession"><arg name="session_id" type="s" direction="in"/></method>
-    <signal name="SessionOpened"><arg name="service_name" type="s"/></signal>
+    <signal name="SessionOpened"><arg name="service_name" type="s"/><arg name="session_id" type="s"/></signal>
     <signal name="DefaultLanguageNameChanged"><arg name="language_name" type="s"/></signal>
     <signal name="DefaultSessionNameChanged"><arg name="session_name" type="s"/></signal>
     <signal name="SelectedUserChanged"><arg name="username" type="s"/></signal>
@@ -184,10 +184,11 @@ impl Shared {
         self.send_to_peer(peer_id, &msg);
     }
 
-    fn broadcast_s(&self, iface: &str, member: &str, s: &str) {
+    fn broadcast_ss(&self, iface: &str, member: &str, a: &str, b: &str) {
         let mut w = Writer::default();
-        w.write_string(s);
-        self.broadcast_signal(iface, member, "s", w.buf);
+        w.write_string(a);
+        w.write_string(b);
+        self.broadcast_signal(iface, member, "ss", w.buf);
     }
 }
 
@@ -521,7 +522,9 @@ fn handle_greetd_reply(shared: &Shared, peer_id: u64, service: &str, reply: &str
                 auth.authenticated = true;
             }
             shared.emit_s(peer_id, IFACE_VERIFIER, "VerificationComplete", service);
-            shared.broadcast_s(IFACE_GREETER, "SessionOpened", service);
+            // GNOME 50 / libgdm expects SessionOpened(ss): (service_name, session_id).
+            // Empty session_id skips conflicting-session lookup and starts immediately.
+            shared.broadcast_ss(IFACE_GREETER, "SessionOpened", service, "");
         }
         _ => {
             let desc = json_get_string(reply, "description")
