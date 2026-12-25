@@ -13,7 +13,7 @@ use crate::elf_loader::{
 use crate::proc_net::{
     maybe_remap_bind_port, maybe_rewrite_unix_sockaddr, open_synthetic_proc_auxv,
     open_synthetic_proc_cmdline, open_synthetic_proc_comm, open_synthetic_proc_maps,
-    open_synthetic_proc_mounts, CredState, SysvFallback,
+    open_synthetic_proc_mounts, open_synthetic_proc_overflow_id, CredState, SysvFallback,
 };
 use crate::syscall::*;
 use crate::vfs::{copy_into_nul, ResolvedKind, VfsState};
@@ -364,6 +364,7 @@ fn do_openat(
 
     let fd = match kind {
         ResolvedKind::ProcMounts => open_synthetic_proc_mounts(&state.vfs),
+        ResolvedKind::ProcOverflowId => open_synthetic_proc_overflow_id(),
         ResolvedKind::ProcSelfCmdline => open_synthetic_proc_cmdline(&state.vfs),
         ResolvedKind::ProcSelfComm => open_synthetic_proc_comm(&state.vfs),
         ResolvedKind::ProcSelfMaps => open_synthetic_proc_maps(&state.vfs),
@@ -1350,7 +1351,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             match resolve_simple(state, a[0] as i32, a[1] as *const u8, follow, false, &mut h1, &mut g1) {
                 Ok((ResolvedKind::RelativeDirFd, _, _)) => sc3(SYS_FACCESSAT, a[0], h1.as_ptr() as usize, a[2]),
                 Ok((ResolvedKind::HostPath, _, _)) => sc3(SYS_FACCESSAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2]),
-                Ok((ResolvedKind::ProcSelfExe | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv | ResolvedKind::ProcMounts, _, _)) => 0,
+                Ok((ResolvedKind::ProcSelfExe | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv | ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId, _, _)) => 0,
                 Err(e) => e,
             }
         }
@@ -1375,12 +1376,13 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                         if rc == 0 && a[2] != 0 { patch_stat(&mut *(a[2] as *mut Stat), state); }
                         rc
                     }
-                    Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv, _, _)) => {
+                    Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv, _, _)) => {
                         let mfd = match resolve_simple(state, a[0] as i32, a[1] as *const u8, follow, false, &mut h1, &mut g1) {
                             Ok((ResolvedKind::ProcSelfCmdline, _, _)) => open_synthetic_proc_cmdline(&state.vfs),
                             Ok((ResolvedKind::ProcSelfComm, _, _)) => open_synthetic_proc_comm(&state.vfs),
                             Ok((ResolvedKind::ProcSelfMaps, _, _)) => open_synthetic_proc_maps(&state.vfs),
                             Ok((ResolvedKind::ProcSelfAuxv, _, _)) => open_synthetic_proc_auxv(state.loader.auxv_bytes()),
+                            Ok((ResolvedKind::ProcOverflowId, _, _)) => open_synthetic_proc_overflow_id(),
                             _ => open_synthetic_proc_mounts(&state.vfs),
                         };
                         if mfd < 0 { mfd } else {
@@ -1416,7 +1418,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                     Ok((ResolvedKind::RelativeDirFd, _, _)) => sc5(SYS_STATX, a[0], h1.as_ptr() as usize, flags, a[3], a[4]),
                     Ok((ResolvedKind::HostPath, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, h1.as_ptr() as usize, flags, a[3], a[4]),
                     Ok((ResolvedKind::ProcSelfExe, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/self/exe\0".as_ptr() as usize, flags, a[3], a[4]),
-                    Ok((ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv | ResolvedKind::ProcMounts, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/mounts\0".as_ptr() as usize, flags, a[3], a[4]),
+                    Ok((ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv | ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/mounts\0".as_ptr() as usize, flags, a[3], a[4]),
                     Err(e) => e,
                 }
             };
@@ -1490,7 +1492,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                         out_n as isize
                     }
                 }
-                Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv, _, _)) => -EINVAL,
+                Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv, _, _)) => -EINVAL,
                 Err(e) => e,
             }
         }

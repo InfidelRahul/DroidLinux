@@ -49,6 +49,8 @@ pub enum ResolvedKind {
     ProcSelfAuxv,
     /// Virtual `/proc/mounts` or `/proc/self/mounts` (backed by synthetic `memfd`).
     ProcMounts,
+    /// Virtual `/proc/sys/kernel/overflowuid` and `overflowgid` (Android SELinux denies reads).
+    ProcOverflowId,
     /// Pass-through relative path anchored at non-`AT_FDCWD` `dirfd`.
     RelativeDirFd,
 }
@@ -415,6 +417,11 @@ impl VfsState {
         }
         if eq_bytes(norm, b"/proc/mounts") || eq_bytes(norm, b"/proc/self/mounts") {
             return Ok(Some((ResolvedKind::ProcMounts, 0)));
+        }
+        if eq_bytes(norm, b"/proc/sys/kernel/overflowuid")
+            || eq_bytes(norm, b"/proc/sys/kernel/overflowgid")
+        {
+            return Ok(Some((ResolvedKind::ProcOverflowId, 0)));
         }
         // Only short-circuit `/proc` and `/sys` when the full path is finalized so
         // `/proc/self/exe` and `/proc/mounts` virtual handlers are checked first.

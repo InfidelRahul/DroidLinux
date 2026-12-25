@@ -290,6 +290,25 @@ tmpfs /run/android-bridge tmpfs rw,nosuid,nodev,mode=0700 0 0\n";
     fd
 }
 
+/// Create a synthetic `/proc/sys/kernel/overflowuid` or `overflowgid` `memfd` returning
+/// Linux's default `65534` (`nobody`/`nogroup`) so tools like `bwrap` do not fail with `-EACCES`.
+pub fn open_synthetic_proc_overflow_id() -> isize {
+    let fd = unsafe {
+        sc2(
+            SYS_MEMFD_CREATE,
+            b"proc-overflow-id\0".as_ptr() as usize,
+            MFD_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return fd;
+    }
+    const CONTENT: &[u8] = b"65534\n";
+    let _ = unsafe { sc3(SYS_WRITE, fd as usize, CONTENT.as_ptr() as usize, CONTENT.len()) };
+    let _ = unsafe { sc3(SYS_LSEEK, fd as usize, 0, SEEK_SET) };
+    fd
+}
+
 /// Create a synthetic `/proc/self/cmdline` `memfd` containing the guest's NUL-separated `argv`.
 pub fn open_synthetic_proc_cmdline(vfs: &VfsState) -> isize {
     let fd = unsafe {
