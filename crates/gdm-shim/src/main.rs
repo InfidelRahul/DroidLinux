@@ -12,8 +12,8 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -103,14 +103,91 @@ struct Config {
     auth_uid: u32,
 }
 
+struct AuthState {
+    selected_session: String,
+    selected_user: String,
+    greetd_sock: Option<UnixStream>,
+    awaiting_username: bool,
+    active_service: String,
+    authenticated: bool,
+}
+
+impl AuthState {
+    fn close_greetd(&mut self, cancel: bool) {
+        if let Some(mut s) = self.greetd_sock.take() {
+            if cancel {
+                let _ = greetd_rpc(&mut s, "{\"type\":\"cancel_session\"}");
+            }
+        }
+        self.awaiting_username = false;
+        self.authenticated = false;
+    }
+}
+
+struct PeerHandle {
+    id: u64,
+    stream: UnixStream,
+}
+
 struct Shared {
     cfg: Config,
     next_serial: AtomicU32,
+    next_peer_id: AtomicU64,
+    // GNOME Shell holds separate peer connections for Greeter (OpenSession) and
+    // UserVerifier (OpenReauthenticationChannel), so auth state and peer broadcast
+    // must be shared across all connected peers.
+    auth: Mutex<AuthState>,
+    peers: Mutex<Vec<PeerHandle>>,
 }
 
 impl Shared {
     fn next_serial(&self) -> u32 {
         self.next_serial.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn send_to_peer(&self, peer_id: u64, msg: &DBusMessage) {
+        let mut peers = self.peers.lock().unwrap();
+        if let Some(p) = peers.iter_mut().find(|p| p.id == peer_id) {
+            if let Err(e) = send_message(&mut p.stream, msg) {
+                eprintln!("gdm-shim: send to peer {peer_id} err: {e}");
+            }
+        }
+    }
+
+    fn broadcast_signal(&self, iface: &str, member: &str, sig: &str, body: Vec<u8>) {
+        let mut peers = self.peers.lock().unwrap();
+        let mut dead = Vec::new();
+        for p in peers.iter_mut() {
+            let msg = make_signal(self.next_serial(), PATH_SESSION, iface, member, sig, body.clone());
+            if let Err(e) = send_message(&mut p.stream, &msg) {
+                eprintln!("gdm-shim: broadcast {iface}.{member} to peer {} err: {e}", p.id);
+                dead.push(p.id);
+            }
+        }
+        if !dead.is_empty() {
+            peers.retain(|p| !dead.contains(&p.id));
+        }
+    }
+
+    fn emit_s(&self, peer_id: u64, iface: &str, member: &str, s: &str) {
+        let mut w = Writer::default();
+        w.write_string(s);
+        let msg = make_signal(self.next_serial(), PATH_SESSION, iface, member, "s", w.buf);
+        self.send_to_peer(peer_id, &msg);
+    }
+
+    fn emit_ss(&self, peer_id: u64, iface: &str, member: &str, a: &str, b: &str) {
+        let mut w = Writer::default();
+        w.write_string(a);
+        w.write_string(b);
+        let msg = make_signal(self.next_serial(), PATH_SESSION, iface, member, "ss", w.buf);
+        self.send_to_peer(peer_id, &msg);
+    }
+
+    fn broadcast_s(&self, iface: &str, member: &str, s: &str) {
+        let mut w = Writer::default();
+        w.write_string(s);
+        self.broadcast_signal(iface, member, "s", w.buf);
     }
 }
 
@@ -206,6 +283,35 @@ fn greetd_rpc(stream: &mut UnixStream, json_payload: &str) -> io::Result<String>
     let mut body = vec![0u8; rlen];
     stream.read_exact(&mut body)?;
     Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+fn resolve_greetd_socket(cfg: &Config) -> String {
+    if Path::new(&cfg.greetd_socket).exists() {
+        return cfg.greetd_socket.clone();
+    }
+    if let Some(root) = &cfg.rootfs_dir {
+        let run_dir = Path::new(root).join("run");
+        if let Ok(entries) = fs::read_dir(&run_dir) {
+            let mut best: Option<(std::time::SystemTime, String)> = None;
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("greetd-") && name.ends_with(".sock") {
+                    let path = entry.path();
+                    let mtime = fs::symlink_metadata(&path)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    let pstr = path.to_string_lossy().into_owned();
+                    if best.as_ref().map(|(t, _)| mtime >= *t).unwrap_or(true) {
+                        best = Some((mtime, pstr));
+                    }
+                }
+            }
+            if let Some((_, p)) = best {
+                return p;
+            }
+        }
+    }
+    cfg.greetd_socket.clone()
 }
 
 fn split_cmd(raw: &str) -> Vec<String> {
@@ -363,143 +469,6 @@ fn make_signal(serial: u32, path: &str, iface: &str, member: &str, sig: &str, bo
     }
 }
 
-struct PeerState {
-    selected_session: String,
-    selected_user: String,
-    greetd_sock: Option<UnixStream>,
-    awaiting_username: bool,
-    active_service: String,
-    authenticated: bool,
-}
-
-impl PeerState {
-    fn close_greetd(&mut self, cancel: bool) {
-        if let Some(mut s) = self.greetd_sock.take() {
-            if cancel {
-                let _ = greetd_rpc(&mut s, "{\"type\":\"cancel_session\"}");
-            }
-        }
-        self.awaiting_username = false;
-        self.authenticated = false;
-    }
-
-    fn emit(stream: &mut UnixStream, shared: &Shared, iface: &str, member: &str, sig: &str, body: Vec<u8>) {
-        let msg = make_signal(shared.next_serial(), PATH_SESSION, iface, member, sig, body);
-        if let Err(e) = send_message(stream, &msg) {
-            eprintln!("gdm-shim: emit {iface}.{member} err: {e}");
-        }
-    }
-
-    fn emit_s(stream: &mut UnixStream, shared: &Shared, iface: &str, member: &str, s: &str) {
-        let mut w = Writer::default();
-        w.write_string(s);
-        Self::emit(stream, shared, iface, member, "s", w.buf);
-    }
-
-    fn emit_ss(stream: &mut UnixStream, shared: &Shared, iface: &str, member: &str, a: &str, b: &str) {
-        let mut w = Writer::default();
-        w.write_string(a);
-        w.write_string(b);
-        Self::emit(stream, shared, iface, member, "ss", w.buf);
-    }
-
-    fn handle_greetd_reply(&mut self, stream: &mut UnixStream, shared: &Shared, service: &str, reply: &str) {
-        let rtype = json_get_string(reply, "type").unwrap_or_default();
-        match rtype.as_str() {
-            "auth_message" => {
-                let mtype = json_get_string(reply, "auth_message_type").unwrap_or_else(|| "secret".into());
-                let msg = json_get_string(reply, "auth_message").unwrap_or_else(|| "Password:".into());
-                match mtype.as_str() {
-                    "secret" => Self::emit_ss(stream, shared, IFACE_VERIFIER, "SecretInfoQuery", service, &msg),
-                    "visible" => Self::emit_ss(stream, shared, IFACE_VERIFIER, "InfoQuery", service, &msg),
-                    "error" => Self::emit_ss(stream, shared, IFACE_VERIFIER, "Problem", service, &msg),
-                    _ => Self::emit_ss(stream, shared, IFACE_VERIFIER, "Info", service, &msg),
-                }
-            }
-            "success" => {
-                self.authenticated = true;
-                Self::emit_s(stream, shared, IFACE_VERIFIER, "VerificationComplete", service);
-                Self::emit_s(stream, shared, IFACE_GREETER, "SessionOpened", service);
-            }
-            _ => {
-                let desc = json_get_string(reply, "description")
-                    .unwrap_or_else(|| "Authentication failed".into());
-                eprintln!("gdm-shim: auth error: {desc}");
-                self.close_greetd(true);
-                Self::emit_ss(
-                    stream,
-                    shared,
-                    IFACE_VERIFIER,
-                    "Problem",
-                    service,
-                    "Sorry, password authentication didn't work. Please try again.",
-                );
-                // GNOME Shell's ShellUserVerifier drives retry and unlocking via
-                // ConversationStopped (it ignores VerificationFailed on UserVerifier).
-                Self::emit_s(stream, shared, IFACE_VERIFIER, "ConversationStopped", service);
-            }
-        }
-    }
-
-    fn resolve_greetd_socket(cfg: &Config) -> String {
-        if Path::new(&cfg.greetd_socket).exists() {
-            return cfg.greetd_socket.clone();
-        }
-        if let Some(root) = &cfg.rootfs_dir {
-            let run_dir = Path::new(root).join("run");
-            if let Ok(entries) = fs::read_dir(&run_dir) {
-                let mut best: Option<(std::time::SystemTime, String)> = None;
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if name.starts_with("greetd-") && name.ends_with(".sock") {
-                        let path = entry.path();
-                        let mtime = fs::symlink_metadata(&path)
-                            .and_then(|m| m.modified())
-                            .unwrap_or(std::time::UNIX_EPOCH);
-                        let pstr = path.to_string_lossy().into_owned();
-                        if best.as_ref().map(|(t, _)| mtime >= *t).unwrap_or(true) {
-                            best = Some((mtime, pstr));
-                        }
-                    }
-                }
-                if let Some((_, p)) = best {
-                    return p;
-                }
-            }
-        }
-        cfg.greetd_socket.clone()
-    }
-
-    fn begin_for_user(&mut self, stream: &mut UnixStream, shared: &Shared, service: &str, username: &str) {
-        self.close_greetd(true);
-        self.active_service = service.into();
-        self.selected_user = username.into();
-        eprintln!("gdm-shim: begin_for_user service={service} user={username}");
-        let sock_path = Self::resolve_greetd_socket(&shared.cfg);
-        let mut s = match UnixStream::connect(&sock_path) {
-            Ok(sock) => sock,
-            Err(e) => {
-                eprintln!("gdm-shim: connect {sock_path} failed: {e}");
-                Self::emit_ss(stream, shared, IFACE_VERIFIER, "ServiceUnavailable", service, &e.to_string());
-                return;
-            }
-        };
-        let req = format!("{{\"type\":\"create_session\",\"username\":{}}}", json_escape(username));
-        match greetd_rpc(&mut s, &req) {
-            Ok(reply) => {
-                self.greetd_sock = Some(s);
-                Self::emit_s(stream, shared, IFACE_VERIFIER, "ConversationStarted", service);
-                self.handle_greetd_reply(stream, shared, service, &reply);
-            }
-            Err(e) => {
-                eprintln!("gdm-shim: create_session failed: {e}");
-                self.close_greetd(false);
-                Self::emit_ss(stream, shared, IFACE_VERIFIER, "ServiceUnavailable", service, &e.to_string());
-            }
-        }
-    }
-}
-
 /// GDBus peer-to-peer SASL server handshake: bare `AUTH` probes supported mechanisms
 /// (`REJECTED EXTERNAL ANONYMOUS`), followed by `AUTH EXTERNAL ...` or `AUTH ANONYMOUS ...`.
 fn sasl_peer_auth(stream: &mut UnixStream) -> io::Result<()> {
@@ -532,28 +501,108 @@ fn sasl_peer_auth(stream: &mut UnixStream) -> io::Result<()> {
     }
 }
 
-fn handle_peer_connection(mut stream: UnixStream, shared: Arc<Shared>) {
-    if let Err(e) = sasl_peer_auth(&mut stream) {
+fn handle_greetd_reply(shared: &Shared, peer_id: u64, service: &str, reply: &str) {
+    let rtype = json_get_string(reply, "type").unwrap_or_default();
+    match rtype.as_str() {
+        "auth_message" => {
+            let mtype = json_get_string(reply, "auth_message_type").unwrap_or_else(|| "secret".into());
+            let msg = json_get_string(reply, "auth_message").unwrap_or_else(|| "Password:".into());
+            match mtype.as_str() {
+                "secret" => shared.emit_ss(peer_id, IFACE_VERIFIER, "SecretInfoQuery", service, &msg),
+                "visible" => shared.emit_ss(peer_id, IFACE_VERIFIER, "InfoQuery", service, &msg),
+                "error" => shared.emit_ss(peer_id, IFACE_VERIFIER, "Problem", service, &msg),
+                _ => shared.emit_ss(peer_id, IFACE_VERIFIER, "Info", service, &msg),
+            }
+        }
+        "success" => {
+            eprintln!("gdm-shim: auth success service={service}; broadcasting SessionOpened");
+            {
+                let mut auth = shared.auth.lock().unwrap();
+                auth.authenticated = true;
+            }
+            shared.emit_s(peer_id, IFACE_VERIFIER, "VerificationComplete", service);
+            shared.broadcast_s(IFACE_GREETER, "SessionOpened", service);
+        }
+        _ => {
+            let desc = json_get_string(reply, "description")
+                .unwrap_or_else(|| "Authentication failed".into());
+            eprintln!("gdm-shim: auth error: {desc}");
+            {
+                let mut auth = shared.auth.lock().unwrap();
+                auth.close_greetd(true);
+            }
+            shared.emit_ss(
+                peer_id,
+                IFACE_VERIFIER,
+                "Problem",
+                service,
+                "Sorry, password authentication didn't work. Please try again.",
+            );
+            // GNOME Shell's ShellUserVerifier drives retry and unlocking via
+            // ConversationStopped (it ignores VerificationFailed on UserVerifier).
+            shared.emit_s(peer_id, IFACE_VERIFIER, "ConversationStopped", service);
+        }
+    }
+}
+
+fn begin_for_user(shared: &Shared, peer_id: u64, service: &str, username: &str) {
+    eprintln!("gdm-shim: begin_for_user service={service} user={username}");
+    let sock_path = resolve_greetd_socket(&shared.cfg);
+    let mut s = match UnixStream::connect(&sock_path) {
+        Ok(sock) => sock,
+        Err(e) => {
+            eprintln!("gdm-shim: connect {sock_path} failed: {e}");
+            shared.emit_ss(peer_id, IFACE_VERIFIER, "ServiceUnavailable", service, &e.to_string());
+            return;
+        }
+    };
+    let req = format!("{{\"type\":\"create_session\",\"username\":{}}}", json_escape(username));
+    match greetd_rpc(&mut s, &req) {
+        Ok(reply) => {
+            {
+                let mut auth = shared.auth.lock().unwrap();
+                auth.close_greetd(true);
+                auth.active_service = service.into();
+                auth.selected_user = username.into();
+                auth.greetd_sock = Some(s);
+            }
+            shared.emit_s(peer_id, IFACE_VERIFIER, "ConversationStarted", service);
+            handle_greetd_reply(shared, peer_id, service, &reply);
+        }
+        Err(e) => {
+            eprintln!("gdm-shim: create_session failed: {e}");
+            shared.auth.lock().unwrap().close_greetd(false);
+            shared.emit_ss(peer_id, IFACE_VERIFIER, "ServiceUnavailable", service, &e.to_string());
+        }
+    }
+}
+
+fn handle_peer_connection(mut read_stream: UnixStream, shared: Arc<Shared>) {
+    if let Err(e) = sasl_peer_auth(&mut read_stream) {
         eprintln!("gdm-shim: peer SASL auth failed: {e}");
         return;
     }
-    let default_sess = default_session_name(shared.cfg.rootfs_dir.as_deref());
-    let mut state = PeerState {
-        selected_session: default_sess.clone(),
-        selected_user: String::new(),
-        greetd_sock: None,
-        awaiting_username: false,
-        active_service: "gdm-password".into(),
-        authenticated: false,
+    let write_stream = match read_stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("gdm-shim: peer clone failed: {e}");
+            return;
+        }
     };
-
-    if !default_sess.is_empty() {
-        PeerState::emit_s(&mut stream, &shared, IFACE_GREETER, "DefaultSessionNameChanged", &default_sess);
+    let peer_id = shared.next_peer_id.fetch_add(1, Ordering::Relaxed);
+    {
+        shared.peers.lock().unwrap().push(PeerHandle { id: peer_id, stream: write_stream });
     }
-    PeerState::emit_s(&mut stream, &shared, IFACE_GREETER, "DefaultLanguageNameChanged", "en_US.UTF-8");
+    eprintln!("gdm-shim: peer connected id={peer_id}");
+
+    let default_sess = shared.auth.lock().unwrap().selected_session.clone();
+    if !default_sess.is_empty() {
+        shared.emit_s(peer_id, IFACE_GREETER, "DefaultSessionNameChanged", &default_sess);
+    }
+    shared.emit_s(peer_id, IFACE_GREETER, "DefaultLanguageNameChanged", "en_US.UTF-8");
 
     loop {
-        let msg = match read_message(&mut stream) {
+        let msg = match read_message(&mut read_stream) {
             Ok(m) => m,
             Err(_) => break,
         };
@@ -565,125 +614,141 @@ fn handle_peer_connection(mut stream: UnixStream, shared: Arc<Shared>) {
 
         match (iface, member) {
             (IFACE_PEER, "Ping") => {
-                let _ = send_message(&mut stream, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
+                shared.send_to_peer(peer_id, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
             }
             (IFACE_INTROSPECT, "Introspect") => {
                 let mut w = Writer::default();
                 w.write_string(XML_SESSION);
-                let _ = send_message(&mut stream, &make_reply(shared.next_serial(), msg.serial, None, "s", w.buf));
+                shared.send_to_peer(peer_id, &make_reply(shared.next_serial(), msg.serial, None, "s", w.buf));
             }
             (IFACE_GREETER, "SelectSession") => {
                 if let Ok(name) = Reader::new(&msg.body).read_string() {
                     if !name.is_empty() {
-                        state.selected_session = name;
+                        shared.auth.lock().unwrap().selected_session = name.clone();
+                        eprintln!("gdm-shim: selected session: {name}");
                     }
-                    eprintln!("gdm-shim: selected session: {}", state.selected_session);
                 }
-                let _ = send_message(&mut stream, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
+                shared.send_to_peer(peer_id, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
             }
             (IFACE_GREETER, "SelectUser") => {
                 if let Ok(u) = Reader::new(&msg.body).read_string() {
-                    state.selected_user = u;
+                    shared.auth.lock().unwrap().selected_user = u;
                 }
-                let _ = send_message(&mut stream, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
+                shared.send_to_peer(peer_id, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
             }
             (IFACE_GREETER, "BeginAutoLogin") | (IFACE_GREETER, "StopConflictingSession") => {
-                let _ = send_message(&mut stream, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
+                shared.send_to_peer(peer_id, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
             }
             (IFACE_GREETER, "GetTimedLoginDetails") => {
                 let mut w = Writer::default();
                 w.write_bool(false);
                 w.write_string("");
                 w.write_u32(0);
-                let _ = send_message(&mut stream, &make_reply(shared.next_serial(), msg.serial, None, "bsi", w.buf));
+                shared.send_to_peer(peer_id, &make_reply(shared.next_serial(), msg.serial, None, "bsi", w.buf));
             }
             (IFACE_GREETER, "StartSessionWhenReady") => {
                 let mut r = Reader::new(&msg.body);
                 let _service = r.read_string().unwrap_or_default();
                 let should_start = r.read_bool().unwrap_or(false);
-                let _ = send_message(&mut stream, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
-                if should_start && state.authenticated {
-                    if let Some(mut gs) = state.greetd_sock.take() {
-                        let cmd = resolve_session_cmd(shared.cfg.rootfs_dir.as_deref(), &state.selected_session);
-                        let cmd_json: Vec<String> = cmd.iter().map(|c| json_escape(c)).collect();
-                        let req = format!("{{\"type\":\"start_session\",\"cmd\":[{}],\"env\":[]}}", cmd_json.join(","));
-                        match greetd_rpc(&mut gs, &req) {
-                            Ok(reply) => {
-                                eprintln!("gdm-shim: start_session cmd={cmd:?} reply={reply}");
-                                if json_get_string(&reply, "type").as_deref() == Some("success") {
-                                    if let Some(marker) = &shared.cfg.ready_file {
-                                        let _ = fs::write(marker, "ok\n");
-                                    }
+                shared.send_to_peer(peer_id, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
+                let taken = {
+                    let mut auth = shared.auth.lock().unwrap();
+                    if should_start && auth.authenticated {
+                        auth.authenticated = false;
+                        auth.greetd_sock.take().map(|gs| (gs, auth.selected_session.clone()))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((mut gs, selected)) = taken {
+                    let cmd = resolve_session_cmd(shared.cfg.rootfs_dir.as_deref(), &selected);
+                    let cmd_json: Vec<String> = cmd.iter().map(|c| json_escape(c)).collect();
+                    let req = format!("{{\"type\":\"start_session\",\"cmd\":[{}],\"env\":[]}}", cmd_json.join(","));
+                    match greetd_rpc(&mut gs, &req) {
+                        Ok(reply) => {
+                            eprintln!("gdm-shim: start_session cmd={cmd:?} reply={reply}");
+                            if json_get_string(&reply, "type").as_deref() == Some("success") {
+                                if let Some(marker) = &shared.cfg.ready_file {
+                                    let _ = fs::write(marker, "ok\n");
                                 }
                             }
-                            Err(e) => eprintln!("gdm-shim: start_session failed: {e}"),
                         }
+                        Err(e) => eprintln!("gdm-shim: start_session failed: {e}"),
                     }
-                    state.authenticated = false;
                 }
             }
             (IFACE_VERIFIER, "EnableExtensions") => {
-                let _ = send_message(&mut stream, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
+                shared.send_to_peer(peer_id, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
             }
             (IFACE_VERIFIER, "BeginVerification") => {
                 let service = Reader::new(&msg.body).read_string().unwrap_or_default();
-                let _ = send_message(&mut stream, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
+                shared.send_to_peer(peer_id, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
                 if service != "gdm-password" {
-                    PeerState::emit_ss(&mut stream, &shared, IFACE_VERIFIER, "ServiceUnavailable", &service, "Unsupported auth service");
+                    shared.emit_ss(peer_id, IFACE_VERIFIER, "ServiceUnavailable", &service, "Unsupported auth service");
                     continue;
                 }
-                state.active_service = service.clone();
-                state.awaiting_username = true;
-                PeerState::emit_s(&mut stream, &shared, IFACE_VERIFIER, "ConversationStarted", &service);
-                PeerState::emit_ss(&mut stream, &shared, IFACE_VERIFIER, "InfoQuery", &service, "Username:");
+                {
+                    let mut auth = shared.auth.lock().unwrap();
+                    auth.active_service = service.clone();
+                    auth.awaiting_username = true;
+                }
+                shared.emit_s(peer_id, IFACE_VERIFIER, "ConversationStarted", &service);
+                shared.emit_ss(peer_id, IFACE_VERIFIER, "InfoQuery", &service, "Username:");
             }
             (IFACE_VERIFIER, "BeginVerificationForUser") => {
                 let mut r = Reader::new(&msg.body);
                 let service = r.read_string().unwrap_or_default();
                 let username = r.read_string().unwrap_or_default();
-                let _ = send_message(&mut stream, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
+                shared.send_to_peer(peer_id, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
                 if service != "gdm-password" {
-                    PeerState::emit_ss(&mut stream, &shared, IFACE_VERIFIER, "ServiceUnavailable", &service, "Unsupported auth service");
+                    shared.emit_ss(peer_id, IFACE_VERIFIER, "ServiceUnavailable", &service, "Unsupported auth service");
                     continue;
                 }
-                state.begin_for_user(&mut stream, &shared, &service, &username);
+                begin_for_user(&shared, peer_id, &service, &username);
             }
             (IFACE_VERIFIER, "AnswerQuery") => {
                 let mut r = Reader::new(&msg.body);
                 let service = r.read_string().unwrap_or_default();
                 let answer = r.read_string().unwrap_or_default();
-                let _ = send_message(&mut stream, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
-                if state.awaiting_username {
-                    state.awaiting_username = false;
-                    state.begin_for_user(&mut stream, &shared, &service, answer.trim());
+                shared.send_to_peer(peer_id, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
+                let awaiting = {
+                    let mut auth = shared.auth.lock().unwrap();
+                    let was = auth.awaiting_username;
+                    auth.awaiting_username = false;
+                    was
+                };
+                if awaiting {
+                    begin_for_user(&shared, peer_id, &service, answer.trim());
                     continue;
                 }
                 eprintln!("gdm-shim: answer_query service={service} len={}", answer.len());
-                let Some(mut gs) = state.greetd_sock.take() else {
-                    PeerState::emit_s(&mut stream, &shared, IFACE_VERIFIER, "ConversationStopped", &service);
+                let sock = shared.auth.lock().unwrap().greetd_sock.take();
+                let Some(mut gs) = sock else {
+                    shared.emit_s(peer_id, IFACE_VERIFIER, "ConversationStopped", &service);
                     continue;
                 };
                 let req = format!("{{\"type\":\"post_auth_message_response\",\"response\":{}}}", json_escape(&answer));
                 match greetd_rpc(&mut gs, &req) {
                     Ok(reply) => {
-                        state.greetd_sock = Some(gs);
-                        state.handle_greetd_reply(&mut stream, &shared, &service, &reply);
+                        shared.auth.lock().unwrap().greetd_sock = Some(gs);
+                        handle_greetd_reply(&shared, peer_id, &service, &reply);
                     }
                     Err(e) => {
                         eprintln!("gdm-shim: answer_query failed: {e}");
-                        state.close_greetd(false);
-                        PeerState::emit_s(&mut stream, &shared, IFACE_VERIFIER, "ConversationStopped", &service);
+                        shared.auth.lock().unwrap().close_greetd(false);
+                        shared.emit_s(peer_id, IFACE_VERIFIER, "ConversationStopped", &service);
                     }
                 }
             }
             (IFACE_VERIFIER, "Cancel") => {
-                let _ = send_message(&mut stream, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
-                state.close_greetd(true);
-                PeerState::emit(&mut stream, &shared, IFACE_VERIFIER, "Reset", "", vec![]);
+                shared.send_to_peer(peer_id, &make_reply(shared.next_serial(), msg.serial, None, "", vec![]));
+                shared.auth.lock().unwrap().close_greetd(true);
+                let msg = make_signal(shared.next_serial(), PATH_SESSION, IFACE_VERIFIER, "Reset", "", vec![]);
+                shared.send_to_peer(peer_id, &msg);
             }
             _ => {
-                let _ = send_message(
-                    &mut stream,
+                shared.send_to_peer(
+                    peer_id,
                     &make_error(
                         shared.next_serial(),
                         msg.serial,
@@ -695,7 +760,18 @@ fn handle_peer_connection(mut stream: UnixStream, shared: Arc<Shared>) {
             }
         }
     }
-    state.close_greetd(true);
+
+    let remaining = {
+        let mut peers = shared.peers.lock().unwrap();
+        peers.retain(|p| p.id != peer_id);
+        peers.len()
+    };
+    eprintln!("gdm-shim: peer disconnected id={peer_id} remaining={remaining}");
+    // Do NOT tear down an authenticated greetd session when UserVerifier closes
+    // right before Greeter calls StartSessionWhenReady on its own peer connection.
+    if remaining == 0 {
+        shared.auth.lock().unwrap().close_greetd(true);
+    }
 }
 
 fn wait_for_reply(stream: &mut UnixStream, serial: u32) -> io::Result<DBusMessage> {
@@ -798,8 +874,15 @@ fn run_bus_client(shared: Arc<Shared>) -> io::Result<()> {
                 });
                 make_reply(shared.next_serial(), msg.serial, dest, "a{sv}", w.buf)
             }
-            (PATH_MANAGER, IFACE_MANAGER, "OpenSession")
-            | (PATH_MANAGER, IFACE_MANAGER, "OpenReauthenticationChannel") => {
+            (PATH_MANAGER, IFACE_MANAGER, "OpenSession") => {
+                eprintln!("gdm-shim: OpenSession -> {}", shared.cfg.peer_address);
+                let mut w = Writer::default();
+                w.write_string(&shared.cfg.peer_address);
+                make_reply(shared.next_serial(), msg.serial, dest, "s", w.buf)
+            }
+            (PATH_MANAGER, IFACE_MANAGER, "OpenReauthenticationChannel") => {
+                let u = Reader::new(&msg.body).read_string().unwrap_or_default();
+                eprintln!("gdm-shim: OpenReauthenticationChannel user={u} -> {}", shared.cfg.peer_address);
                 let mut w = Writer::default();
                 w.write_string(&shared.cfg.peer_address);
                 make_reply(shared.next_serial(), msg.serial, dest, "s", w.buf)
@@ -899,9 +982,20 @@ fn main() {
     let _ = fs::set_permissions(&cfg.peer_socket, fs::Permissions::from_mode(0o666));
     eprintln!("gdm-shim: peer D-Bus listening at {} (guest={})", cfg.peer_socket, cfg.peer_address);
 
+    let default_sess = default_session_name(cfg.rootfs_dir.as_deref());
     let shared = Arc::new(Shared {
         cfg,
         next_serial: AtomicU32::new(1),
+        next_peer_id: AtomicU64::new(1),
+        auth: Mutex::new(AuthState {
+            selected_session: default_sess,
+            selected_user: String::new(),
+            greetd_sock: None,
+            awaiting_username: false,
+            active_service: "gdm-password".into(),
+            authenticated: false,
+        }),
+        peers: Mutex::new(Vec::new()),
     });
 
     let peer_shared = Arc::clone(&shared);
