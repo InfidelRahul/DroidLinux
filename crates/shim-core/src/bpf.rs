@@ -61,6 +61,8 @@ pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
     SYS_RT_SIGACTION,
     SYS_RT_SIGPROCMASK,
     SYS_PRCTL,
+    SYS_SETRLIMIT,
+    SYS_PRLIMIT64,
     // Virtual credentials / capabilities
     SYS_GETUID,
     SYS_GETEUID,

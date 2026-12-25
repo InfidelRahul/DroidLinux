@@ -730,6 +730,8 @@ fn do_execve(
             unsafe {
                 // Emulate Linux execve close-on-exec semantics after the image load succeeds.
                 close_cloexec_fds(state);
+                // Give each newly exec'd guest image a fresh sandbox trace budget.
+                state.sandbox_trace_count = 0;
                 // Rewrite ucontext so rt_sigreturn jumps directly into the loaded guest image.
                 core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_PC) as *mut u64, img.entry_pc);
                 core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_SP) as *mut u64, img.stack_sp);
@@ -1928,6 +1930,39 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             }
         }
 
+        SYS_SETRLIMIT => {
+            let resource = a[0];
+            let new_ptr = a[1] as *const u64;
+            if !new_ptr.is_null() && (resource == RLIMIT_AS || resource == RLIMIT_DATA) {
+                let cur = core::ptr::read_unaligned(new_ptr);
+                if cur < u64::MAX {
+                    // Userland execve retains parent mappings (e.g. gnome-shell libraries/JS heap),
+                    // so finite RLIMIT_AS/RLIMIT_DATA caps set in pre_exec (e.g. glycin) would fail
+                    // execve("/usr/bin/bwrap") mmap() with -ENOMEM.
+                    log_sandbox_call(state, b"rlimit_skip", resource, cur as usize, 0);
+                    return (0, false);
+                }
+            }
+            sc2(SYS_SETRLIMIT, a[0], a[1])
+        }
+        SYS_PRLIMIT64 => {
+            let resource = a[1];
+            let new_ptr = a[2] as *const u64;
+            let old_ptr = a[3];
+            if !new_ptr.is_null() && (resource == RLIMIT_AS || resource == RLIMIT_DATA) {
+                let cur = core::ptr::read_unaligned(new_ptr);
+                if cur < u64::MAX {
+                    let old_rc = if old_ptr != 0 {
+                        sc4(SYS_PRLIMIT64, a[0], resource, 0, old_ptr)
+                    } else {
+                        0
+                    };
+                    log_sandbox_call(state, b"prlimit_skip", resource, cur as usize, old_rc);
+                    return (old_rc, false);
+                }
+            }
+            sc4(SYS_PRLIMIT64, a[0], a[1], a[2], a[3])
+        }
         SYS_PRCTL => {
             if a[0] == PR_GET_AUXV {
                 // Linux 6.4+ prctl(PR_GET_AUXV, addr, size, 0, 0): return guest saved_auxv so
