@@ -322,7 +322,7 @@ impl VfsState {
                     )
                 };
                 if fd >= 0 {
-                    entry.fd = fd as i32;
+                    entry.fd = relocate_internal_fd(fd as i32);
                 }
             }
         }
@@ -1170,6 +1170,21 @@ fn readlink_dirfd(fd: i32, out: &mut [u8; PATH_MAX_LEN]) -> usize {
     }
 }
 
+/// Move `shim-core`'s internal `O_PATH` directory handles out of low fd numbers
+/// (`3..899`) so guest `g_spawn`/`dup2` child pipes never collide with them.
+fn relocate_internal_fd(fd: i32) -> i32 {
+    if fd < 0 {
+        return fd;
+    }
+    let hi = unsafe { sc3(SYS_FCNTL, fd as usize, F_DUPFD_CLOEXEC, 900) };
+    if hi >= 0 {
+        unsafe { let _ = sc1(SYS_CLOSE, fd as usize); }
+        hi as i32
+    } else {
+        fd
+    }
+}
+
 fn open_dir_opath(path: &[u8]) -> Result<i32, isize> {
     let mut cbuf = [0u8; PATH_MAX_LEN];
     let _ = copy_into_nul(&mut cbuf, path)?;
@@ -1185,7 +1200,7 @@ fn open_dir_opath(path: &[u8]) -> Result<i32, isize> {
     if fd < 0 {
         Err(fd)
     } else {
-        Ok(fd as i32)
+        Ok(relocate_internal_fd(fd as i32))
     }
 }
 

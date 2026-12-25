@@ -525,18 +525,28 @@ fn do_openat(
     fd
 }
 
-fn is_shim_internal_fd(state: &ShimState, fd: i32) -> bool {
-    if fd == state.vfs.rootfs_fd || fd == state.vfs.lower_fd || fd == state.vfs.upper_fd {
-        return true;
-    }
-    let mut i = 0;
-    while i < state.vfs.prefix_cache.len() {
-        if state.vfs.prefix_cache[i].fd == fd {
-            return true;
+unsafe fn is_shim_internal_fd(state: &ShimState, fd: i32) -> bool {
+    let matches_slot = if fd == state.vfs.rootfs_fd || fd == state.vfs.lower_fd || fd == state.vfs.upper_fd {
+        true
+    } else {
+        let mut found = false;
+        let mut i = 0;
+        while i < state.vfs.prefix_cache.len() {
+            if state.vfs.prefix_cache[i].fd == fd {
+                found = true;
+                break;
+            }
+            i += 1;
         }
-        i += 1;
+        found
+    };
+    if !matches_slot {
+        return false;
     }
-    false
+    // Verify it is still an O_PATH dirfd; if a guest overwrote the slot via dup2/dup3
+    // with a pipe or socket (e.g. GLib g_spawn child_err_pipe), let close_cloexec_fds close it.
+    let fl = sc3(SYS_FCNTL, fd as usize, F_GETFL, 0);
+    fl >= 0 && (fl as usize & O_PATH) != 0
 }
 
 fn parse_fd_name(name: &[u8]) -> Option<i32> {
