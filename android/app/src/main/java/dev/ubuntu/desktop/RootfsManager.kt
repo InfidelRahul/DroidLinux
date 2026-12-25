@@ -250,7 +250,7 @@ export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/android-bridge/system_bus_socket"
 export LIBGL_ALWAYS_SOFTWARE=1
 export GSK_RENDERER=cairo
 $dummyModeLine
-export G_MESSAGES_DEBUG=mdk
+export G_MESSAGES_DEBUG="libmutter,St,gnome-shell,mdk"
 unset DISPLAY SESSION_MANAGER
 
 echo "[session] shell started"
@@ -317,6 +317,11 @@ fi
 if [ -f /etc/os-release ]; then
     grep -E '^(PRETTY_NAME|VERSION)=' /etc/os-release || true
 fi
+
+echo "[session] asset_diag:"
+ls -la /usr/lib/aarch64-linux-gnu/gdk-pixbuf-2.0/*/loaders.cache /usr/lib/aarch64-linux-gnu/gdk-pixbuf-2.0/*/loaders /usr/share/mime/mime.cache /usr/share/glycin-loaders/2+/conf.d 2>&1 || true
+command -v bwrap gdk-pixbuf-query-loaders update-mime-database gdb 2>&1 || true
+dpkg-query -W librsvg2-common libgdk-pixbuf2.0-bin libgdk-pixbuf-2.0-0 shared-mime-info adwaita-icon-theme yaru-theme-icon glycin-loaders libglycin-2-0 2>&1 || true
 
 if command -v gsettings >/dev/null 2>&1; then
     if gsettings list-schemas 2>/dev/null | grep -qx 'org.gnome.shell'; then
@@ -602,8 +607,8 @@ if command -v gnome-shell >/dev/null 2>&1; then
                     [ -x "${'$'}MDK_BIN" ] || MDK_BIN="$(command -v mutter-devkit || true)"
                     echo "[session] mutter-devkit --help:"
                     "${'$'}MDK_BIN" --help 2>&1 || true
-                    echo "[session] starting mutter-devkit with G_DBUS_DEBUG=call"
-                    G_DBUS_DEBUG=call "${'$'}MDK_BIN" &
+                    echo "[session] starting mutter-devkit"
+                    "${'$'}MDK_BIN" &
                     MDK_PID=${'$'}!
                     (
                         sleep 2
@@ -633,6 +638,13 @@ if command -v gnome-shell >/dev/null 2>&1; then
                     MDK_RC=0
                     wait "${'$'}MDK_PID" || MDK_RC=${'$'}?
                     echo "[session] mutter-devkit exited rc=${'$'}MDK_RC"
+                    if kill -0 "${'$'}GS_PID" 2>/dev/null; then
+                        echo "[session] gnome-shell still alive pid=${'$'}GS_PID after mdk exit"
+                    else
+                        GS_RC=0
+                        wait "${'$'}GS_PID" || GS_RC=${'$'}?
+                        echo "[session] gnome-shell exited rc=${'$'}GS_RC"
+                    fi
                     exit "${'$'}MDK_RC"
                 fi
                 GS_RC=0
