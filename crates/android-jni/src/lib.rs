@@ -8,8 +8,10 @@
 mod rootfs_extract;
 
 use std::ffi::{c_void, CStr, CString};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -128,11 +130,19 @@ impl SurfaceTarget {
         Some(Self { api, window, control: Mutex::new(core::ptr::null_mut()) })
     }
 
-    fn blit_shm(&self, width: u32, height: u32, stride: u32, format: u32, pixels: &[u8]) {
+    fn blit_shm(
+        &self,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: u32,
+        pixels: &[u8],
+        log_path: Option<&str>,
+    ) {
         if width == 0 || height == 0 || pixels.is_empty() {
             return;
         }
-        let _ = (self.api.set_geometry)(
+        let geom_rc = (self.api.set_geometry)(
             self.window,
             width as i32,
             height as i32,
@@ -146,7 +156,17 @@ impl SurfaceTarget {
             bits: core::ptr::null_mut(),
             reserved: [0; 6],
         };
-        if (self.api.lock)(self.window, &mut buf, core::ptr::null_mut()) != 0 || buf.bits.is_null() {
+        let lock_rc = (self.api.lock)(self.window, &mut buf, core::ptr::null_mut());
+        if lock_rc != 0 || buf.bits.is_null() {
+            if !BLIT_ERR_LOGGED.swap(true, Ordering::Relaxed) {
+                append_diag(
+                    log_path,
+                    &format!(
+                        "blit ERR geom_rc={geom_rc} lock_rc={lock_rc} bits_null={}",
+                        buf.bits.is_null()
+                    ),
+                );
+            }
             return;
         }
         let rows = (height as usize).min(buf.height.max(0) as usize);
@@ -171,7 +191,23 @@ impl SurfaceTarget {
                 }
             }
         }
-        let _ = (self.api.unlock_and_post)(self.window);
+        let post_rc = (self.api.unlock_and_post)(self.window);
+        let count = BLIT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if count == 1 || post_rc != 0 {
+            let mid = ((rows / 2) * stride as usize + (cols / 2) * 4).min(pixels.len().saturating_sub(4));
+            let sample = if pixels.len() >= 4 {
+                format!("{:02x}{:02x}{:02x}{:02x}", pixels[mid], pixels[mid + 1], pixels[mid + 2], pixels[mid + 3])
+            } else {
+                String::from("none")
+            };
+            append_diag(
+                log_path,
+                &format!(
+                    "blit #{count} src={width}x{height} dst={}x{} stride={} fmt={format} geom_rc={geom_rc} post_rc={post_rc} mid_bgra={sample}",
+                    buf.width, buf.height, buf.stride
+                ),
+            );
+        }
     }
 
     fn submit_dmabuf(&self, fd: i32, acquire_fence_fd: i32) {
@@ -229,6 +265,17 @@ struct HostState {
 }
 
 static HOST: Mutex<Option<HostState>> = Mutex::new(None);
+static PENDING_TARGET: Mutex<Option<SurfaceTarget>> = Mutex::new(None);
+static BLIT_COUNT: AtomicU32 = AtomicU32::new(0);
+static BLIT_ERR_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn append_diag(log_path: Option<&str>, msg: &str) {
+    if let Some(p) = log_path {
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+            let _ = writeln!(f, "{msg}");
+        }
+    }
+}
 
 unsafe fn jstring_to_string(env: JNIEnv, s: JString) -> String {
     if env.is_null() || s.is_null() {
@@ -292,19 +339,31 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStartHost(
         Ok(c) => Arc::new(c),
         Err(_) => return 0,
     };
-    let target = Arc::new(Mutex::new(None::<SurfaceTarget>));
+    BLIT_COUNT.store(0, Ordering::Relaxed);
+    BLIT_ERR_LOGGED.store(false, Ordering::Relaxed);
+    let mut host_guard = match HOST.lock() {
+        Ok(g) => g,
+        Err(_) => return 0,
+    };
+    let initial_target = PENDING_TARGET.lock().unwrap().take();
+    let had_surface = initial_target.is_some();
+    let target = Arc::new(Mutex::new(initial_target));
     let cb_target = Arc::clone(&target);
+    let log_path = format!("{run_dir}/wayland.log");
+    append_diag(Some(&log_path), &format!("host.start surface_attached={had_surface}"));
     comp.set_frame_callback(Arc::new(move |frame| {
         if let Ok(guard) = cb_target.lock() {
             if let Some(ref surf) = *guard {
                 match frame {
                     FramePayload::Shm { width, height, stride, format, pixels, .. } => {
-                        surf.blit_shm(width, height, stride, format, &pixels);
+                        surf.blit_shm(width, height, stride, format, &pixels, Some(&log_path));
                     }
                     FramePayload::DmaBuf { fd, acquire_fence_fd, .. } => {
                         surf.submit_dmabuf(fd, acquire_fence_fd);
                     }
                 }
+            } else if !BLIT_ERR_LOGGED.swap(true, Ordering::Relaxed) {
+                append_diag(Some(&log_path), "blit SKIP target=None");
             }
         }
     }));
@@ -322,9 +381,8 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStartHost(
         let _ = run_vaapi_bridge(&v_dir);
     });
 
-    if let Ok(mut guard) = HOST.lock() {
-        *guard = Some(HostState { compositor: Some(comp), target });
-    }
+    *host_guard = Some(HostState { compositor: Some(comp), target });
+    drop(host_guard);
     1
 }
 
@@ -334,7 +392,13 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStopHost(
     _cls: JObject,
 ) {
     if let Ok(mut guard) = HOST.lock() {
-        *guard = None;
+        if let Some(old) = guard.take() {
+            // Keep the live SurfaceView window so restarting without recreating the Activity still blits.
+            let tgt = old.target.lock().unwrap().take();
+            if tgt.is_some() {
+                *PENDING_TARGET.lock().unwrap() = tgt;
+            }
+        }
     }
 }
 
@@ -348,6 +412,9 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeAttachSurfac
         if let Ok(guard) = HOST.lock() {
             if let Some(ref st) = *guard {
                 *st.target.lock().unwrap() = Some(tgt);
+            } else {
+                // `surfaceCreated()` normally fires before `nativeStartHost()` is called.
+                *PENDING_TARGET.lock().unwrap() = Some(tgt);
             }
         }
     }
@@ -362,6 +429,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeDetachSurfac
         if let Some(ref st) = *guard {
             *st.target.lock().unwrap() = None;
         }
+        *PENDING_TARGET.lock().unwrap() = None;
     }
 }
 
