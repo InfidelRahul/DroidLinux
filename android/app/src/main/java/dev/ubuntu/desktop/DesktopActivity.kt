@@ -443,8 +443,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 boot.extraEnv.forEach { kv ->
                     add("--env"); add(kv)
                 }
-                add("--overlay-lower"); add(rootfs.lowerDir.absolutePath)
-                add("--overlay-upper"); add(rootfs.activeUpperDir().absolutePath)
+                add("--rootfs"); add(rootfs.rootfsDir.absolutePath)
                 add("--run-dir"); add(rootfs.runDir.absolutePath)
                 add("--android-dir"); add(rootfs.savedAndroidFolderPath())
                 add("--fakeroot-file"); add(rootfs.fakerootFile.absolutePath)
@@ -488,7 +487,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             "Import Rootfs (.tar.xz / .tar.gz / .tar)",
             "Link ~/Android Folder",
             seamlessLabel,
-            "Reset OverlayFS Profile",
+            "Clear Rootfs (Re-import Needed)",
             "Battery Optimization",
             "Host Probe Diagnostics",
             "Run Shell Command",
@@ -507,7 +506,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                         refreshStartupState()
                         Toast.makeText(this, "Seamless mode: ${if (seamlessMode) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
                     }
-                    "Reset OverlayFS Profile" -> resetOverlayProfile()
+                    "Clear Rootfs (Re-import Needed)" -> confirmClearRootfs()
                     "Battery Optimization" -> requestBatteryOptimizationExemption()
                     "Host Probe Diagnostics" -> startActivity(Intent(this, HostProbeActivity::class.java))
                     "Run Shell Command" -> showRunCommandDialog()
@@ -649,19 +648,26 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         restoreStartupUi()
     }
 
-    private fun resetOverlayProfile() {
-        statusText.text = "Resetting profile…"
-        io.execute {
-            val ok = rootfs.resetActiveProfile()
-            runOnUiThread {
-                Toast.makeText(
-                    this,
-                    if (ok) "Profile reset complete" else "Profile reset failed",
-                    Toast.LENGTH_SHORT,
-                ).show()
-                refreshStartupState()
+    private fun confirmClearRootfs() {
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Clear Rootfs?")
+            .setMessage("This permanently deletes the deployed Linux rootfs on disk. You will need to import a .tar.xz rootfs archive again.")
+            .setPositiveButton("Clear") { _, _ ->
+                statusText.text = "Clearing rootfs…"
+                io.execute {
+                    val ok = rootfs.clearRootfs()
+                    runOnUiThread {
+                        Toast.makeText(
+                            this,
+                            if (ok) "Rootfs cleared" else "Failed to clear rootfs",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        refreshStartupState()
+                    }
+                }
             }
-        }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun pickRootfsTarball() {

@@ -8,8 +8,8 @@ import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Distro-agnostic boot configuration resolved from the guest rootfs:
- *  - `/etc/droidlinux/boot.conf` (highest priority; OverlayFS `upper/` before `lower/`)
+ * Distro-agnostic boot configuration resolved directly from the deployed RW rootfs:
+ *  - `/etc/droidlinux/boot.conf` (highest priority, optional)
  *  - `/etc/os-release` (`PRETTY_NAME` / `NAME`)
  *  - `/etc/passwd` (first non-system user with uid in `1000..65533`, else `root:0`)
  *  - Generic entrypoint fallback (`/usr/local/bin/droidlinux-session`, existing
@@ -28,9 +28,8 @@ data class OsBootConfig(
 )
 
 /**
- * Manages DroidLinux app-private directories and OS-agnostic rootfs profiles:
- *  - `files/lower/` (read-only guest OS base image)
- *  - `files/profiles/<name>/upper/` (2-layer OverlayFS writable diff)
+ * Manages DroidLinux app-private directories and the direct RW guest rootfs:
+ *  - `files/lower/` (direct read-write guest OS rootfs on disk; path kept for seamless upgrades)
  *  - `files/run/` (`0700`: wayland-0, aaudio.sock, vaapi.sock, shm/, user-<uid>/, session.log)
  *  - `files/fakeroot.bin` (persisted fakeroot-shm metadata)
  *  - Scoped SAF `~/Android` folder URI preference
@@ -38,31 +37,25 @@ data class OsBootConfig(
 class RootfsManager(private val context: Context) {
     val baseDir: File = context.filesDir
     val lowerDir: File = File(baseDir, "lower")
-    val profilesDir: File = File(baseDir, "profiles")
+    val rootfsDir: File get() = lowerDir
     val runDir: File = File(baseDir, "run")
     val sessionLogFile: File = File(runDir, "session.log")
     val fakerootFile: File = File(baseDir, "fakeroot.bin")
     private val prefs = context.getSharedPreferences("droidlinux", Context.MODE_PRIVATE)
 
-    fun activeProfileName(): String = prefs.getString(KEY_PROFILE, "default") ?: "default"
-
-    fun activeUpperDir(): File = File(profilesDir, "${activeProfileName()}/upper")
-
     fun ensureRuntimeDirs(uid: Int = 1000) {
         runDir.mkdirs()
         File(runDir, "shm").mkdirs()
         val xdg = File(runDir, "user-$uid").apply { mkdirs() }
-        lowerDir.mkdirs()
-        val upper = activeUpperDir()
-        upper.mkdirs()
-        val upperTmp = File(upper, "tmp").apply { mkdirs() }
-        File(upper, "etc").mkdirs() // needed for dynamic DNS resolv.conf sync
-        runCatching { Os.chmod(runDir.absolutePath, 0x1c0) } // 0700
-        runCatching { Os.chmod(xdg.absolutePath, 0x1c0) }    // 0700
-        runCatching { Os.chmod(upperTmp.absolutePath, 0x3ff) } // 1777
+        rootfsDir.mkdirs()
+        val rootfsTmp = File(rootfsDir, "tmp").apply { mkdirs() }
+        File(rootfsDir, "etc").mkdirs() // needed for dynamic DNS resolv.conf sync
+        runCatching { Os.chmod(runDir.absolutePath, 0x1c0) }    // 0700
+        runCatching { Os.chmod(xdg.absolutePath, 0x1c0) }       // 0700
+        runCatching { Os.chmod(rootfsTmp.absolutePath, 0x3ff) } // 1777
     }
 
-    fun isRootfsReady(): Boolean = hasShellIn(lowerDir) || hasShellIn(activeUpperDir())
+    fun isRootfsReady(): Boolean = hasShellIn(rootfsDir)
 
     private fun hasShellIn(dir: File): Boolean = listOf(
         File(dir, "bin/bash"),
@@ -82,12 +75,12 @@ class RootfsManager(private val context: Context) {
         return File(baseDir, "shared-android").apply { mkdirs() }.absolutePath
     }
 
-    fun resetActiveProfile(): Boolean {
-        val upper = activeUpperDir()
-        return runCatching { NativeBridge.nativeResetOverlay(upper.absolutePath) }
+    fun clearRootfs(): Boolean {
+        fakerootFile.delete()
+        return runCatching { NativeBridge.nativeResetOverlay(rootfsDir.absolutePath) }
             .getOrElse {
-                upper.deleteRecursively()
-                upper.mkdirs()
+                rootfsDir.deleteRecursively()
+                rootfsDir.mkdirs()
             }
     }
 
@@ -103,22 +96,20 @@ class RootfsManager(private val context: Context) {
         return runCatching { sessionLogFile.readText() }.getOrDefault("Unable to read session.log")
     }
 
-    /** Resolve OverlayFS file path (`upper/` overrides `lower/`). */
+    /** Resolve a file path directly inside the deployed RW rootfs on disk. */
     private fun overlayFile(guestPath: String): File? {
         val rel = guestPath.removePrefix("/")
-        val upperCandidate = File(activeUpperDir(), rel)
-        if (upperCandidate.isFile) return upperCandidate
-        val lowerCandidate = File(lowerDir, rel)
-        if (lowerCandidate.isFile) return lowerCandidate
-        return null
+        val candidate = File(rootfsDir, rel)
+        return candidate.takeIf { it.isFile }
     }
 
-    private fun overlayPathExists(guestPath: String): Boolean {
+    fun guestPathExists(guestPath: String): Boolean {
         val rel = guestPath.removePrefix("/")
-        return listOf(File(activeUpperDir(), rel), File(lowerDir, rel)).any {
-            it.exists() || runCatching { Os.lstat(it.absolutePath) != null }.getOrDefault(false)
-        }
+        val candidate = File(rootfsDir, rel)
+        return candidate.exists() || runCatching { Os.lstat(candidate.absolutePath) != null }.getOrDefault(false)
     }
+
+    private fun overlayPathExists(guestPath: String): Boolean = guestPathExists(guestPath)
 
     /**
      * Reads `/etc/droidlinux/boot.conf` if provided by the OS image, otherwise auto-detects
@@ -399,7 +390,6 @@ class RootfsManager(private val context: Context) {
     }
 
     companion object {
-        private const val KEY_PROFILE = "active_profile"
         private const val KEY_SAF_URI = "saf_android_uri"
     }
 }

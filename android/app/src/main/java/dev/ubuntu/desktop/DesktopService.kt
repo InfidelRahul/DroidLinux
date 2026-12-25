@@ -205,7 +205,7 @@ class DesktopService : Service() {
             rootfs.sessionLogFile.writeText("")
             File(rootfs.runDir, "session-raw.log").writeText("")
             val bootMode = if (boot.runAsRoot && !seamless) "os-managed" else "user=${boot.user}:${boot.uid}"
-            appendLog("[service] Booting ${boot.name} (${width}x${height} @ ${refreshHz}Hz, $bootMode, seamless=$seamless)")
+            appendLog("[service] Booting ${boot.name} (${width}x${height} @ ${refreshHz}Hz, $bootMode, disk=rw, seamless=$seamless)")
             rootfs.applyMinimalGuestPrep(if (boot.runAsRoot && !seamless) 0 else boot.uid, if (boot.runAsRoot && !seamless) "" else boot.home)
 
             val nativeDir = File(applicationInfo.nativeLibraryDir)
@@ -262,8 +262,7 @@ class DesktopService : Service() {
                     boot.extraEnv.forEach { kv ->
                         add("--env"); add(kv)
                     }
-                    add("--overlay-lower"); add(rootfs.lowerDir.absolutePath)
-                    add("--overlay-upper"); add(rootfs.activeUpperDir().absolutePath)
+                    add("--rootfs"); add(rootfs.rootfsDir.absolutePath)
                     add("--run-dir"); add(runDir)
                     add("--android-dir"); add(rootfs.savedAndroidFolderPath())
                     add("--fakeroot-file"); add(rootfs.fakerootFile.absolutePath)
@@ -296,6 +295,8 @@ class DesktopService : Service() {
                                     add("--uid"); add(launchUid.toString())
                                     add("--auth-uid"); add(launchUid.toString())
                                     add("--user"); add(launchUser)
+                                    add("--run-dir"); add(runDir)
+                                    add("--rootfs"); add(rootfs.rootfsDir.absolutePath)
                                     add("--shutdown-file"); add(powerMarker.absolutePath)
                                 },
                                 launchUid,
