@@ -476,7 +476,7 @@ class DesktopService : Service() {
                 servers.forEach { appendLine("nameserver $it") }
             }
             // Replace any guest symlink (e.g. systemd-resolved stub) with a regular file.
-            runCatching { Os.unlink(resolv.absolutePath) }
+            runCatching { Os.remove(resolv.absolutePath) }
             resolv.writeText(content)
             runCatching { Os.chmod(resolv.absolutePath, 0x1a4) } // 0644
             val src = if (activeServers.isNotEmpty()) "android" else "fallback"
