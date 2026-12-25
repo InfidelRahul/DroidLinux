@@ -171,6 +171,7 @@ enum ObjectKind {
 
 pub struct CompositorShared {
     pub config: DisplayConfig,
+    pub config_version: u64,
     pub on_frame: Option<FrameCallback>,
     pub on_window: Option<WindowCallback>,
     pub pending_inputs: VecDeque<InputEvent>,
@@ -185,6 +186,7 @@ impl CompositorShared {
     pub fn new(config: DisplayConfig) -> Self {
         Self {
             config,
+            config_version: 0,
             on_frame: None,
             on_window: None,
             pending_inputs: VecDeque::new(),
@@ -244,9 +246,15 @@ impl WaylandCompositor {
 
     pub fn update_output_mode(&self, width: u32, height: u32, refresh_mhz: u32) {
         let mut st = self.shared.lock().unwrap();
-        st.config.width = width;
-        st.config.height = height;
-        st.config.refresh_mhz = refresh_mhz;
+        if st.config.width != width
+            || st.config.height != height
+            || st.config.refresh_mhz != refresh_mhz
+        {
+            st.config.width = width;
+            st.config.height = height;
+            st.config.refresh_mhz = refresh_mhz;
+            st.config_version = st.config_version.wrapping_add(1);
+        }
     }
 
     pub fn push_input(&self, ev: InputEvent) {
@@ -429,6 +437,10 @@ fn read_shm_buffer(pool_fd: RawFd, pool_size: usize, offset: usize, height: u32,
 }
 
 struct InputDispatchState {
+    output_id: Option<u32>,
+    xdg_surface_id: Option<u32>,
+    xdg_toplevel_id: Option<u32>,
+    last_config_version: u64,
     pointer_id: Option<u32>,
     keyboard_id: Option<u32>,
     touch_id: Option<u32>,
@@ -439,6 +451,7 @@ struct InputDispatchState {
     last_y: f64,
     active_touch_id: Option<i32>,
     cursor_surface_id: Option<u32>,
+    button_trace_count: u32,
     start: Instant,
 }
 
@@ -484,11 +497,27 @@ fn flush_inputs(
     shared: &Arc<Mutex<CompositorShared>>,
     inp: &mut InputDispatchState,
     serial: &mut u32,
+    trace_count: &mut u32,
 ) {
-    let events: Vec<InputEvent> = {
+    let (cfg, cfg_ver, events): (DisplayConfig, u64, Vec<InputEvent>) = {
         let mut st = shared.lock().unwrap();
-        st.pending_inputs.drain(..).collect()
+        (st.config, st.config_version, st.pending_inputs.drain(..).collect())
     };
+    if cfg_ver != inp.last_config_version {
+        inp.last_config_version = cfg_ver;
+        if let Some(oid) = inp.output_id {
+            let _ = emit_output_info(stream, oid, cfg);
+        }
+        if let (Some(tid), Some(xid)) = (inp.xdg_toplevel_id, inp.xdg_surface_id) {
+            *serial = serial.wrapping_add(1);
+            let _ = emit_toplevel_configure(stream, tid, xid, cfg.width, cfg.height, *serial);
+        }
+        wl_trace(
+            shared,
+            trace_count,
+            &format!("output.reconfigure {}x{}@{}mHz v={cfg_ver}", cfg.width, cfg.height, cfg.refresh_mhz),
+        );
+    }
     for ev in events {
         let t_ms = inp.start.elapsed().as_millis() as u32;
         match ev {
@@ -510,6 +539,17 @@ fn flush_inputs(
                 }
                 if let Some(pid) = inp.pointer_id {
                     *serial = serial.wrapping_add(1);
+                    if inp.button_trace_count < 20 {
+                        inp.button_trace_count += 1;
+                        wl_trace(
+                            shared,
+                            trace_count,
+                            &format!(
+                                "ptr.btn btn={button:#x} down={pressed} x={:.0} y={:.0}",
+                                inp.last_x, inp.last_y
+                            ),
+                        );
+                    }
                     let mut m = WlEvent::new(pid, 3); // wl_pointer.button
                     m.u32(*serial).u32(t_ms).u32(button).u32(u32::from(pressed));
                     let _ = send_event(stream, m);
@@ -624,7 +664,12 @@ fn handle_client(
     let mut serial: u32 = 1;
     let mut frame_trace_count: u32 = 0;
     let mut shm_trace_count: u32 = 0;
+    let initial_cfg_ver = shared.lock().unwrap().config_version;
     let mut inp = InputDispatchState {
+        output_id: None,
+        xdg_surface_id: None,
+        xdg_toplevel_id: None,
+        last_config_version: initial_cfg_ver,
         pointer_id: None,
         keyboard_id: None,
         touch_id: None,
@@ -635,9 +680,9 @@ fn handle_client(
         last_y: 0.0,
         active_touch_id: None,
         cursor_surface_id: None,
+        button_trace_count: 0,
         start: Instant::now(),
     };
-    let mut output_id: Option<u32> = None;
 
     loop {
         // Use a short poll timeout so Android pointer/key/touch events flush even when client is idle.
@@ -651,7 +696,7 @@ fn handle_client(
             break;
         }
         if prc == 0 {
-            flush_inputs(&mut stream, &shared, &mut inp, &mut serial);
+            flush_inputs(&mut stream, &shared, &mut inp, &mut serial, trace_count);
             continue;
         }
         let (n, fds) = recv_with_fds(&stream, &mut tmp)?;
@@ -740,8 +785,12 @@ fn handle_client(
                             }
                             GLOBAL_OUTPUT => {
                                 objects.insert(new_id, ObjectKind::Output);
-                                output_id = Some(new_id);
-                                let cfg = shared.lock().unwrap().config;
+                                inp.output_id = Some(new_id);
+                                let (cfg, cfg_ver) = {
+                                    let st = shared.lock().unwrap();
+                                    (st.config, st.config_version)
+                                };
+                                inp.last_config_version = cfg_ver;
                                 emit_output_info(&mut stream, new_id, cfg)?;
                             }
                             GLOBAL_DATA_DEV_MGR => { objects.insert(new_id, ObjectKind::DataDeviceManager); }
@@ -754,7 +803,7 @@ fn handle_client(
                 (ObjectKind::Compositor, 0) => {
                     if let Some(sid) = r.u32() {
                         objects.insert(sid, ObjectKind::Surface { attached_buffer: 0, acquire_fence: -1 });
-                        if let Some(oid) = output_id {
+                        if let Some(oid) = inp.output_id {
                             let mut enter = WlEvent::new(sid, 0); // wl_surface.enter
                             enter.u32(oid);
                             let _ = send_event(&mut stream, enter);
@@ -947,7 +996,13 @@ fn handle_client(
                                 app_id: String::new(),
                             },
                         );
-                        let cfg = shared.lock().unwrap().config;
+                        let (cfg, cfg_ver) = {
+                            let st = shared.lock().unwrap();
+                            (st.config, st.config_version)
+                        };
+                        inp.xdg_toplevel_id = Some(tid);
+                        inp.xdg_surface_id = Some(obj_id);
+                        inp.last_config_version = cfg_ver;
                         inp.toplevel_surface_id = Some(surface_id);
                         inp.pointer_entered = false;
                         inp.keyboard_entered = false;
@@ -1151,7 +1206,7 @@ fn handle_client(
             }
         }
 
-        flush_inputs(&mut stream, &shared, &mut inp, &mut serial);
+        flush_inputs(&mut stream, &shared, &mut inp, &mut serial, trace_count);
     }
 
     // Release any remaining open pool/dmabuf/timeline FDs.
