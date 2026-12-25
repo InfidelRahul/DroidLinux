@@ -145,6 +145,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         findViewById<TextView>(R.id.chipMenu).setOnClickListener {
             showSettingsDialog()
         }
+        setupDraggableFloatingChip()
 
         applyEdgeToEdgeInsets()
         syncClipboardToGuest()
@@ -751,6 +752,114 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupDraggableFloatingChip() {
+        val prefs = getSharedPreferences("droidlinux", Context.MODE_PRIVATE)
+        val touchSlop = android.view.ViewConfiguration.get(this).scaledTouchSlop.toFloat()
+        var downRawX = 0f
+        var downRawY = 0f
+        var startChipX = 0f
+        var startChipY = 0f
+        var dragging = false
+        var activeBounds = intArrayOf(0, 0, 0, 0)
+
+        fun clampChip(targetX: Float, targetY: Float): Pair<Float, Float> {
+            val parent = floatingChip.parent as? View ?: return targetX to targetY
+            val pad = (6 * resources.displayMetrics.density)
+            val minX = activeBounds[0] + pad
+            val minY = activeBounds[1] + pad
+            val maxX = (parent.width - floatingChip.width - activeBounds[2] - pad).coerceAtLeast(minX)
+            val maxY = (parent.height - floatingChip.height - activeBounds[3] - pad).coerceAtLeast(minY)
+            return targetX.coerceIn(minX, maxX) to targetY.coerceIn(minY, maxY)
+        }
+
+        val listener = View.OnTouchListener { target, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startChipX = floatingChip.x
+                    startChipY = floatingChip.y
+                    dragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (!dragging && kotlin.math.hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+                        dragging = true
+                    }
+                    if (dragging) {
+                        val (nx, ny) = clampChip(startChipX + dx, startChipY + dy)
+                        floatingChip.x = nx
+                        floatingChip.y = ny
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (dragging) {
+                        val parent = floatingChip.parent as? View
+                        if (parent != null && parent.width > 0 && parent.height > 0) {
+                            prefs.edit()
+                                .putFloat("chip_x_frac", floatingChip.x / parent.width.toFloat())
+                                .putFloat("chip_y_frac", floatingChip.y / parent.height.toFloat())
+                                .apply()
+                        }
+                    } else {
+                        target.performClick()
+                    }
+                    dragging = false
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    dragging = false
+                    true
+                }
+                else -> false
+            }
+        }
+
+        floatingChip.setOnTouchListener(listener)
+        findViewById<TextView>(R.id.chipMouse).setOnTouchListener(listener)
+        findViewById<TextView>(R.id.chipMenu).setOnTouchListener(listener)
+
+        floatingChip.setOnApplyWindowInsetsListener { _, insets ->
+            val sb = systemBarInsets(insets)
+            val sa = safeAreaInsets(insets)
+            activeBounds = intArrayOf(
+                maxOf(sb[0], sa[0]),
+                maxOf(sb[1], sa[1]),
+                maxOf(sb[2], sa[2]),
+                maxOf(sb[3], sa[3]),
+            )
+            if (!prefs.contains("chip_x_frac") && !prefs.contains("chip_y_frac")) {
+                val m = (12 * resources.displayMetrics.density).toInt()
+                val lp = floatingChip.layoutParams as? FrameLayout.LayoutParams
+                if (lp != null) {
+                    lp.bottomMargin = m + activeBounds[3]
+                    lp.rightMargin = m + activeBounds[2]
+                    floatingChip.layoutParams = lp
+                }
+            }
+            insets
+        }
+        floatingChip.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            if (v.width > 0 && v.height > 0 && prefs.contains("chip_x_frac") && prefs.contains("chip_y_frac")) {
+                val parent = v.parent as? View ?: return@addOnLayoutChangeListener
+                if (parent.width > 0 && parent.height > 0 && !dragging) {
+                    val (cx, cy) = clampChip(
+                        prefs.getFloat("chip_x_frac", 0.7f) * parent.width.toFloat(),
+                        prefs.getFloat("chip_y_frac", 0.9f) * parent.height.toFloat(),
+                    )
+                    if (kotlin.math.abs(v.x - cx) > 2f || kotlin.math.abs(v.y - cy) > 2f) {
+                        v.x = cx
+                        v.y = cy
+                    }
+                }
+            }
+        }
+    }
+
     private fun applyEdgeToEdgeInsets() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.attributes = window.attributes.apply {
@@ -760,7 +869,6 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
         val density = resources.displayMetrics.density
         val basePad = (32 * density).toInt()
-        val chipMargin = (12 * density).toInt()
         // Flutter-style SafeArea around the desktop surface so GNOME's top bar and dock
         // never clip under camera punch-holes or rounded screen corners.
         surfaceContainer.setOnApplyWindowInsetsListener { v, insets ->
@@ -771,17 +879,6 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         startupOverlay.setOnApplyWindowInsetsListener { v, insets ->
             val (left, top, right, bottom) = systemBarInsets(insets)
             v.setPadding(basePad + left, basePad + top, basePad + right, basePad + bottom)
-            insets
-        }
-        floatingChip.setOnApplyWindowInsetsListener { v, insets ->
-            val sb = systemBarInsets(insets)
-            val sa = safeAreaInsets(insets)
-            val lp = v.layoutParams as? FrameLayout.LayoutParams
-            if (lp != null) {
-                lp.bottomMargin = chipMargin + maxOf(sb[3], sa[3])
-                lp.rightMargin = chipMargin + maxOf(sb[2], sa[2])
-                v.layoutParams = lp
-            }
             insets
         }
         bootOverlay.setOnApplyWindowInsetsListener { v, insets ->
