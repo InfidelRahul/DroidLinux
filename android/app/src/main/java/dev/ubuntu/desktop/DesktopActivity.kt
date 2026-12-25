@@ -476,7 +476,6 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 add("--android-dir"); add(rootfs.savedAndroidFolderPath())
                 add("--fakeroot-file"); add(rootfs.fakerootFile.absolutePath)
                 add("--clean-env")
-                add("--sync-dns")
                 add("--")
                 add(boot.shell); add("-lc"); add(command)
             }

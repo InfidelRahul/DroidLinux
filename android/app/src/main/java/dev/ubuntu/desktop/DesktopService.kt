@@ -7,8 +7,12 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.hardware.display.DisplayManager
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.os.Build
 import android.os.IBinder
+import android.system.Os
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
@@ -31,6 +35,7 @@ class DesktopService : Service() {
     private val childProcs = mutableListOf<Process>()
     private val logLock = Any()
     private lateinit var rootfs: RootfsManager
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
     private var running = false
 
@@ -208,6 +213,8 @@ class DesktopService : Service() {
             val bootMode = if (boot.runAsRoot && !seamless) "os-managed" else "user=${boot.user}:${boot.uid}"
             appendLog("[service] Booting ${boot.name} (${width}x${height} @ ${refreshHz}Hz, $bootMode, disk=rw, seamless=$seamless)")
             rootfs.applyMinimalGuestPrep(if (boot.runAsRoot && !seamless) 0 else boot.uid, if (boot.runAsRoot && !seamless) "" else boot.home)
+            syncAndroidDns(null)
+            registerDnsNetworkCallback()
 
             val nativeDir = File(applicationInfo.nativeLibraryDir)
             val runDir = rootfs.runDir.absolutePath
@@ -270,7 +277,6 @@ class DesktopService : Service() {
                     add("--android-dir"); add(rootfs.savedAndroidFolderPath())
                     add("--fakeroot-file"); add(rootfs.fakerootFile.absolutePath)
                     add("--clean-env")
-                    add("--sync-dns")
                     add("--")
                     addAll(guestCmd)
                 }
@@ -441,10 +447,70 @@ class DesktopService : Service() {
             childProcs.forEach { runCatching { it.destroy() } }
             childProcs.clear()
         }
+        unregisterDnsNetworkCallback()
         runCatching { File(rootfs.runDir, "system_bus_socket").delete() }
         runCatching { NativeBridge.nativeStopHost() }
         if (wasRunning) {
             onStateChanged?.invoke()
+        }
+    }
+
+    private fun syncAndroidDns(linkPropsOverride: LinkProperties?) {
+        runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val lp = linkPropsOverride ?: cm?.activeNetwork?.let { cm.getLinkProperties(it) }
+            val activeServers = lp?.dnsServers
+                ?.mapNotNull { it.hostAddress?.takeIf { s -> s.isNotBlank() } }
+                ?.distinct()
+                .orEmpty()
+            val servers = if (activeServers.isNotEmpty()) {
+                activeServers
+            } else {
+                listOf("8.8.8.8", "1.1.1.1", "2001:4860:4860::8888", "2606:4700:4700::1111")
+            }
+            val etcDir = File(rootfs.rootfsDir, "etc").apply { mkdirs() }
+            val resolv = File(etcDir, "resolv.conf")
+            val content = buildString {
+                appendLine("# Synced by DroidLinux from Android active network")
+                appendLine("options timeout:2 attempts:2")
+                servers.forEach { appendLine("nameserver $it") }
+            }
+            // Replace any guest symlink (e.g. systemd-resolved stub) with a regular file.
+            runCatching { Os.unlink(resolv.absolutePath) }
+            resolv.writeText(content)
+            runCatching { Os.chmod(resolv.absolutePath, 0x1a4) } // 0644
+            val src = if (activeServers.isNotEmpty()) "android" else "fallback"
+            appendLog("[service] DNS synced ($src, ${servers.size}): ${servers.joinToString(", ")}")
+        }.onFailure {
+            appendLog("[service] WARN DNS sync failed: ${it.message}")
+        }
+    }
+
+    private fun registerDnsNetworkCallback() {
+        unregisterDnsNetworkCallback()
+        runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (running) syncAndroidDns(cm.getLinkProperties(network))
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    if (running) syncAndroidDns(linkProperties)
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        }.onFailure {
+            appendLog("[service] WARN NetworkCallback failed: ${it.message}")
+        }
+    }
+
+    private fun unregisterDnsNetworkCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        runCatching {
+            getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
         }
     }
 
