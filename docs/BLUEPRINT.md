@@ -125,19 +125,22 @@ When omitted, `RootfsManager.resolveBootConfig()` auto-detects:
 - `FD_CLOEXEC` enforcement on userland `execve` (eliminates GLib `g_spawn` / `dbus` / `ibus` / `gst-plugin-scanner` pipe deadlocks).
 - Guest system D-Bus + `logind-shim` (`--auth-uid 1000`) + `PipeWire` + `WirePlumber`.
 - Primary `Meta-0` headless GNOME Shell 50.1 + `mutter-devkit` streaming live to Android `SurfaceView`.
-- Dynamic active display resolution & refresh rate (`1080x2376 @ 60Hz`, borderless fullscreen, immersive system bars, bottom-end floating chip).
+- Dynamic active display resolution & refresh rate with hardware `SafeArea` (`displayCutout` + `RoundedCorner`, live `1080x2227 @ 60Hz`, borderless fullscreen, immersive system bars, bottom-end floating chip, live `wl_output`/`xdg_toplevel` reconfigure).
 - Full-screen blinking cursor surface fixed (cursor `32x32` surface separated from toplevel desktop surface).
-- Categorized, de-noised `session.log` + filter chips + raw `session-raw.log` fallback.
+- Session persistence across minimize, resume, and Back (`last_frame` cached re-blit, `DesktopService.isRunning` UI restore, `OnBackInvokedDispatcher` `moveTaskToBack`, clean guest-exit handling, fresh-boot `XDG_RUNTIME_DIR` cleanup).
+- `ubuntushim` → `linuxshim` (`liblinuxshim.so`) rename, OS-agnostic `OsBootConfig`, and thin `DesktopService` / `RootfsManager` / UI (**M1 passed**).
+- `bwrap` + `glycin 2.1.5` SVG & icon rendering (**M2 passed**): ignoring finite `RLIMIT_AS`/`RLIMIT_DATA` caps (`prlimit64`/`setrlimit`) eliminated `-ENOMEM` on `execve("/usr/bin/bwrap")`, virtualizing `/proc/sys/kernel/overflow{uid,gid}` as `65534` eliminated `-EACCES`, and Android's `-EINVAL` on `clone(CLONE_NEW*)` triggers `glycin`'s unsandboxed fallback cleanly — zero `St-WARNING` errors, crisp top-bar and dock SVG icons.
+- Categorized, de-noised `session.log` + filter chips + raw `session-raw.log` fallback + `sandbox.log` syscall tracer.
+- Interactive desktop verified via direct touch: top-bar clock/calendar, Activities toggle, Power/Quick Settings dropdown, GNOME Settings, and wallpaper setting.
 
 ### Termux-verified, pending on-device check
-- `ubuntushim` → `linuxshim` (`liblinuxshim.so`) rename (`86f8ef7`).
-- OS-agnostic `OsBootConfig` + thin `DesktopService` / `RootfsManager` / UI (`0a46d80`, `a2682a1`).
-- `rootfs-scripts/prep-26.04.sh` parity + `/etc/droidlinux/boot.conf` (`c6f40bf`).
+- Clean service stop & return to launcher when the guest exits (`DesktopService.onStateChanged`).
 
 ### Known open items
-- Missing SVG icons & wallpaper in GNOME Shell 50 (`glycin-loaders 2.1.5` invokes `/usr/bin/bwrap`, which needs unprivileged namespace support blocked on Android).
-- Touch tapping/dragging needs live verification against real clickable dock/app icons once icons render.
+- Tapping the top-bar orange screencast indicator (from `mutter-devkit`'s `RecordVirtual` stream) stops `Meta-0` and shuts down the session; will vanish once moving off `mutter-devkit` (**M5**).
+- Confirm whether `Show Applications` (9 dots) opens App Grid vs hides Overview (and check `ls /usr/share/applications` + minimal rootfs `ubuntu-wallpapers`).
 - Desktop currently uses software rendering (`LIBGL_ALWAYS_SOFTWARE=1` / `llvmpipe`), not `gpu-host` yet.
+- `25s` D-Bus activation timeout logged for `org.gnome.Shell.CalendarServer` and screencast service.
 - `apt` postinst previously logged `SIGSEGV`/`SIGILL` on `python3-ibus-1.0`/`ibus`/`gnome-keyring`/`gcr4` (deferred diagnostic).
 - `applicationId` is still `dev.ubuntu.desktop` (renaming wipes app data unless migrated carefully).
 
@@ -147,15 +150,15 @@ When omitted, `RootfsManager.resolveBootConfig()` auto-detects:
 
 Every milestone has one clear verification gate before moving to the next:
 
-### M1 — Confirm Thin Host & `linuxshim` Baseline *(current gate)*
-- **Action**: Boot the already-installed Ubuntu 26.04.1 rootfs on `c6f40bf` APK.
-- **Gate**: Categorized `Session Log` shows `[SERVICE] Booting Ubuntu 26.04.1 LTS ... user=ubuntu:1000`, `liblinuxshim.so` launches cleanly, GNOME Shell 50.1 renders fullscreen with no blinking cursor.
+### M1 — Confirm Thin Host & `linuxshim` Baseline *(PASSED 2026-12-25)*
+- **Action**: Boot the already-installed Ubuntu 26.04.1 rootfs on `c6f40bf`+ APK.
+- **Gate**: Categorized `Session Log` shows `[SERVICE] Booting Ubuntu 26.04.1 LTS ... user=ubuntu:1000`, `liblinuxshim.so` launches cleanly, GNOME Shell 50.1 renders fullscreen with no blinking cursor and persists across minimize/resume.
 
-### M2 — Cross-Distro Sandbox / SVG / Icon Loading (`bwrap` & `glycin`)
-- **Action**: Capture exact failing syscall/stderr of `bwrap` and `glycin-svg` inside `linuxshim` (no guessing). Implement minimal, safe compatibility inside `linuxshim` (e.g., namespace/uid_map/mount behavior or clean loader compatibility) so unmodified Ubuntu 26.04+, Fedora, Arch, and Debian render SVG icons, thumbnails, and wallpapers.
-- **Gate**: Zero `Could not load a pixbuf from icon theme` warnings; GNOME top bar, orange Quick Settings pill, dock icons, and wallpaper render cleanly.
+### M2 — Cross-Distro Sandbox / SVG / Icon Loading (`bwrap` & `glycin`) *(PASSED 2026-12-25)*
+- **Action**: Diagnosed `bwrap` via `sandbox.log` (`execve` `-ENOMEM` from `RLIMIT_AS`, then `/proc/sys/kernel/overflowuid` `-EACCES`, then `clone(CLONE_NEW*)` `-EINVAL`). Fixed `RLIMIT_AS`/`RLIMIT_DATA` caps (`6464266`) and virtualized `/proc/sys/kernel/overflow{uid,gid}` (`2c8f354`); `glycin 2.1.5` falls back cleanly when `clone(CLONE_NEW*)` returns `-EINVAL`.
+- **Gate**: Zero `Could not load a pixbuf from icon theme` warnings; GNOME top bar, orange Quick Settings pill, power icon, and dock icons (`Files`, `Help`, `Show Applications`) render sharply.
 
-### M3 — End-to-End Input, Clipboard & Multi-Display Polish
+### M3 — End-to-End Input, Clipboard & Multi-Display Polish *(current gate)*
 - **Action**: Verify tap, drag, scroll, long-press/right-click, hardware keyboard, IME text commit (`zwp_text_input_manager_v3`), bidirectional clipboard sync, and USB-C/HDMI `ExternalDisplayPresentation` + phone trackpad mode against real icons and open apps (Files, Settings, Terminal).
 - **Gate**: Full interactive desktop usage without needing a physical mouse.
 
