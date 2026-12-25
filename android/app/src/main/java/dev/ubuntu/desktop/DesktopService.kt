@@ -180,8 +180,16 @@ class DesktopService : Service() {
             val metrics = resources.displayMetrics
             metrics.widthPixels.coerceAtLeast(320) to metrics.heightPixels.coerceAtLeast(240)
         }
-        val hz = kotlin.math.round(defaultDisplay?.refreshRate ?: 60f).toInt().coerceIn(30, 240)
-        return Triple(w, h, hz)
+        val peak = defaultDisplay?.supportedModes?.maxOfOrNull { it.refreshRate } ?: (defaultDisplay?.refreshRate ?: 60f)
+        val hz = kotlin.math.round(peak).toInt().coerceIn(60, 240)
+        val prefs = getSharedPreferences("droidlinux", MODE_PRIVATE)
+        val pct = prefs.getInt("resolution_pct", 75)
+        val savedW = prefs.getInt("output_w", 0)
+        val savedH = prefs.getInt("output_h", 0)
+        val outW = if (savedW >= 320 && savedW <= w) (savedW and 1.inv()) else (((w * pct) / 100).coerceAtLeast(320) and 1.inv())
+        val outH = if (savedH >= 240 && savedH <= h) (savedH and 1.inv()) else (((h * pct) / 100).coerceAtLeast(240) and 1.inv())
+        val outHz = if (prefs.getString("refresh_mode", "adaptive") == "60") 60 else hz
+        return Triple(outW, outH, outHz)
     }
 
     private fun startDesktop(

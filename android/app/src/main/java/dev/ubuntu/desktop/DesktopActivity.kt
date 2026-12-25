@@ -78,6 +78,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private var activeOsName = "Linux"
     private var startRequestedAtMs = 0L
     private var backCallback: Any? = null
+    private var lastBaseW = 0
+    private var lastBaseH = 0
+    private val displayPrefs by lazy { getSharedPreferences("droidlinux", MODE_PRIVATE) }
+    private val relaxRefreshRunnable = Runnable { applySurfaceFrameRate(boost = false) }
 
     private val bootPollRunnable = object : Runnable {
         override fun run() {
@@ -133,6 +137,11 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         surfaceView.holder.addCallback(this)
         surfaceView.setOnCapturedPointerListener { _, event -> inputHandler.onCapturedPointerEvent(event) }
         surfaceView.setOnTouchListener { _, event ->
+            if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN ||
+                event.actionMasked == android.view.MotionEvent.ACTION_MOVE
+            ) {
+                boostRefreshRate()
+            }
             inputHandler.onTouchEvent(event, trackpadMode || mouseChipActive)
         }
 
@@ -256,24 +265,32 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
         if (inputHandler.onKeyEvent(event)) true else super.onKeyUp(keyCode, event)
 
-    override fun onGenericMotionEvent(event: MotionEvent): Boolean =
-        if (inputHandler.onTouchEvent(event, trackpadMode || mouseChipActive)) true else super.onGenericMotionEvent(event)
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        boostRefreshRate()
+        return if (inputHandler.onTouchEvent(event, trackpadMode || mouseChipActive)) true else super.onGenericMotionEvent(event)
+    }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         if (!trackpadMode) {
             runCatching { NativeBridge.nativeAttachSurface(holder.surface) }
+            applySurfaceFrameRate(boost = false)
         }
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        inputHandler.setViewBounds(width, height)
+        lastBaseW = width.coerceAtLeast(320)
+        lastBaseH = height.coerceAtLeast(240)
+        inputHandler.setViewBounds(lastBaseW, lastBaseH)
         if (!trackpadMode) {
-            inputHandler.setOutputBounds(width, height)
-            runCatching { NativeBridge.nativeUpdateOutput(width, height, currentRefreshHz()) }
+            val (outW, outH) = resolveSelectedOutputSize(lastBaseW, lastBaseH)
+            inputHandler.setOutputBounds(outW, outH)
+            runCatching { NativeBridge.nativeUpdateOutput(outW, outH, targetGuestHz()) }
+            applySurfaceFrameRate(boost = false)
         }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        handler.removeCallbacks(relaxRefreshRunnable)
         if (!trackpadMode) {
             runCatching { NativeBridge.nativeDetachSurface() }
         }
@@ -290,8 +307,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         if (ready) {
             btnPrimary.setText(R.string.btn_start_desktop)
             val boot = rootfs.resolveBootConfig()
+            val (rw, rh) = currentOutputSize()
             val mode = if (seamlessMode) " · seamless" else ""
-            statusText.text = "${boot.name} · direct RW$mode"
+            statusText.text = "${boot.name} · ${rw}×${rh} · ${refreshSummaryLabel()}$mode"
         } else {
             btnPrimary.setText(R.string.btn_import_rootfs)
             statusText.setText(R.string.status_no_rootfs)
@@ -510,7 +528,12 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
 
     private fun showSettingsDialog() {
         val seamlessLabel = if (seamlessMode) "Seamless App Mode: ON" else "Seamless App Mode: OFF"
+        val (curW, curH) = currentOutputSize()
+        val resLabel = "Display Resolution: ${curW}×${curH} (${resolutionLabelShort()})"
+        val hzLabel = "Refresh Rate: ${refreshSummaryLabel()}"
         val items = mutableListOf(
+            resLabel,
+            hzLabel,
             "Import Rootfs (.tar.xz / .tar.gz / .tar)",
             "Link ~/Android Folder",
             seamlessLabel,
@@ -526,6 +549,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             .setTitle("DroidLinux")
             .setItems(items.toTypedArray()) { _, which ->
                 when (items[which]) {
+                    resLabel -> showResolutionPicker()
+                    hzLabel -> showRefreshPicker()
                     "Import Rootfs (.tar.xz / .tar.gz / .tar)" -> pickRootfsTarball()
                     "Link ~/Android Folder" -> pickSafAndroidFolder()
                     seamlessLabel -> {
@@ -565,7 +590,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
     }
 
-    private fun currentOutputSize(): Pair<Int, Int> {
+    private fun rawDisplayBounds(): Pair<Int, Int> {
+        if (lastBaseW >= 320 && lastBaseH >= 240) {
+            return lastBaseW to lastBaseH
+        }
         if (surfaceView.width > 0 && surfaceView.height > 0) {
             return surfaceView.width.coerceAtLeast(320) to surfaceView.height.coerceAtLeast(240)
         }
@@ -578,15 +606,178 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
     }
 
-    private fun currentRefreshHz(): Int {
-        val rate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            display?.refreshRate ?: 60f
-        } else {
-            @Suppress("DEPRECATION")
-            windowManager.defaultDisplay?.refreshRate ?: 60f
+    private fun evenClamp(value: Int, minVal: Int): Int = (value.coerceAtLeast(minVal) and 1.inv()).coerceAtLeast(minVal)
+
+    private fun resolutionPresets(baseW: Int, baseH: Int): List<Triple<String, Int, Int>> {
+        val list = mutableListOf<Triple<String, Int, Int>>()
+        fun addUnique(label: String, w: Int, h: Int) {
+            val ew = evenClamp(w, 320)
+            val eh = evenClamp(h, 240)
+            if (list.none { it.second == ew && it.third == eh }) {
+                list.add(Triple(label, ew, eh))
+            }
         }
-        return kotlin.math.round(rate).toInt().coerceIn(30, 240)
+        addUnique("Native (100% — small UI)", baseW, baseH)
+        addUnique("Large (75% — recommended)", (baseW * 3) / 4, (baseH * 3) / 4)
+        addUnique("Larger (67%)", (baseW * 2) / 3, (baseH * 2) / 3)
+        addUnique("Extra Large (50%)", baseW / 2, baseH / 2)
+
+        // Include any smaller hardware modes exposed by the display matching orientation.
+        val portrait = baseH >= baseW
+        val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
+        disp?.supportedModes
+            ?.map { m ->
+                val mw = m.physicalWidth
+                val mh = m.physicalHeight
+                if ((mh >= mw) == portrait) mw to mh else mh to mw
+            }
+            ?.filter { (w, h) -> w < baseW && h < baseH && w >= 480 && h >= 480 }
+            ?.distinct()
+            ?.sortedByDescending { it.first * it.second }
+            ?.forEach { (w, h) -> addUnique("Hardware (${w}×${h})", w, h) }
+        return list
     }
+
+    private fun resolveSelectedOutputSize(baseW: Int, baseH: Int): Pair<Int, Int> {
+        val savedW = displayPrefs.getInt(KEY_OUT_W, 0)
+        val savedH = displayPrefs.getInt(KEY_OUT_H, 0)
+        val pct = displayPrefs.getInt(KEY_RES_PCT, 75)
+        if (savedW >= 320 && savedH >= 240 && savedW <= baseW && savedH <= baseH) {
+            return evenClamp(savedW, 320) to evenClamp(savedH, 240)
+        }
+        return evenClamp((baseW * pct) / 100, 320) to evenClamp((baseH * pct) / 100, 240)
+    }
+
+    private fun resolutionLabelShort(): String {
+        val pct = displayPrefs.getInt(KEY_RES_PCT, 75)
+        return if (displayPrefs.getInt(KEY_OUT_W, 0) > 0 && pct == 0) "custom" else "${pct}%"
+    }
+
+    private fun currentOutputSize(): Pair<Int, Int> {
+        val (baseW, baseH) = rawDisplayBounds()
+        return resolveSelectedOutputSize(baseW, baseH)
+    }
+
+    private fun maxDisplayHz(): Int {
+        val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
+        val active = disp?.refreshRate ?: 60f
+        val peak = disp?.supportedModes?.maxOfOrNull { it.refreshRate } ?: active
+        return kotlin.math.round(maxOf(active, peak)).toInt().coerceIn(60, 240)
+    }
+
+    private fun refreshMode(): String = displayPrefs.getString(KEY_REFRESH_MODE, REFRESH_ADAPTIVE) ?: REFRESH_ADAPTIVE
+
+    private fun targetGuestHz(): Int = when (refreshMode()) {
+        REFRESH_60 -> 60
+        else -> maxDisplayHz()
+    }
+
+    private fun refreshSummaryLabel(): String = when (refreshMode()) {
+        REFRESH_60 -> "60Hz"
+        REFRESH_MAX -> "${maxDisplayHz()}Hz"
+        else -> "LTPO 1–${maxDisplayHz()}Hz"
+    }
+
+    private fun applySurfaceFrameRate(boost: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val surf = surfaceView.holder.surface
+        if (!surf.isValid) return
+        val maxHz = maxDisplayHz().toFloat()
+        val rate = when (refreshMode()) {
+            REFRESH_60 -> 60f
+            REFRESH_MAX -> maxHz
+            else -> if (boost) maxHz else 0f // 0f lets Android LTPO governor scale freely 1–120Hz+
+        }
+        val strategy = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            android.view.Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+        } else {
+            0
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                surf.setFrameRate(rate, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT, strategy)
+            } else {
+                surf.setFrameRate(rate, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            }
+        }
+        // Ensure WindowManager does not lock an LTPO panel to 60Hz.
+        val lp = window.attributes
+        if (lp.preferredDisplayModeId != 0 || lp.preferredRefreshRate != 0f) {
+            lp.preferredDisplayModeId = 0
+            lp.preferredRefreshRate = 0f
+            window.attributes = lp
+        }
+    }
+
+    private fun boostRefreshRate() {
+        if (refreshMode() != REFRESH_ADAPTIVE) return
+        handler.removeCallbacks(relaxRefreshRunnable)
+        applySurfaceFrameRate(boost = true)
+        handler.postDelayed(relaxRefreshRunnable, 1200L)
+    }
+
+    private fun showResolutionPicker() {
+        val (baseW, baseH) = rawDisplayBounds()
+        val presets = resolutionPresets(baseW, baseH)
+        val (curW, curH) = resolveSelectedOutputSize(baseW, baseH)
+        val checked = presets.indexOfFirst { it.second == curW && it.third == curH }.coerceAtLeast(0)
+        val labels = presets.map { (name, w, h) -> "$name  (${w}×${h})" }.toTypedArray()
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Display Resolution")
+            .setSingleChoiceItems(labels, checked) { dialog, idx ->
+                val (label, w, h) = presets[idx]
+                val pct = when {
+                    label.startsWith("Native") -> 100
+                    label.startsWith("Large (75%") -> 75
+                    label.startsWith("Larger (67%") -> 67
+                    label.startsWith("Extra Large") -> 50
+                    else -> 0
+                }
+                displayPrefs.edit()
+                    .putInt(KEY_RES_PCT, pct)
+                    .putInt(KEY_OUT_W, if (pct == 0) w else 0)
+                    .putInt(KEY_OUT_H, if (pct == 0) h else 0)
+                    .apply()
+                if (sessionActive && !trackpadMode) {
+                    inputHandler.setOutputBounds(w, h)
+                    runCatching { NativeBridge.nativeUpdateOutput(w, h, targetGuestHz()) }
+                }
+                refreshStartupState()
+                Toast.makeText(this, "Resolution: ${w}×${h}", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showRefreshPicker() {
+        val maxHz = maxDisplayHz()
+        val modes = listOf(
+            REFRESH_ADAPTIVE to "Adaptive LTPO (1–${maxHz}Hz, recommended)",
+            REFRESH_60 to "60Hz (Battery Saver)",
+            REFRESH_MAX to "Max (${maxHz}Hz)",
+        )
+        val cur = refreshMode()
+        val checked = modes.indexOfFirst { it.first == cur }.coerceAtLeast(0)
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Refresh Rate")
+            .setSingleChoiceItems(modes.map { it.second }.toTypedArray(), checked) { dialog, idx ->
+                val mode = modes[idx].first
+                displayPrefs.edit().putString(KEY_REFRESH_MODE, mode).apply()
+                applySurfaceFrameRate(boost = false)
+                if (sessionActive && !trackpadMode) {
+                    val (w, h) = currentOutputSize()
+                    runCatching { NativeBridge.nativeUpdateOutput(w, h, targetGuestHz()) }
+                }
+                refreshStartupState()
+                Toast.makeText(this, "Refresh: ${refreshSummaryLabel()}", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun currentRefreshHz(): Int = targetGuestHz()
 
     private fun updateBackHandler(minimizeOnBack: Boolean) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
@@ -1021,5 +1212,12 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     companion object {
         private const val REQ_IMPORT_TARBALL = 2001
         private const val REQ_PICK_SAF = 2002
+        private const val KEY_RES_PCT = "resolution_pct"
+        private const val KEY_OUT_W = "output_w"
+        private const val KEY_OUT_H = "output_h"
+        private const val KEY_REFRESH_MODE = "refresh_mode"
+        private const val REFRESH_ADAPTIVE = "adaptive"
+        private const val REFRESH_60 = "60"
+        private const val REFRESH_MAX = "max"
     }
 }
