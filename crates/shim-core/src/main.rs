@@ -267,7 +267,6 @@ pub extern "C" fn main(
             b"DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket",
             b"LIBGL_ALWAYS_SOFTWARE=1",
             b"GSK_RENDERER=cairo",
-            b"MUTTER_DEBUG_DUMMY_MODE_SPECS=1280x720",
         ];
         let mut g = 0usize;
         while g < GUEST_ENV.len() && env_count < MAX_EXEC_ENVS {
