@@ -535,6 +535,38 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePointerAxis(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePointerAxisEx(
+    _env: JNIEnv,
+    _cls: JObject,
+    vertical: JDouble,
+    horizontal: JDouble,
+    source: JInt,
+    discrete_v: JInt,
+    discrete_h: JInt,
+) {
+    push_input(InputEvent::PointerAxisEx {
+        vertical,
+        horizontal,
+        source: source.max(0) as u32,
+        discrete_v,
+        discrete_h,
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePointerAxisStop(
+    _env: JNIEnv,
+    _cls: JObject,
+    vertical: JBoolean,
+    horizontal: JBoolean,
+) {
+    push_input(InputEvent::PointerAxisStop {
+        vertical: vertical != 0,
+        horizontal: horizontal != 0,
+    });
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeKey(
     _env: JNIEnv,
     _cls: JObject,
@@ -556,6 +588,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeTouch(
     let ev = match action {
         0 => InputEvent::TouchDown { id, x, y },
         1 => InputEvent::TouchUp { id },
+        3 => InputEvent::TouchCancel,
         _ => InputEvent::TouchMotion { id, x, y },
     };
     push_input(ev);

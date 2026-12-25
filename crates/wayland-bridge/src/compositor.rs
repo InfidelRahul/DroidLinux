@@ -236,10 +236,19 @@ pub enum InputEvent {
     PointerMotion { x: f64, y: f64 },
     PointerButton { button: u32, pressed: bool },
     PointerAxis { vertical: f64, horizontal: f64 },
+    PointerAxisEx {
+        vertical: f64,
+        horizontal: f64,
+        source: u32,
+        discrete_v: i32,
+        discrete_h: i32,
+    },
+    PointerAxisStop { vertical: bool, horizontal: bool },
     Key { keycode: u32, pressed: bool },
     TouchDown { id: i32, x: f64, y: f64 },
     TouchMotion { id: i32, x: f64, y: f64 },
     TouchUp { id: i32 },
+    TouchCancel,
     TextCommit { text: String },
     ClipboardSet { text: String },
 }
@@ -589,6 +598,7 @@ struct InputDispatchState {
     pointer_id: Option<u32>,
     keyboard_id: Option<u32>,
     touch_id: Option<u32>,
+    seat_version: u32,
     toplevel_surface_id: Option<u32>,
     pointer_entered: bool,
     keyboard_entered: bool,
@@ -597,6 +607,7 @@ struct InputDispatchState {
     active_touch_id: Option<i32>,
     cursor_surface_id: Option<u32>,
     button_trace_count: u32,
+    touch_trace_count: u32,
     mods_depressed: u32,
     mods_locked: u32,
     start: Instant,
@@ -706,6 +717,11 @@ fn flush_inputs(
             InputEvent::PointerAxis { vertical, horizontal } => {
                 ensure_pointer_enter(stream, inp, serial, inp.last_x, inp.last_y);
                 if let Some(pid) = inp.pointer_id {
+                    if inp.seat_version >= 5 {
+                        let mut src = WlEvent::new(pid, 6); // wl_pointer.axis_source (finger=1)
+                        src.u32(1);
+                        let _ = send_event(stream, src);
+                    }
                     if vertical != 0.0 {
                         let mut m = WlEvent::new(pid, 4); // wl_pointer.axis vertical
                         m.u32(t_ms).u32(0).fixed(vertical);
@@ -717,6 +733,63 @@ fn flush_inputs(
                         let _ = send_event(stream, m);
                     }
                     let _ = send_event(stream, WlEvent::new(pid, 5));
+                }
+            }
+            InputEvent::PointerAxisEx {
+                vertical,
+                horizontal,
+                source,
+                discrete_v,
+                discrete_h,
+            } => {
+                ensure_pointer_enter(stream, inp, serial, inp.last_x, inp.last_y);
+                if let Some(pid) = inp.pointer_id {
+                    if inp.seat_version >= 5 {
+                        let mut src = WlEvent::new(pid, 6); // wl_pointer.axis_source
+                        src.u32(source);
+                        let _ = send_event(stream, src);
+                    }
+                    if vertical != 0.0 {
+                        let mut m = WlEvent::new(pid, 4); // wl_pointer.axis vertical
+                        m.u32(t_ms).u32(0).fixed(vertical);
+                        let _ = send_event(stream, m);
+                        if inp.seat_version >= 5 && discrete_v != 0 {
+                            let mut d = WlEvent::new(pid, 8); // wl_pointer.axis_discrete
+                            d.u32(0).i32(discrete_v);
+                            let _ = send_event(stream, d);
+                        }
+                    }
+                    if horizontal != 0.0 {
+                        let mut m = WlEvent::new(pid, 4); // wl_pointer.axis horizontal
+                        m.u32(t_ms).u32(1).fixed(horizontal);
+                        let _ = send_event(stream, m);
+                        if inp.seat_version >= 5 && discrete_h != 0 {
+                            let mut d = WlEvent::new(pid, 8); // wl_pointer.axis_discrete
+                            d.u32(1).i32(discrete_h);
+                            let _ = send_event(stream, d);
+                        }
+                    }
+                    let _ = send_event(stream, WlEvent::new(pid, 5));
+                }
+            }
+            InputEvent::PointerAxisStop { vertical, horizontal } => {
+                if let Some(pid) = inp.pointer_id {
+                    if inp.seat_version >= 5 && (vertical || horizontal) {
+                        let mut src = WlEvent::new(pid, 6); // wl_pointer.axis_source (finger=1)
+                        src.u32(1);
+                        let _ = send_event(stream, src);
+                        if vertical {
+                            let mut s = WlEvent::new(pid, 7); // wl_pointer.axis_stop
+                            s.u32(t_ms).u32(0);
+                            let _ = send_event(stream, s);
+                        }
+                        if horizontal {
+                            let mut s = WlEvent::new(pid, 7); // wl_pointer.axis_stop
+                            s.u32(t_ms).u32(1);
+                            let _ = send_event(stream, s);
+                        }
+                        let _ = send_event(stream, WlEvent::new(pid, 5));
+                    }
                 }
             }
             InputEvent::Key { keycode, pressed } => {
@@ -773,7 +846,16 @@ fn flush_inputs(
                 }
             }
             InputEvent::TouchDown { id, x, y } => {
+                if inp.touch_trace_count < 10 {
+                    inp.touch_trace_count += 1;
+                    wl_trace(
+                        shared,
+                        trace_count,
+                        &format!("touch.down id={id} x={x:.0} y={y:.0} tid={:?}", inp.touch_id),
+                    );
+                }
                 if let (Some(tid), Some(sid)) = (inp.touch_id, inp.toplevel_surface_id) {
+                    ensure_keyboard_enter(stream, inp, serial);
                     *serial = serial.wrapping_add(1);
                     let mut m = WlEvent::new(tid, 0); // wl_touch.down
                     m.u32(*serial).u32(t_ms).u32(sid).i32(id).fixed(x).fixed(y);
@@ -833,6 +915,19 @@ fn flush_inputs(
                     }
                 }
             }
+            InputEvent::TouchCancel => {
+                if let Some(tid) = inp.touch_id {
+                    let _ = send_event(stream, WlEvent::new(tid, 4)); // wl_touch.cancel
+                } else if inp.active_touch_id.take().is_some() {
+                    if let Some(pid) = inp.pointer_id {
+                        *serial = serial.wrapping_add(1);
+                        let mut mb = WlEvent::new(pid, 3);
+                        mb.u32(*serial).u32(t_ms).u32(0x110).u32(0); // BTN_LEFT up
+                        let _ = send_event(stream, mb);
+                        let _ = send_event(stream, WlEvent::new(pid, 5));
+                    }
+                }
+            }
             InputEvent::ClipboardSet { text } => {
                 shared.lock().unwrap().last_clipboard = text;
             }
@@ -864,6 +959,7 @@ fn handle_client(
         pointer_id: None,
         keyboard_id: None,
         touch_id: None,
+        seat_version: 1,
         toplevel_surface_id: None,
         pointer_entered: false,
         keyboard_entered: false,
@@ -872,6 +968,7 @@ fn handle_client(
         active_touch_id: None,
         cursor_surface_id: None,
         button_trace_count: 0,
+        touch_trace_count: 0,
         mods_depressed: 0,
         mods_locked: 0,
         start: Instant::now(),
@@ -968,6 +1065,7 @@ fn handle_client(
                             GLOBAL_SYNC_OBJ => { objects.insert(new_id, ObjectKind::SyncobjManager); }
                             GLOBAL_SEAT => {
                                 objects.insert(new_id, ObjectKind::Seat);
+                                inp.seat_version = ver.clamp(1, 7);
                                 // capabilities: POINTER(1) | KEYBOARD(2) | TOUCH(4) = 7
                                 let mut cap = WlEvent::new(new_id, 0);
                                 cap.u32(7);
@@ -1337,6 +1435,7 @@ fn handle_client(
                     if let Some(tid) = r.u32() {
                         objects.insert(tid, ObjectKind::Touch);
                         inp.touch_id = Some(tid);
+                        wl_trace(&shared, trace_count, &format!("seat.get_touch id={tid} ver={}", inp.seat_version));
                     }
                 }
                 // wl_pointer.{set_cursor,release}
