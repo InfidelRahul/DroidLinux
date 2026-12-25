@@ -3,32 +3,71 @@ package dev.ubuntu.desktop
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
- * Translates Android pointer-capture mouse events, touchscreen events, trackpad gestures
- * (during external HDMI `Presentation` mode), and hardware keyboard `KeyEvent`s into
- * Linux evdev/Wayland input calls on `NativeBridge`.
+ * Translates Android pointer-capture mouse events, multi-touch touchscreen events,
+ * trackpad gestures (during external HDMI `Presentation` or Mouse chip mode), and
+ * hardware keyboard `KeyEvent`s into Wayland input calls on `NativeBridge`.
  */
 class InputHandler {
     private var cursorX = 640.0
     private var cursorY = 360.0
     private var maxW = 1920.0
     private var maxH = 1080.0
+    private var viewW = 1920.0
+    private var viewH = 1080.0
+
+    // Trackpad state
     private var lastTouchX = 0f
     private var lastTouchY = 0f
     private var downTimeMs = 0L
+    private var lastTapUpMs = 0L
     private var movedDist = 0f
-    private var leftButtonDown = false
-    private var scrolling = false
+    private var dragging = false
+    private var twoFingerDown = false
+    private var twoFingerMoved = false
     private var lastScrollX = 0f
     private var lastScrollY = 0f
+    private var scrollingActive = false
+
+    // Direct multi-touch state
+    private val activeTouches = mutableSetOf<Int>()
 
     fun setOutputBounds(width: Int, height: Int) {
         maxW = width.coerceAtLeast(1).toDouble()
         maxH = height.coerceAtLeast(1).toDouble()
         cursorX = cursorX.coerceIn(0.0, maxW - 1.0)
-        cursorY = cursorY.coerceAtLeast(0.0).coerceAtMost(maxH - 1.0)
+        cursorY = cursorY.coerceIn(0.0, maxH - 1.0)
     }
+
+    fun setViewBounds(width: Int, height: Int) {
+        viewW = width.coerceAtLeast(1).toDouble()
+        viewH = height.coerceAtLeast(1).toDouble()
+    }
+
+    /** Cleanly release any active touches, drags, or scroll gestures when switching input modes. */
+    fun resetActiveState() {
+        if (activeTouches.isNotEmpty()) {
+            NativeBridge.nativeTouch(0, TOUCH_CANCEL, 0.0, 0.0)
+            activeTouches.clear()
+        }
+        if (dragging) {
+            NativeBridge.nativePointerButton(BTN_LEFT, false)
+            dragging = false
+        }
+        if (scrollingActive) {
+            NativeBridge.nativePointerAxisStop(true, true)
+            scrollingActive = false
+        }
+        twoFingerDown = false
+        twoFingerMoved = false
+    }
+
+    private fun mapX(rawX: Float): Double = (rawX.toDouble() / viewW * maxW).coerceIn(0.0, maxW - 1.0)
+    private fun mapY(rawY: Float): Double = (rawY.toDouble() / viewH * maxH).coerceIn(0.0, maxH - 1.0)
 
     /** Handles captured relative mouse events (`requestPointerCapture`). */
     fun onCapturedPointerEvent(event: MotionEvent): Boolean {
@@ -44,86 +83,55 @@ class InputHandler {
             MotionEvent.ACTION_BUTTON_RELEASE -> {
                 NativeBridge.nativePointerButton(mapMouseButton(event.actionButton), false)
             }
-            MotionEvent.ACTION_SCROLL -> {
-                val v = event.getAxisValue(MotionEvent.AXIS_VSCROLL).toDouble() * -15.0
-                val h = event.getAxisValue(MotionEvent.AXIS_HSCROLL).toDouble() * 15.0
-                NativeBridge.nativePointerAxis(v, h)
-            }
+            MotionEvent.ACTION_SCROLL -> emitWheelScroll(event)
             else -> return false
         }
         return true
     }
 
-    /** Handles direct touch on the phone SurfaceView or relative trackpad mode when HDMI is attached. */
+    /**
+     * Handles phone touchscreen input:
+     *  - `trackpadMode = false` (default on phone): native multi-touch (`wl_touch`) so
+     *    single-finger swipe scrolling, pinch-to-zoom, long-press right-click, and OSK
+     *    auto-popup work natively across GNOME/GTK4/Qt/Chromium/Wayland apps.
+     *  - `trackpadMode = true` (HDMI display or user toggled `Mouse` chip): relative cursor
+     *    with acceleration, tap=left-click, double-tap-hold=drag, 2-finger tap=right-click,
+     *    and 2-finger natural scroll with `axis_source=finger` + `axis_stop` kinetic fling.
+     */
     fun onTouchEvent(event: MotionEvent, trackpadMode: Boolean): Boolean {
-        if (event.source and InputDevice.SOURCE_MOUSE == InputDevice.SOURCE_MOUSE && !trackpadMode) {
+        if ((event.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE && !trackpadMode) {
             return onMouseEvent(event)
         }
-        if (trackpadMode) {
-            return onTrackpadEvent(event)
+        return if (trackpadMode) {
+            onTrackpadEvent(event)
+        } else {
+            onDirectTouchEvent(event)
         }
-        // Single finger drives pointer + left button; two-finger drag scrolls via wl_pointer.axis.
+    }
+
+    private fun onDirectTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                scrolling = false
-                val x = event.x.toDouble().coerceIn(0.0, maxW - 1.0)
-                val y = event.y.toDouble().coerceIn(0.0, maxH - 1.0)
-                cursorX = x
-                cursorY = y
-                leftButtonDown = true
-                NativeBridge.nativePointerMotion(x, y)
-                NativeBridge.nativePointerButton(BTN_LEFT, true)
-            }
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                if (event.pointerCount >= 2) {
-                    if (leftButtonDown) {
-                        NativeBridge.nativePointerButton(BTN_LEFT, false)
-                        leftButtonDown = false
-                    }
-                    scrolling = true
-                    lastScrollX = (event.getX(0) + event.getX(1)) * 0.5f
-                    lastScrollY = (event.getY(0) + event.getY(1)) * 0.5f
-                    cursorX = lastScrollX.toDouble().coerceIn(0.0, maxW - 1.0)
-                    cursorY = lastScrollY.toDouble().coerceIn(0.0, maxH - 1.0)
-                    NativeBridge.nativePointerMotion(cursorX, cursorY)
-                }
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                val idx = event.actionIndex
+                val id = event.getPointerId(idx)
+                activeTouches.add(id)
+                NativeBridge.nativeTouch(id, TOUCH_DOWN, mapX(event.getX(idx)), mapY(event.getY(idx)))
             }
             MotionEvent.ACTION_MOVE -> {
-                if (scrolling && event.pointerCount >= 2) {
-                    val midX = (event.getX(0) + event.getX(1)) * 0.5f
-                    val midY = (event.getY(0) + event.getY(1)) * 0.5f
-                    val dx = (midX - lastScrollX).toDouble()
-                    val dy = (midY - lastScrollY).toDouble()
-                    lastScrollX = midX
-                    lastScrollY = midY
-                    // Natural scrolling: drag up (dy < 0) sends positive vertical axis (scroll down).
-                    if (dx != 0.0 || dy != 0.0) {
-                        NativeBridge.nativePointerAxis(-dy * 1.4, -dx * 1.4)
-                    }
-                } else if (!scrolling && leftButtonDown) {
-                    val x = event.x.toDouble().coerceIn(0.0, maxW - 1.0)
-                    val y = event.y.toDouble().coerceIn(0.0, maxH - 1.0)
-                    cursorX = x
-                    cursorY = y
-                    NativeBridge.nativePointerMotion(x, y)
+                for (i in 0 until event.pointerCount) {
+                    val id = event.getPointerId(i)
+                    NativeBridge.nativeTouch(id, TOUCH_MOTION, mapX(event.getX(i)), mapY(event.getY(i)))
                 }
             }
-            MotionEvent.ACTION_POINTER_UP -> {
-                if (event.pointerCount <= 2) {
-                    scrolling = false
-                }
+            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
+                val idx = event.actionIndex
+                val id = event.getPointerId(idx)
+                activeTouches.remove(id)
+                NativeBridge.nativeTouch(id, TOUCH_UP, mapX(event.getX(idx)), mapY(event.getY(idx)))
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (leftButtonDown) {
-                    val x = event.x.toDouble().coerceIn(0.0, maxW - 1.0)
-                    val y = event.y.toDouble().coerceIn(0.0, maxH - 1.0)
-                    cursorX = x
-                    cursorY = y
-                    NativeBridge.nativePointerMotion(x, y)
-                    NativeBridge.nativePointerButton(BTN_LEFT, false)
-                    leftButtonDown = false
-                }
-                scrolling = false
+            MotionEvent.ACTION_CANCEL -> {
+                activeTouches.clear()
+                NativeBridge.nativeTouch(0, TOUCH_CANCEL, 0.0, 0.0)
             }
             else -> return false
         }
@@ -131,23 +139,34 @@ class InputHandler {
     }
 
     private fun onMouseEvent(event: MotionEvent): Boolean {
-        cursorX = event.x.toDouble().coerceIn(0.0, maxW - 1.0)
-        cursorY = event.y.toDouble().coerceIn(0.0, maxH - 1.0)
+        cursorX = mapX(event.x)
+        cursorY = mapY(event.y)
         NativeBridge.nativePointerMotion(cursorX, cursorY)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> NativeBridge.nativePointerButton(BTN_LEFT, true)
             MotionEvent.ACTION_UP -> NativeBridge.nativePointerButton(BTN_LEFT, false)
             MotionEvent.ACTION_HOVER_MOVE -> {}
-            MotionEvent.ACTION_SCROLL -> {
-                val v = event.getAxisValue(MotionEvent.AXIS_VSCROLL).toDouble() * -15.0
-                val h = event.getAxisValue(MotionEvent.AXIS_HSCROLL).toDouble() * 15.0
-                NativeBridge.nativePointerAxis(v, h)
-            }
+            MotionEvent.ACTION_SCROLL -> emitWheelScroll(event)
         }
         return true
     }
 
-    /** Multi-touch phone trackpad driving the external HDMI GNOME cursor. */
+    private fun emitWheelScroll(event: MotionEvent) {
+        val rawV = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+        val rawH = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+        if (rawV == 0f && rawH == 0f) return
+        val dv = if (rawV != 0f) (-rawV).roundToInt().let { if (it == 0) (if (rawV > 0f) -1 else 1) else it } else 0
+        val dh = if (rawH != 0f) rawH.roundToInt().let { if (it == 0) (if (rawH > 0f) 1 else -1) else it } else 0
+        NativeBridge.nativePointerAxisEx(
+            -rawV.toDouble() * WHEEL_STEP_PX,
+            rawH.toDouble() * WHEEL_STEP_PX,
+            AXIS_SOURCE_WHEEL,
+            dv,
+            dh,
+        )
+    }
+
+    /** Multi-touch trackpad mode (external HDMI or user-toggled `Mouse` chip). */
     private fun onTrackpadEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -155,33 +174,99 @@ class InputHandler {
                 lastTouchY = event.y
                 downTimeMs = event.eventTime
                 movedDist = 0f
+                twoFingerDown = false
+                twoFingerMoved = false
+                // Double-tap-and-hold enters drag mode cleanly for moving windows/scrollbars.
+                if (event.eventTime - lastTapUpMs < DOUBLE_TAP_WINDOW_MS) {
+                    dragging = true
+                    NativeBridge.nativePointerButton(BTN_LEFT, true)
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (event.pointerCount >= 2) {
+                    if (dragging) {
+                        NativeBridge.nativePointerButton(BTN_LEFT, false)
+                        dragging = false
+                    }
+                    twoFingerDown = true
+                    twoFingerMoved = false
+                    lastScrollX = (event.getX(0) + event.getX(1)) * 0.5f
+                    lastScrollY = (event.getY(0) + event.getY(1)) * 0.5f
+                }
             }
             MotionEvent.ACTION_MOVE -> {
-                val dx = (event.x - lastTouchX) * 1.6f
-                val dy = (event.y - lastTouchY) * 1.6f
-                lastTouchX = event.x
-                lastTouchY = event.y
-                movedDist += kotlin.math.abs(dx) + kotlin.math.abs(dy)
-                if (event.pointerCount >= 2) {
-                    NativeBridge.nativePointerAxis(-dy.toDouble(), dx.toDouble())
-                } else {
-                    cursorX = (cursorX + dx.toDouble()).coerceIn(0.0, maxW - 1.0)
-                    cursorY = (cursorY + dy.toDouble()).coerceIn(0.0, maxH - 1.0)
+                if (twoFingerDown && event.pointerCount >= 2) {
+                    val midX = (event.getX(0) + event.getX(1)) * 0.5f
+                    val midY = (event.getY(0) + event.getY(1)) * 0.5f
+                    val dx = midX - lastScrollX
+                    val dy = midY - lastScrollY
+                    lastScrollX = midX
+                    lastScrollY = midY
+                    movedDist += abs(dx) + abs(dy)
+                    if (movedDist > TAP_SLOP_PX) {
+                        twoFingerMoved = true
+                    }
+                    if (twoFingerMoved && (dx != 0f || dy != 0f)) {
+                        scrollingActive = true
+                        // Natural scrolling with finger source (axis_stop fires on lift for fling).
+                        NativeBridge.nativePointerAxisEx(
+                            -dy.toDouble() * SCROLL_GAIN,
+                            -dx.toDouble() * SCROLL_GAIN,
+                            AXIS_SOURCE_FINGER,
+                            0,
+                            0,
+                        )
+                    }
+                } else if (!twoFingerDown) {
+                    val rawDx = event.x - lastTouchX
+                    val rawDy = event.y - lastTouchY
+                    lastTouchX = event.x
+                    lastTouchY = event.y
+                    val step = hypot(rawDx, rawDy)
+                    movedDist += step
+                    // Gentle acceleration: precise 1.1x slow nudges, brisk 2.4x sweeps.
+                    val accel = (1.1f + (step / 28f)).coerceIn(1.1f, 2.4f)
+                    cursorX = (cursorX + (rawDx * accel).toDouble()).coerceIn(0.0, maxW - 1.0)
+                    cursorY = (cursorY + (rawDy * accel).toDouble()).coerceIn(0.0, maxH - 1.0)
                     NativeBridge.nativePointerMotion(cursorX, cursorY)
                 }
             }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (event.pointerCount <= 2) {
+                    if (scrollingActive) {
+                        NativeBridge.nativePointerAxisStop(true, true)
+                        scrollingActive = false
+                    } else if (twoFingerDown && !twoFingerMoved && movedDist < TAP_SLOP_PX) {
+                        NativeBridge.nativePointerButton(BTN_RIGHT, true)
+                        NativeBridge.nativePointerButton(BTN_RIGHT, false)
+                    }
+                    twoFingerDown = false
+                    // Re-anchor remaining finger so cursor doesn't jump after lifting second finger.
+                    val keepIdx = if (event.actionIndex == 0) 1 else 0
+                    if (keepIdx < event.pointerCount) {
+                        lastTouchX = event.getX(keepIdx)
+                        lastTouchY = event.getY(keepIdx)
+                    }
+                }
+            }
             MotionEvent.ACTION_UP -> {
-                if (movedDist < 12f && (event.eventTime - downTimeMs) < 220L) {
+                if (scrollingActive) {
+                    NativeBridge.nativePointerAxisStop(true, true)
+                    scrollingActive = false
+                }
+                if (dragging) {
+                    NativeBridge.nativePointerButton(BTN_LEFT, false)
+                    dragging = false
+                    lastTapUpMs = 0L
+                } else if (!twoFingerDown && movedDist < TAP_SLOP_PX && (event.eventTime - downTimeMs) < TAP_MAX_MS) {
                     NativeBridge.nativePointerButton(BTN_LEFT, true)
                     NativeBridge.nativePointerButton(BTN_LEFT, false)
+                    lastTapUpMs = event.eventTime
                 }
+                twoFingerDown = false
+                twoFingerMoved = false
             }
-            MotionEvent.ACTION_POINTER_UP -> {
-                if (event.pointerCount == 2 && movedDist < 12f) {
-                    NativeBridge.nativePointerButton(BTN_RIGHT, true)
-                    NativeBridge.nativePointerButton(BTN_RIGHT, false)
-                }
-            }
+            MotionEvent.ACTION_CANCEL -> resetActiveState()
         }
         return true
     }
@@ -301,5 +386,16 @@ class InputHandler {
         const val BTN_LEFT = 0x110
         const val BTN_RIGHT = 0x111
         const val BTN_MIDDLE = 0x112
+        private const val TOUCH_DOWN = 0
+        private const val TOUCH_UP = 1
+        private const val TOUCH_MOTION = 2
+        private const val TOUCH_CANCEL = 3
+        private const val AXIS_SOURCE_WHEEL = 0
+        private const val AXIS_SOURCE_FINGER = 1
+        private const val WHEEL_STEP_PX = 15.0
+        private const val SCROLL_GAIN = 1.0
+        private const val TAP_SLOP_PX = 16f
+        private const val TAP_MAX_MS = 220L
+        private const val DOUBLE_TAP_WINDOW_MS = 280L
     }
 }

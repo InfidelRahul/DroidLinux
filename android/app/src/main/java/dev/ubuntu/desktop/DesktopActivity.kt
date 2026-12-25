@@ -72,6 +72,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private var presentation: ExternalDisplayPresentation? = null
     private var seamlessMode = false
     private var trackpadMode = false
+    private var mouseChipActive = false
     private var importing = false
     private var sessionActive = false
     private var activeOsName = "Linux"
@@ -131,7 +132,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
 
         surfaceView.holder.addCallback(this)
         surfaceView.setOnCapturedPointerListener { _, event -> inputHandler.onCapturedPointerEvent(event) }
-        surfaceView.setOnTouchListener { _, event -> inputHandler.onTouchEvent(event, trackpadMode) }
+        surfaceView.setOnTouchListener { _, event ->
+            inputHandler.onTouchEvent(event, trackpadMode || mouseChipActive)
+        }
 
         btnPrimary.setOnClickListener {
             if (importing) return@setOnClickListener
@@ -143,8 +146,32 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
         btnSettings.setOnClickListener { showSettingsDialog() }
 
-        findViewById<TextView>(R.id.chipMouse).setOnClickListener {
-            surfaceView.requestPointerCapture()
+        val chipMouse = findViewById<TextView>(R.id.chipMouse)
+        fun updateModeChip() {
+            val inMouse = trackpadMode || mouseChipActive
+            chipMouse.setText(if (inMouse) R.string.chip_mouse else R.string.chip_touch)
+            chipMouse.alpha = if (inMouse) 1.0f else 0.9f
+        }
+        updateModeChip()
+        chipMouse.setOnClickListener {
+            val hasMouse = android.view.InputDevice.getDeviceIds().any { id ->
+                val dev = android.view.InputDevice.getDevice(id)
+                dev != null && !dev.isVirtual &&
+                    (dev.sources and android.view.InputDevice.SOURCE_MOUSE) == android.view.InputDevice.SOURCE_MOUSE
+            }
+            if (hasMouse && !trackpadMode) {
+                surfaceView.requestPointerCapture()
+            } else if (!trackpadMode) {
+                inputHandler.resetActiveState()
+                mouseChipActive = !mouseChipActive
+                updateModeChip()
+                Toast.makeText(
+                    this,
+                    if (mouseChipActive) "Trackpad mode: tap click · double-tap-hold drag · 2-finger scroll"
+                    else "Touch mode: direct multi-touch & swipe scroll",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
         }
         findViewById<TextView>(R.id.chipKeys).setOnClickListener {
             toggleSoftKeyboard()
@@ -230,7 +257,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         if (inputHandler.onKeyEvent(event)) true else super.onKeyUp(keyCode, event)
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean =
-        if (inputHandler.onTouchEvent(event, trackpadMode)) true else super.onGenericMotionEvent(event)
+        if (inputHandler.onTouchEvent(event, trackpadMode || mouseChipActive)) true else super.onGenericMotionEvent(event)
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         if (!trackpadMode) {
@@ -239,6 +266,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        inputHandler.setViewBounds(width, height)
         if (!trackpadMode) {
             inputHandler.setOutputBounds(width, height)
             runCatching { NativeBridge.nativeUpdateOutput(width, height, currentRefreshHz()) }

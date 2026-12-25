@@ -33,6 +33,16 @@ object NativeBridge {
 
     external fun nativePointerAxis(vertical: Double, horizontal: Double)
 
+    external fun nativePointerAxisEx(
+        vertical: Double,
+        horizontal: Double,
+        source: Int,
+        discreteV: Int,
+        discreteH: Int,
+    )
+
+    external fun nativePointerAxisStop(vertical: Boolean, horizontal: Boolean)
+
     external fun nativeKey(keycode: Int, pressed: Boolean)
 
     external fun nativeTouch(id: Int, action: Int, x: Double, y: Double)
