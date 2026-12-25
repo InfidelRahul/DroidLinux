@@ -156,6 +156,20 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
 
     override fun onResume() {
         super.onResume()
+        DesktopService.onStateChanged = {
+            runOnUiThread {
+                if (!DesktopService.isRunning && sessionActive) {
+                    restoreStartupUi()
+                    val code = DesktopService.lastExitCode
+                    val msg = if (code != null && code != 0) {
+                        "Desktop exited (code=$code) — see Session Log"
+                    } else {
+                        "Desktop session ended"
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
         if (importing) return
         if (DesktopService.isRunning) {
             restoreActiveSessionUi()
@@ -164,6 +178,11 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         } else if (!sessionActive) {
             refreshStartupState()
         }
+    }
+
+    override fun onPause() {
+        DesktopService.onStateChanged = null
+        super.onPause()
     }
 
     override fun onDestroy() {

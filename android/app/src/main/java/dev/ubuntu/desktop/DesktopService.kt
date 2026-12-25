@@ -188,6 +188,7 @@ class DesktopService : Service() {
         if (running) return
         running = true
         isRunning = true
+        lastExitCode = null
         activeSeamless = seamless
         if (activeOsName.isBlank()) {
             activeOsName = runCatching { rootfs.resolveBootConfig().name }.getOrDefault("Linux")
@@ -368,6 +369,12 @@ class DesktopService : Service() {
                 if (trackExit) {
                     val code = runCatching { proc.waitFor() }.getOrDefault(-1)
                     appendLog("[$tag] exited with code=$code")
+                    if (running) {
+                        lastExitCode = code
+                        appendLog("[service] Guest session ended (code=$code); stopping service")
+                        stopDesktop()
+                        stopSelf()
+                    }
                 }
             }.start()
         }.onFailure { appendLog("[$tag] ERROR failed to spawn: ${it.message}") }
@@ -388,6 +395,9 @@ class DesktopService : Service() {
         }
         runCatching { File(rootfs.runDir, "system_bus_socket").delete() }
         runCatching { NativeBridge.nativeStopHost() }
+        if (wasRunning) {
+            onStateChanged?.invoke()
+        }
     }
 
     private fun createNotificationChannel() {
@@ -439,6 +449,13 @@ class DesktopService : Service() {
         @Volatile
         var activeSeamless: Boolean = false
             private set
+
+        @Volatile
+        var lastExitCode: Int? = null
+            private set
+
+        @Volatile
+        var onStateChanged: (() -> Unit)? = null
 
         const val ACTION_START = "dev.ubuntu.desktop.action.START"
         const val ACTION_SHUTDOWN = "dev.ubuntu.desktop.action.SHUTDOWN"
