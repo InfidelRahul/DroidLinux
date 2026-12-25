@@ -335,10 +335,11 @@ if command -v gnome-shell >/dev/null 2>&1; then
     HELP_OUT="$(gnome-shell --help 2>&1 || true)"
     GS_ARGS=""
     if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--headless' && \
-       printf '%s' "${'$'}HELP_OUT" | grep -q -- '--virtual-monitor' && \
        { [ -x /usr/libexec/mutter-devkit ] || command -v mutter-devkit >/dev/null 2>&1; }; then
+        # Omit --virtual-monitor so mutter-devkit's RecordVirtual() becomes the
+        # primary monitor (Meta-0 at 0,0) with top bar, dock, and Overview.
         GS_MODE="headless-devkit"
-        GS_ARGS="--headless --virtual-monitor ${'$'}MUTTER_DEBUG_DUMMY_MODE_SPECS"
+        GS_ARGS="--headless"
         if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--no-x11'; then
             GS_ARGS="${'$'}GS_ARGS --no-x11"
         fi
