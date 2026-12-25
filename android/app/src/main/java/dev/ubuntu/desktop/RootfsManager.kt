@@ -8,10 +8,28 @@ import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Manages DroidLinux app-private directories:
- *  - `files/lower/` (read-only Ubuntu 26.04.1 LTS base)
+ * Distro-agnostic boot configuration resolved from the guest rootfs:
+ *  - `/etc/droidlinux/boot.conf` (highest priority; OverlayFS `upper/` before `lower/`)
+ *  - `/etc/os-release` (`PRETTY_NAME` / `NAME`)
+ *  - `/etc/passwd` (first non-system user with uid in `1000..65533`, else `root:0`)
+ *  - Generic entrypoint fallback (`/usr/local/bin/droidlinux-session`, existing
+ *    `/usr/local/bin/droidlinux-gnome-session`, `/sbin/init`, or shell)
+ */
+data class OsBootConfig(
+    val name: String,
+    val initCmd: List<String>,
+    val user: String,
+    val uid: Int,
+    val gid: Int,
+    val home: String,
+    val runAsRoot: Boolean,
+)
+
+/**
+ * Manages DroidLinux app-private directories and OS-agnostic rootfs profiles:
+ *  - `files/lower/` (read-only guest OS base image)
  *  - `files/profiles/<name>/upper/` (2-layer OverlayFS writable diff)
- *  - `files/run/` (`0700`: wayland-0, aaudio.sock, vaapi.sock, shm/, user-1000/, session.log)
+ *  - `files/run/` (`0700`: wayland-0, aaudio.sock, vaapi.sock, shm/, user-<uid>/, session.log)
  *  - `files/fakeroot.bin` (persisted fakeroot-shm metadata)
  *  - Scoped SAF `~/Android` folder URI preference
  */
@@ -28,36 +46,28 @@ class RootfsManager(private val context: Context) {
 
     fun activeUpperDir(): File = File(profilesDir, "${activeProfileName()}/upper")
 
-    fun ensureRuntimeDirs() {
+    fun ensureRuntimeDirs(uid: Int = 1000) {
         runDir.mkdirs()
         File(runDir, "shm").mkdirs()
-        val xdg = File(runDir, "user-1000")
-        xdg.mkdirs()
+        val xdg = File(runDir, "user-$uid").apply { mkdirs() }
         lowerDir.mkdirs()
         val upper = activeUpperDir()
         upper.mkdirs()
         val upperTmp = File(upper, "tmp").apply { mkdirs() }
+        File(upper, "etc").mkdirs() // needed for dynamic DNS resolv.conf sync
         runCatching { Os.chmod(runDir.absolutePath, 0x1c0) } // 0700
         runCatching { Os.chmod(xdg.absolutePath, 0x1c0) }    // 0700
         runCatching { Os.chmod(upperTmp.absolutePath, 0x3ff) } // 1777
-        // Ensure OverlayFS upper dirs exist for DNS sync and apt/dpkg operations.
-        listOf(
-            "etc",
-            "var/log/apt",
-            "var/lib/apt/lists/partial",
-            "var/cache/apt/archives/partial",
-            "var/lib/dpkg/updates",
-            "var/lib/dpkg/triggers",
-        ).forEach { File(upper, it).mkdirs() }
     }
 
-    fun isRootfsReady(): Boolean = hasShellIn(lowerDir)
+    fun isRootfsReady(): Boolean = hasShellIn(lowerDir) || hasShellIn(activeUpperDir())
 
     private fun hasShellIn(dir: File): Boolean = listOf(
         File(dir, "bin/bash"),
         File(dir, "usr/bin/bash"),
         File(dir, "bin/sh"),
         File(dir, "usr/bin/sh"),
+        File(dir, "sbin/init"),
     ).any { it.exists() || runCatching { Os.lstat(it.absolutePath) != null }.getOrDefault(false) }
 
     fun savedAndroidFolderUri(): String? = prefs.getString(KEY_SAF_URI, null)
@@ -91,10 +101,151 @@ class RootfsManager(private val context: Context) {
         return runCatching { sessionLogFile.readText() }.getOrDefault("Unable to read session.log")
     }
 
+    /** Resolve OverlayFS file path (`upper/` overrides `lower/`). */
+    private fun overlayFile(guestPath: String): File? {
+        val rel = guestPath.removePrefix("/")
+        val upperCandidate = File(activeUpperDir(), rel)
+        if (upperCandidate.isFile) return upperCandidate
+        val lowerCandidate = File(lowerDir, rel)
+        if (lowerCandidate.isFile) return lowerCandidate
+        return null
+    }
+
+    private fun overlayPathExists(guestPath: String): Boolean {
+        val rel = guestPath.removePrefix("/")
+        return listOf(File(activeUpperDir(), rel), File(lowerDir, rel)).any {
+            it.exists() || runCatching { Os.lstat(it.absolutePath) != null }.getOrDefault(false)
+        }
+    }
+
     /**
-     * Stream-extract a user-supplied Ubuntu archive (`.tar`, `.tar.gz`, `.tar.xz`)
+     * Reads `/etc/droidlinux/boot.conf` if provided by the OS image, otherwise auto-detects
+     * OS name (`/etc/os-release`), default user (`/etc/passwd`), and boot entrypoint.
+     */
+    fun resolveBootConfig(): OsBootConfig {
+        val conf = parseKeyValueFile(overlayFile("/etc/droidlinux/boot.conf"))
+        val osRel = parseKeyValueFile(overlayFile("/etc/os-release"))
+
+        val detectedName = conf["NAME"]
+            ?.takeIf { it.isNotBlank() }
+            ?: osRel["PRETTY_NAME"]?.takeIf { it.isNotBlank() }
+            ?: osRel["NAME"]?.takeIf { it.isNotBlank() }
+            ?: "Linux"
+
+        val detectedUser = detectDefaultUser()
+        val user = conf["USER"]?.takeIf { it.isNotBlank() } ?: detectedUser.user
+        val uid = conf["UID"]?.toIntOrNull() ?: detectedUser.uid
+        val gid = conf["GID"]?.toIntOrNull() ?: detectedUser.gid
+        val home = conf["HOME"]?.takeIf { it.isNotBlank() } ?: detectedUser.home
+        val runAsRoot = conf["ROOT"]?.let { it == "1" || it.equals("true", ignoreCase = true) }
+            ?: (uid == 0)
+
+        val initCmd = conf["INIT"]
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::splitCommand)
+            ?.takeIf { it.isNotEmpty() }
+            ?: detectDefaultInit()
+
+        return OsBootConfig(
+            name = detectedName,
+            initCmd = initCmd,
+            user = user,
+            uid = uid,
+            gid = gid,
+            home = home,
+            runAsRoot = runAsRoot,
+        )
+    }
+
+    private data class DetectedUser(val user: String, val uid: Int, val gid: Int, val home: String)
+
+    private fun detectDefaultUser(): DetectedUser {
+        val passwd = overlayFile("/etc/passwd")
+        if (passwd != null) {
+            runCatching {
+                passwd.useLines { lines ->
+                    for (line in lines) {
+                        if (line.isBlank() || line.startsWith("#")) continue
+                        val parts = line.split(':')
+                        if (parts.size < 6) continue
+                        val uid = parts[2].toIntOrNull() ?: continue
+                        val gid = parts[3].toIntOrNull() ?: uid
+                        if (uid in 1000..65533) {
+                            return DetectedUser(parts[0], uid, gid, parts[5].ifBlank { "/home/${parts[0]}" })
+                        }
+                    }
+                }
+            }
+        }
+        return DetectedUser("root", 0, 0, "/root")
+    }
+
+    private fun detectDefaultInit(): List<String> {
+        val shell = when {
+            overlayPathExists("/bin/bash") || overlayPathExists("/usr/bin/bash") -> "/bin/bash"
+            else -> "/bin/sh"
+        }
+        return when {
+            overlayPathExists("/usr/local/bin/droidlinux-session") ->
+                listOf(shell, "/usr/local/bin/droidlinux-session")
+            overlayPathExists("/usr/local/bin/droidlinux-gnome-session") ->
+                listOf(shell, "/usr/local/bin/droidlinux-gnome-session")
+            overlayPathExists("/sbin/init") ->
+                listOf("/sbin/init")
+            else ->
+                listOf(shell)
+        }
+    }
+
+    private fun parseKeyValueFile(file: File?): Map<String, String> {
+        if (file == null || !file.isFile) return emptyMap()
+        val map = linkedMapOf<String, String>()
+        runCatching {
+            file.forEachLine { raw ->
+                val line = raw.trim()
+                if (line.isEmpty() || line.startsWith("#")) return@forEachLine
+                val eq = line.indexOf('=')
+                if (eq <= 0) return@forEachLine
+                val key = line.substring(0, eq).trim()
+                val value = line.substring(eq + 1).trim().trim('"', '\'')
+                map[key] = value
+            }
+        }
+        return map
+    }
+
+    private fun splitCommand(raw: String): List<String> {
+        val out = mutableListOf<String>()
+        val cur = StringBuilder()
+        var quote: Char? = null
+        var i = 0
+        while (i < raw.length) {
+            val c = raw[i]
+            when {
+                quote != null && c == quote -> quote = null
+                quote == null && (c == '"' || c == '\'') -> quote = c
+                quote == null && c.isWhitespace() -> {
+                    if (cur.isNotEmpty()) {
+                        out.add(cur.toString())
+                        cur.setLength(0)
+                    }
+                }
+                c == '\\' && quote != '\'' && i + 1 < raw.length -> {
+                    i++
+                    cur.append(raw[i])
+                }
+                else -> cur.append(c)
+            }
+            i++
+        }
+        if (cur.isNotEmpty()) out.add(cur.toString())
+        return out
+    }
+
+    /**
+     * Stream-extract a user-supplied Linux archive (`.tar`, `.tar.gz`, `.tar.xz`)
      * in-process inside `libdesktop_host.so` (pure Rust `lzma-rust2`/`flate2`/`tar`),
-     * hoist any single top-level wrapper folder, and prepare guest runtime config.
+     * hoist any single top-level wrapper folder, and prepare minimal runtime mountpoints.
      */
     fun importRootfsTarball(
         uri: Uri,
@@ -156,9 +307,10 @@ class RootfsManager(private val context: Context) {
                 error(errMsg)
             }
 
-            onStatus("Configuring guest environment…")
+            onStatus("Preparing boot mountpoints…")
             hoistWrapperDirectoryIfNeeded()
-            applyMinimalGuestPrep()
+            val boot = resolveBootConfig()
+            applyMinimalGuestPrep(boot.uid, boot.home)
             onProgress("Done")
         } finally {
             stagedArchive.delete()
@@ -166,7 +318,7 @@ class RootfsManager(private val context: Context) {
         }
     }
 
-    /** If a tarball unpacked into a single wrapper directory (e.g. `ubuntu-26.04/`), hoist it. */
+    /** If a tarball unpacked into a single wrapper directory, hoist its contents into `lower/`. */
     private fun hoistWrapperDirectoryIfNeeded() {
         if (hasShellIn(lowerDir)) return
         val children = lowerDir.listFiles().orEmpty()
@@ -179,329 +331,30 @@ class RootfsManager(private val context: Context) {
         }
     }
 
-    /** Ensures DroidLinux guest directories, ubuntu user, nosnap pin, DNS, and self-diagnosing session script exist. */
-    fun applyMinimalGuestPrep(outputWidth: Int = 0, outputHeight: Int = 0) {
-        listOf(
+    /**
+     * Ensures only generic Linux runtime mountpoints and a fallback DNS config exist.
+     * Distro users, packages, session scripts, and desktop environments are owned by the OS image.
+     */
+    fun applyMinimalGuestPrep(uid: Int = 1000, home: String = "") {
+        val dirs = mutableListOf(
             "proc",
             "sys",
             "dev/shm",
             "run/dbus",
             "run/android-bridge",
-            "run/user/1000",
+            "run/user/$uid",
             "tmp",
-            "home/ubuntu",
-            "home/ubuntu/Android",
-            "etc/apt/preferences.d",
-            "usr/local/bin",
-        ).forEach { File(lowerDir, it).mkdirs() }
+            "etc",
+        )
+        if (home.startsWith("/") && home.length > 1) {
+            dirs.add("${home.removePrefix("/")}/Android")
+        }
+        dirs.forEach { File(lowerDir, it).mkdirs() }
 
-        val passwd = File(lowerDir, "etc/passwd")
-        if (passwd.exists() && !passwd.readText().contains("ubuntu:")) {
-            passwd.appendText("ubuntu:x:1000:1000:Ubuntu Desktop:/home/ubuntu:/bin/bash\n")
-        }
-        val group = File(lowerDir, "etc/group")
-        if (group.exists() && !group.readText().contains("ubuntu:")) {
-            group.appendText("ubuntu:x:1000:\n")
-        }
-        val nosnap = File(lowerDir, "etc/apt/preferences.d/nosnap.pref")
-        if (!nosnap.exists()) {
-            nosnap.writeText("Package: snapd\nPin: release a=*\nPin-Priority: -10\n")
-        }
         val resolv = File(lowerDir, "etc/resolv.conf")
         if (!resolv.exists()) {
             resolv.writeText("# Generated by DroidLinux\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n")
         }
-
-        // Install package checker/installer helper from bundled asset (single source of truth).
-        val pkgChecker = File(lowerDir, "usr/local/bin/droidlinux-check-packages")
-        runCatching {
-            context.assets.open("droidlinux-check-packages.sh").use { input ->
-                FileOutputStream(pkgChecker).use { output -> input.copyTo(output) }
-            }
-            Os.chmod(pkgChecker.absolutePath, 0x1ed) // 0755
-        }
-
-        val dummyModeLine = if (outputWidth > 0 && outputHeight > 0) {
-            """export MUTTER_DEBUG_DUMMY_MODE_SPECS="${outputWidth}x${outputHeight}""""
-        } else {
-            ""
-        }
-        // Always refresh the session launcher so upgrades fix previous installs cleanly.
-        val launcher = File(lowerDir, "usr/local/bin/droidlinux-gnome-session")
-        launcher.writeText(
-            """#!/bin/bash
-set -u
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-export HOME=/home/ubuntu
-export USER=ubuntu
-export LOGNAME=ubuntu
-export XDG_RUNTIME_DIR="${'$'}{XDG_RUNTIME_DIR:-/run/user/1000}"
-export XDG_DATA_DIRS="${'$'}{XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-export WAYLAND_DISPLAY="${'$'}{WAYLAND_DISPLAY:-/run/android-bridge/wayland-0}"
-export XDG_SESSION_TYPE=wayland
-export XDG_CURRENT_DESKTOP=GNOME
-export GDK_BACKEND=wayland
-export GDK_DEBUG=no-portals
-export NO_AT_BRIDGE=1
-export GTK_A11Y=none
-export GTK_USE_PORTAL=0
-export ADW_DISABLE_PORTAL=1
-export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/android-bridge/system_bus_socket"
-export LIBGL_ALWAYS_SOFTWARE=1
-export GSK_RENDERER=cairo
-$dummyModeLine
-unset DISPLAY SESSION_MANAGER
-
-echo "[session] shell started"
-UID_VAL="$(id -u 2>/dev/null || true)"
-GID_VAL="$(id -g 2>/dev/null || true)"
-echo "[session] uid=${'$'}UID_VAL gid=${'$'}GID_VAL wayland=${'$'}WAYLAND_DISPLAY xdg=${'$'}XDG_RUNTIME_DIR"
-if [ -z "${'$'}UID_VAL" ]; then
-    ls -la /usr/bin/id /usr/lib/cargo/bin/coreutils/id 2>&1 || true
-fi
-mkdir -p "${'$'}XDG_RUNTIME_DIR" /run/dbus /run/android-bridge
-chmod 0700 "${'$'}XDG_RUNTIME_DIR"
-
-SYS_BUS_PID=""
-cleanup_session() {
-    if [ -n "${'$'}SYS_BUS_PID" ]; then
-        kill "${'$'}SYS_BUS_PID" 2>/dev/null || true
-    fi
-}
-trap cleanup_session EXIT INT TERM
-
-SYS_BUS_SOCK="/run/android-bridge/system_bus_socket"
-SYS_BUS_CONF="/run/android-bridge/system-bus.conf"
-rm -f "${'$'}SYS_BUS_SOCK" /run/dbus/system_bus_socket
-if command -v dbus-daemon >/dev/null 2>&1; then
-    cat > "${'$'}SYS_BUS_CONF" <<'DBUS_EOF'
-<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
- "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-<busconfig>
-  <type>system</type>
-  <listen>unix:path=/run/android-bridge/system_bus_socket</listen>
-  <auth>EXTERNAL</auth>
-  <policy context="default">
-    <allow user="*"/>
-    <allow own="*"/>
-    <allow send_destination="*"/>
-    <allow receive_sender="*"/>
-  </policy>
-</busconfig>
-DBUS_EOF
-    dbus-daemon --nofork --nopidfile --config-file="${'$'}SYS_BUS_CONF" &
-    SYS_BUS_PID=${'$'}!
-    i=0
-    while [ "${'$'}i" -lt 40 ]; do
-        [ -S "${'$'}SYS_BUS_SOCK" ] && break
-        sleep 0.05
-        i=${'$'}((i + 1))
-    done
-    if [ -S "${'$'}SYS_BUS_SOCK" ]; then
-        ln -sf "${'$'}SYS_BUS_SOCK" /run/dbus/system_bus_socket 2>/dev/null || true
-        echo "[session] system dbus-daemon ready at ${'$'}SYS_BUS_SOCK (pid=${'$'}SYS_BUS_PID)"
-    else
-        echo "[session] WARNING: system dbus-daemon socket did not appear at ${'$'}SYS_BUS_SOCK"
-    fi
-else
-    echo "[session] WARNING: dbus-daemon missing; system bus unavailable"
-fi
-
-if [ ! -S "${'$'}WAYLAND_DISPLAY" ]; then
-    echo "[session] ERROR: Wayland socket missing at ${'$'}WAYLAND_DISPLAY"
-    ls -la /run/android-bridge 2>&1 || true
-    exit 10
-fi
-
-if [ -f /etc/os-release ]; then
-    grep -E '^(PRETTY_NAME|VERSION)=' /etc/os-release || true
-fi
-
-if command -v gsettings >/dev/null 2>&1; then
-    if gsettings list-schemas 2>/dev/null | grep -qx 'org.gnome.shell'; then
-        echo "[session] schemas OK: org.gnome.shell present"
-    else
-        echo "[session] WARNING: org.gnome.shell schema missing; recompiling /usr/share/glib-2.0/schemas"
-        ls -la /usr/share/glib-2.0/schemas/gschemas.compiled /usr/share/glib-2.0/schemas/org.gnome.shell* 2>&1 || true
-        if command -v glib-compile-schemas >/dev/null 2>&1; then
-            glib-compile-schemas /usr/share/glib-2.0/schemas 2>&1 || true
-        fi
-        if gsettings list-schemas 2>/dev/null | grep -qx 'org.gnome.shell'; then
-            echo "[session] schemas repaired: org.gnome.shell present"
-        else
-            echo "[session] ERROR: org.gnome.shell still missing after recompile"
-        fi
-    fi
-fi
-
-if command -v gnome-shell >/dev/null 2>&1; then
-    echo "[session] $(gnome-shell --version 2>&1 || echo 'gnome-shell version unknown')"
-    HELP_OUT="$(gnome-shell --help 2>&1 || true)"
-    GS_ARGS=""
-    if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--headless' && \
-       { [ -x /usr/libexec/mutter-devkit ] || command -v mutter-devkit >/dev/null 2>&1; }; then
-        # Omit --virtual-monitor so mutter-devkit's RecordVirtual() becomes the
-        # primary monitor (Meta-0 at 0,0) with top bar, dock, and Overview.
-        GS_MODE="headless-devkit"
-        GS_ARGS="--headless"
-        if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--no-x11'; then
-            GS_ARGS="${'$'}GS_ARGS --no-x11"
-        fi
-        if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--wayland-display'; then
-            GS_ARGS="${'$'}GS_ARGS --wayland-display wayland-1"
-        fi
-    elif printf '%s' "${'$'}HELP_OUT" | grep -q -- '--devkit'; then
-        GS_MODE="direct"
-        if [ -x /usr/libexec/mutter-devkit ] || command -v mutter-devkit >/dev/null 2>&1; then
-            GS_ARGS="--devkit --wayland"
-            if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--no-x11'; then
-                GS_ARGS="${'$'}GS_ARGS --no-x11"
-            fi
-            if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--wayland-display'; then
-                GS_ARGS="${'$'}GS_ARGS --wayland-display wayland-1"
-            fi
-        else
-            echo "[session] WARNING: gnome-shell supports --devkit (GNOME 49+), but mutter-devkit is missing."
-            echo "[session] Install with: /usr/local/bin/droidlinux-check-packages"
-            if [ -x /usr/local/bin/droidlinux-check-packages ]; then
-                /usr/local/bin/droidlinux-check-packages --check-only 2>&1 || true
-            fi
-            ls -la /usr/libexec/mutter* 2>&1 || true
-            if printf '%s' "${'$'}HELP_OUT" | grep -q -- '--nested'; then
-                GS_ARGS="--nested --wayland"
-            fi
-        fi
-    elif printf '%s' "${'$'}HELP_OUT" | grep -q -- '--nested'; then
-        GS_MODE="direct"
-        GS_ARGS="--nested --wayland"
-    fi
-
-    if [ -n "${'$'}GS_ARGS" ]; then
-        echo "[session] Launching gnome-shell (${'$'}{GS_MODE:-direct}) ${'$'}GS_ARGS"
-        if command -v dbus-run-session >/dev/null 2>&1; then
-            dbus-run-session -- /bin/bash -c '
-                PW_PID=""
-                WP_PID=""
-                GS_PID=""
-                MDK_PID=""
-                cleanup_session_children() {
-                    if [ -n "${'$'}MDK_PID" ]; then kill "${'$'}MDK_PID" 2>/dev/null || true; fi
-                    if [ -n "${'$'}GS_PID" ]; then kill "${'$'}GS_PID" 2>/dev/null || true; fi
-                    if [ -n "${'$'}WP_PID" ]; then kill "${'$'}WP_PID" 2>/dev/null || true; fi
-                    if [ -n "${'$'}PW_PID" ]; then kill "${'$'}PW_PID" 2>/dev/null || true; fi
-                }
-                trap cleanup_session_children EXIT INT TERM
-                MODE="${'$'}1"
-                shift
-                rm -f "${'$'}XDG_RUNTIME_DIR/pipewire-0" "${'$'}XDG_RUNTIME_DIR/pipewire-0.lock" \
-                      "${'$'}XDG_RUNTIME_DIR/pipewire-0-manager" "${'$'}XDG_RUNTIME_DIR/pipewire-0-manager.lock"
-                if command -v pipewire >/dev/null 2>&1; then
-                    pipewire &
-                    PW_PID=${'$'}!
-                    j=0
-                    while [ "${'$'}j" -lt 40 ]; do
-                        [ -S "${'$'}XDG_RUNTIME_DIR/pipewire-0" ] && break
-                        sleep 0.05
-                        j=${'$'}((j + 1))
-                    done
-                    if [ -S "${'$'}XDG_RUNTIME_DIR/pipewire-0" ]; then
-                        echo "[session] pipewire ready at ${'$'}XDG_RUNTIME_DIR/pipewire-0 (pid=${'$'}PW_PID)"
-                    else
-                        echo "[session] WARNING: pipewire-0 socket did not appear"
-                    fi
-                    if command -v wireplumber >/dev/null 2>&1; then
-                        wireplumber &
-                        WP_PID=${'$'}!
-                        sleep 0.1
-                        echo "[session] wireplumber started (pid=${'$'}WP_PID)"
-                    fi
-                else
-                    echo "[session] WARNING: pipewire binary missing"
-                fi
-                if [ "${'$'}MODE" = "headless-devkit" ]; then
-                    gnome-shell "${'$'}@" &
-                    GS_PID=${'$'}!
-                    echo "[session] waiting for gnome-shell D-Bus ScreenCast/RemoteDesktop (pid=${'$'}GS_PID)"
-                    READY=0
-                    k=0
-                    while [ "${'$'}k" -lt 40 ]; do
-                        if ! kill -0 "${'$'}GS_PID" 2>/dev/null; then
-                            wait "${'$'}GS_PID" || GS_RC=${'$'}?
-                            echo "[session] ERROR: gnome-shell exited early (rc=${'$'}{GS_RC:-0})"
-                            exit "${'$'}{GS_RC:-1}"
-                        fi
-                        if command -v gdbus >/dev/null 2>&1; then
-                            if gdbus call --session --dest org.gnome.Mutter.ScreenCast \
-                                --object-path /org/gnome/Mutter/ScreenCast \
-                                --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1 && \
-                               gdbus call --session --dest org.gnome.Mutter.RemoteDesktop \
-                                --object-path /org/gnome/Mutter/RemoteDesktop \
-                                --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
-                                READY=1
-                                break
-                            fi
-                        elif [ -S "${'$'}XDG_RUNTIME_DIR/wayland-1" ]; then
-                            READY=1
-                            break
-                        fi
-                        sleep 0.2
-                        k=${'$'}((k + 1))
-                    done
-                    if [ "${'$'}READY" -eq 1 ]; then
-                        echo "[session] gnome-shell headless ready; starting mutter-devkit viewer"
-                    else
-                        echo "[session] WARNING: ScreenCast/RemoteDesktop ping timed out; launching mutter-devkit anyway"
-                    fi
-                    MDK_BIN="/usr/libexec/mutter-devkit"
-                    [ -x "${'$'}MDK_BIN" ] || MDK_BIN="$(command -v mutter-devkit || true)"
-                    "${'$'}MDK_BIN" &
-                    MDK_PID=${'$'}!
-                    MDK_RC=0
-                    wait "${'$'}MDK_PID" || MDK_RC=${'$'}?
-                    echo "[session] mutter-devkit exited rc=${'$'}MDK_RC"
-                    if ! kill -0 "${'$'}GS_PID" 2>/dev/null; then
-                        GS_RC=0
-                        wait "${'$'}GS_PID" || GS_RC=${'$'}?
-                        echo "[session] gnome-shell exited rc=${'$'}GS_RC"
-                    fi
-                    exit "${'$'}MDK_RC"
-                fi
-                GS_RC=0
-                gnome-shell "${'$'}@" || GS_RC=${'$'}?
-                exit "${'$'}GS_RC"
-            ' droidlinux-session "${'$'}{GS_MODE:-direct}" ${'$'}GS_ARGS
-        else
-            echo "[session] WARNING: dbus-run-session missing; starting gnome-shell directly"
-            gnome-shell ${'$'}GS_ARGS
-        fi
-        exit ${'$'}?
-    fi
-
-    echo "[session] Supported gnome-shell flags:"
-    printf '%s\n' "${'$'}HELP_OUT"
-    if command -v weston >/dev/null 2>&1; then
-        echo "[session] Falling back to weston --backend=wayland-backend.so"
-        exec weston --backend=wayland-backend.so
-    fi
-    echo "[session] ERROR: No supported nested GNOME backend available (install mutter-dev-bin for Ubuntu 26.04)."
-    exit 12
-fi
-
-if command -v weston >/dev/null 2>&1; then
-    echo "[session] gnome-shell not found; launching weston fallback"
-    exec weston --backend=wayland-backend.so
-fi
-
-echo "[session] ERROR: gnome-shell is not installed in this rootfs."
-echo "[session] Found /usr/bin/bash=$(command -v bash || echo missing), dbus-run-session=$(command -v dbus-run-session || echo missing)"
-if [ -x /usr/local/bin/droidlinux-check-packages ]; then
-    /usr/local/bin/droidlinux-check-packages --check-only 2>&1 || true
-fi
-echo "[session] Install required packages as virtual root with: /usr/local/bin/droidlinux-check-packages"
-exit 11
-""",
-        )
-        runCatching { Os.chmod(launcher.absolutePath, 0x1ed) } // 0755
     }
 
     companion object {
