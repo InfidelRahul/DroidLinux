@@ -610,6 +610,8 @@ struct InputDispatchState {
     touch_trace_count: u32,
     mods_depressed: u32,
     mods_locked: u32,
+    pending_frame_cbs: Vec<u32>,
+    last_frame_done: Instant,
     start: Instant,
 }
 
@@ -936,6 +938,35 @@ fn flush_inputs(
     }
 }
 
+fn flush_frame_callbacks(
+    stream: &mut UnixStream,
+    shared: &Arc<Mutex<CompositorShared>>,
+    inp: &mut InputDispatchState,
+    objects: &mut HashMap<u32, ObjectKind>,
+    force: bool,
+) {
+    if inp.pending_frame_cbs.is_empty() {
+        return;
+    }
+    let refresh_mhz = shared.lock().unwrap().config.refresh_mhz.max(30_000);
+    let interval_us = 1_000_000_000u64 / refresh_mhz as u64;
+    if !force && inp.last_frame_done.elapsed().as_micros() < interval_us as u128 {
+        return;
+    }
+    inp.last_frame_done = Instant::now();
+    let t_ms = inp.start.elapsed().as_millis() as u32;
+    let cbs: Vec<u32> = inp.pending_frame_cbs.drain(..).collect();
+    for cb_id in cbs {
+        let mut done = WlEvent::new(cb_id, 0); // wl_callback.done(ms)
+        done.u32(t_ms);
+        let _ = send_event(stream, done);
+        let mut del = WlEvent::new(WL_DISPLAY_ID, 1); // wl_display.delete_id
+        del.u32(cb_id);
+        let _ = send_event(stream, del);
+        objects.remove(&cb_id);
+    }
+}
+
 fn handle_client(
     mut stream: UnixStream,
     shared: Arc<Mutex<CompositorShared>>,
@@ -971,20 +1002,33 @@ fn handle_client(
         touch_trace_count: 0,
         mods_depressed: 0,
         mods_locked: 0,
+        pending_frame_cbs: Vec::new(),
+        last_frame_done: Instant::now(),
         start: Instant::now(),
     };
 
     loop {
-        // Use a short poll timeout so Android pointer/key/touch events flush even when client is idle.
+        // Use a short poll timeout so Android input flushes promptly and pending
+        // wl_surface.frame callbacks pace to the active refresh rate (while staying
+        // idle when no frame callback is queued so LTPO panels drop down to 1Hz).
+        let poll_ms = if !inp.pending_frame_cbs.is_empty() {
+            let refresh_mhz = shared.lock().unwrap().config.refresh_mhz.max(30_000);
+            let interval_ms = (1_000_000u64 / refresh_mhz as u64).clamp(4, 33) as i32;
+            let elapsed_ms = inp.last_frame_done.elapsed().as_millis() as i32;
+            (interval_ms - elapsed_ms).clamp(1, 16)
+        } else {
+            16
+        };
         let mut pfd = PollFd {
             fd: stream.as_raw_fd(),
             events: POLLIN,
             revents: 0,
         };
-        let prc = unsafe { poll(&mut pfd, 1, 16) };
+        let prc = unsafe { poll(&mut pfd, 1, poll_ms) };
         if prc < 0 {
             break;
         }
+        flush_frame_callbacks(&mut stream, &shared, &mut inp, &mut objects, false);
         if prc == 0 {
             flush_inputs(&mut stream, &shared, &mut inp, &mut serial, trace_count);
             continue;
@@ -1194,16 +1238,11 @@ fn handle_client(
                     // damage, set_opaque_region, set_input_region, damage_buffer, offset
                 }
                 (ObjectKind::Surface { .. }, 3) => {
-                    // frame(callback)
+                    // frame(callback): pace to active display refresh with monotonic ms timestamps.
                     if let Some(cb_id) = r.u32() {
                         objects.insert(cb_id, ObjectKind::Callback);
-                        let mut done = WlEvent::new(cb_id, 0);
-                        done.u32(serial);
-                        send_event(&mut stream, done)?;
-                        let mut del = WlEvent::new(WL_DISPLAY_ID, 1);
-                        del.u32(cb_id);
-                        send_event(&mut stream, del)?;
-                        objects.remove(&cb_id);
+                        inp.pending_frame_cbs.push(cb_id);
+                        flush_frame_callbacks(&mut stream, &shared, &mut inp, &mut objects, false);
                     }
                 }
                 (ObjectKind::Surface { attached_buffer, acquire_fence }, 6) => {
