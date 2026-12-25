@@ -1204,7 +1204,7 @@ fn is_self_pid_or_tid(bytes: &[u8]) -> bool {
 }
 
 fn is_proc_self_suffix(norm: &[u8], suffix: &[u8], allow_sibling_tid: bool) -> bool {
-    if !starts_with(norm, b"/proc/") || !norm.ends_with(suffix) {
+    if norm.len() <= 6 + suffix.len() || !starts_with(norm, b"/proc/") || !norm.ends_with(suffix) {
         return false;
     }
     let mid = &norm[6..norm.len() - suffix.len()];
