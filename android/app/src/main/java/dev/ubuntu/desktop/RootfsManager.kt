@@ -462,71 +462,51 @@ if command -v gnome-shell >/dev/null 2>&1; then
                             --object-path /org/gnome/Mutter/ScreenCast \
                             --method org.freedesktop.DBus.Properties.GetAll org.gnome.Mutter.ScreenCast 2>&1 || true)"
                         echo "[session] ScreenCast.GetAll -> ${'$'}SC_OUT"
-                        if [ "${'$'}READY" -ne 1 ] || echo "${'$'}RD_OUT ${'$'}SC_OUT" | grep -qE "Timeout|ServiceUnknown|Error:"; then
-                            SC_LINE="$(cat "/proc/${'$'}GS_PID/syscall" 2>/dev/null || echo unreadable)"
-                            WCHAN="$(cat "/proc/${'$'}GS_PID/wchan" 2>/dev/null || echo unreadable)"
+                        DL_TRIG=0
+                        [ "${'$'}READY" -ne 1 ] && DL_TRIG=1
+                        case "${'$'}RD_OUT ${'$'}SC_OUT" in
+                            *Timeout*|*ServiceUnknown*|*Error:*) DL_TRIG=1 ;;
+                        esac
+                        if [ "${'$'}DL_TRIG" -eq 1 ]; then
+                            echo "[session] DL_ENTER ready=${'$'}READY gs_pid=${'$'}GS_PID"
+                            SC_LINE=""
+                            IFS= read -r SC_LINE < "/proc/${'$'}GS_PID/syscall" 2>/dev/null || true
+                            [ -z "${'$'}SC_LINE" ] && SC_LINE=unreadable
+                            WCHAN=""
+                            IFS= read -r WCHAN < "/proc/${'$'}GS_PID/wchan" 2>/dev/null || true
+                            [ -z "${'$'}WCHAN" ] && WCHAN=unreadable
                             echo "[session] DEADLOCK gs_pid=${'$'}GS_PID ready=${'$'}READY wchan=${'$'}WCHAN syscall=${'$'}SC_LINE"
                             set -- ${'$'}SC_LINE
                             NR="${'$'}{1:-}"
                             ARG0="${'$'}{2:-}"
                             PC="${'$'}{9:-}"
-                            if { [ "${'$'}NR" = "63" ] || [ "${'$'}NR" = "207" ] || [ "${'$'}NR" = "212" ]; } && [ -n "${'$'}ARG0" ]; then
-                                FD_DEC=${'$'}((ARG0))
-                                FD_TARGET="$(readlink "/proc/${'$'}GS_PID/fd/${'$'}FD_DEC" 2>/dev/null || echo unreadable)"
-                                echo "[session] BLOCKED_FD nr=${'$'}NR fd=${'$'}FD_DEC (${'$'}ARG0) target=${'$'}FD_TARGET"
-                                case "${'$'}FD_TARGET" in
-                                    pipe:*|socket:*)
-                                        echo "[session] HOLDERS of ${'$'}FD_TARGET:"
-                                        for p in /proc/[0-9]*; do
-                                            [ -d "${'$'}p/fd" ] || continue
-                                            pcomm="$(cat "${'$'}p/comm" 2>/dev/null || echo ?)"
-                                            for f in "${'$'}p/fd/"*; do
-                                                ft="$(readlink "${'$'}f" 2>/dev/null || true)"
-                                                if [ "${'$'}ft" = "${'$'}FD_TARGET" ]; then
-                                                    fdnum="${'$'}{f##*/}"
-                                                    fflags="$(grep "^flags:" "${'$'}p/fdinfo/${'$'}fdnum" 2>/dev/null || true)"
-                                                    pcmd=""
-                                                    if [ -r "${'$'}p/cmdline" ]; then
-                                                        while IFS= read -r -d "" arg; do
-                                                            pcmd="${'$'}{pcmd}${'$'}{arg} "
-                                                        done < "${'$'}p/cmdline" 2>/dev/null || true
-                                                    fi
-                                                    echo "[session]   pid=${'$'}{p#/proc/} comm=${'$'}pcomm fd=${'$'}fdnum ${'$'}fflags -> ${'$'}ft cmd=${'$'}pcmd"
-                                                fi
-                                            done
-                                        done
-                                        ;;
-                                esac
-                            fi
-                            echo "[session] GS_CHILDREN (ppid=${'$'}GS_PID):"
+                            echo "[session] DL_STEP=procs"
                             for p in /proc/[0-9]*; do
                                 [ -r "${'$'}p/status" ] || continue
-                                pppid="$(grep "^PPid:" "${'$'}p/status" 2>/dev/null || true)"
-                                if [ "${'$'}pppid" = "PPid:	${'$'}GS_PID" ]; then
-                                    pcomm="$(cat "${'$'}p/comm" 2>/dev/null || echo ?)"
-                                    pwch="$(cat "${'$'}p/wchan" 2>/dev/null || echo ?)"
-                                    psysc="$(cat "${'$'}p/syscall" 2>/dev/null || echo ?)"
-                                    pcmd=""
-                                    if [ -r "${'$'}p/cmdline" ]; then
-                                        while IFS= read -r -d "" arg; do
-                                            pcmd="${'$'}{pcmd}${'$'}{arg} "
-                                        done < "${'$'}p/cmdline" 2>/dev/null || true
-                                    fi
-                                    echo "[session]   child=${'$'}{p#/proc/} comm=${'$'}pcomm wchan=${'$'}pwch syscall=${'$'}psysc cmd=${'$'}pcmd"
+                                pcomm=""
+                                IFS= read -r pcomm < "${'$'}p/comm" 2>/dev/null || true
+                                [ -z "${'$'}pcomm" ] && pcomm="?"
+                                pppid=""
+                                while IFS= read -r sline; do
+                                    case "${'$'}sline" in
+                                        PPid:*) pppid="${'$'}sline"; break ;;
+                                    esac
+                                done < "${'$'}p/status" 2>/dev/null || true
+                                pwch=""
+                                IFS= read -r pwch < "${'$'}p/wchan" 2>/dev/null || true
+                                [ -z "${'$'}pwch" ] && pwch="?"
+                                psysc=""
+                                IFS= read -r psysc < "${'$'}p/syscall" 2>/dev/null || true
+                                [ -z "${'$'}psysc" ] && psysc="?"
+                                pcmd=""
+                                if [ -r "${'$'}p/cmdline" ]; then
+                                    while IFS= read -r -d "" arg; do
+                                        pcmd="${'$'}{pcmd}${'$'}{arg} "
+                                    done < "${'$'}p/cmdline" 2>/dev/null || true
                                 fi
+                                echo "[session]   proc pid=${'$'}{p#/proc/} ${'$'}pppid comm=${'$'}pcomm wchan=${'$'}pwch syscall=${'$'}psysc cmd=${'$'}pcmd"
                             done
-                            echo "[session] GS_FDS (pipes/eventfd/sockets):"
-                            for f in "/proc/${'$'}GS_PID/fd/"*; do
-                                ft="$(readlink "${'$'}f" 2>/dev/null || true)"
-                                case "${'$'}ft" in
-                                    pipe:*|anon_inode:*eventfd*|socket:*)
-                                        fdnum="${'$'}{f##*/}"
-                                        fflags="$(grep "^flags:" "/proc/${'$'}GS_PID/fdinfo/${'$'}fdnum" 2>/dev/null || true)"
-                                        echo "[session]   fd=${'$'}fdnum ${'$'}fflags -> ${'$'}ft"
-                                        ;;
-                                esac
-                            done
-                            echo "[session] GS_PC=${'$'}PC"
+                            echo "[session] DL_STEP=gs_pc_map pc=${'$'}PC"
                             if [ -n "${'$'}PC" ] && [ -r "/proc/${'$'}GS_PID/maps" ]; then
                                 case "${'$'}PC" in
                                     0x*)
@@ -547,15 +527,69 @@ if command -v gnome-shell >/dev/null 2>&1; then
                                         ;;
                                 esac
                             fi
-                            echo "[session] GS_THREADS:"
+                            echo "[session] DL_STEP=gs_threads"
                             for t in "/proc/${'$'}GS_PID/task/"*; do
-                                tcomm="$(cat "${'$'}t/comm" 2>/dev/null || echo ?)"
-                                twch="$(cat "${'$'}t/wchan" 2>/dev/null || echo ?)"
-                                tsysc="$(cat "${'$'}t/syscall" 2>/dev/null || echo ?)"
+                                [ -d "${'$'}t" ] || continue
+                                tcomm=""
+                                IFS= read -r tcomm < "${'$'}t/comm" 2>/dev/null || true
+                                [ -z "${'$'}tcomm" ] && tcomm="?"
+                                twch=""
+                                IFS= read -r twch < "${'$'}t/wchan" 2>/dev/null || true
+                                [ -z "${'$'}twch" ] && twch="?"
+                                tsysc=""
+                                IFS= read -r tsysc < "${'$'}t/syscall" 2>/dev/null || true
+                                [ -z "${'$'}tsysc" ] && tsysc="?"
                                 echo "[session]   tid=${'$'}{t##*/} comm=${'$'}tcomm wchan=${'$'}twch syscall=${'$'}tsysc"
                             done
-                            echo "[session] Exiting early after deadlock dump (no 75s wait)"
+                            echo "[session] DL_STEP=blocked_fd"
+                            FD_TARGET=""
+                            if { [ "${'$'}NR" = "63" ] || [ "${'$'}NR" = "207" ] || [ "${'$'}NR" = "212" ]; } && [ -n "${'$'}ARG0" ]; then
+                                FD_DEC=${'$'}((ARG0))
+                                FD_TARGET="$(readlink "/proc/${'$'}GS_PID/fd/${'$'}FD_DEC" 2>/dev/null || echo unreadable)"
+                                echo "[session] BLOCKED_FD nr=${'$'}NR fd=${'$'}FD_DEC (${'$'}ARG0) target=${'$'}FD_TARGET"
+                            fi
+                            echo "[session] DL_STEP=gs_fds"
+                            NL="
+"
+                            if [ -d "/proc/${'$'}GS_PID/fd" ]; then
+                                FD_LIST="$(ls -l "/proc/${'$'}GS_PID/fd" 2>/dev/null || true)"
+                                OLD_IFS="${'$'}IFS"
+                                IFS="${'$'}NL"
+                                for fline in ${'$'}FD_LIST; do
+                                    case "${'$'}fline" in
+                                        *pipe:*|*eventfd*|*socket:*)
+                                            echo "[session]   ${'$'}fline"
+                                            ;;
+                                    esac
+                                done
+                                IFS="${'$'}OLD_IFS"
+                            fi
+                            case "${'$'}FD_TARGET" in
+                                pipe:*|socket:*)
+                                    echo "[session] DL_STEP=holders target=${'$'}FD_TARGET"
+                                    for p in /proc/[0-9]*; do
+                                        [ -d "${'$'}p/fd" ] || continue
+                                        pcomm=""
+                                        IFS= read -r pcomm < "${'$'}p/comm" 2>/dev/null || true
+                                        [ -z "${'$'}pcomm" ] && pcomm="?"
+                                        FD_LIST="$(ls -l "${'$'}p/fd" 2>/dev/null || true)"
+                                        OLD_IFS="${'$'}IFS"
+                                        IFS="${'$'}NL"
+                                        for fline in ${'$'}FD_LIST; do
+                                            case "${'$'}fline" in
+                                                *"${'$'}FD_TARGET"*)
+                                                    echo "[session]   holder pid=${'$'}{p#/proc/} comm=${'$'}pcomm ${'$'}fline"
+                                                    ;;
+                                            esac
+                                        done
+                                        IFS="${'$'}OLD_IFS"
+                                    done
+                                    ;;
+                            esac
+                            echo "[session] DL_DONE exiting 99"
                             exit 99
+                        else
+                            echo "[session] DL_SKIPPED ready=${'$'}READY"
                         fi
                     fi
                     MDK_BIN="/usr/libexec/mutter-devkit"
