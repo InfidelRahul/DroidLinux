@@ -501,6 +501,7 @@ lo:       0       0    0    0    0     0          0         0        0       0  
             b"proc-vmstat\0",
             b"nr_free_pages 0\npswpin 0\npswpout 0\npgfault 0\npgmajfault 0\n",
         ),
+        15 => open_synthetic_bytes(rd, b"proc-pci-devices\0", b""),
         _ => -ENOENT,
     }
 }

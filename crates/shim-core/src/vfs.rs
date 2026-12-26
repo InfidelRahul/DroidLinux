@@ -602,6 +602,11 @@ impl VfsState {
         if eq_bytes(norm, b"/proc/vmstat") {
             return Ok(Some((ResolvedKind::ProcSysConst(14), 0)));
         }
+        // Empty PCI device table prevents libpci3 (used by Chromium's GPU process) from
+        // exiting with code 1 when Android SELinux denies /proc/bus/pci/devices.
+        if eq_bytes(norm, b"/proc/bus/pci/devices") {
+            return Ok(Some((ResolvedKind::ProcSysConst(15), 0)));
+        }
         // In `--pid1` (`systemd`) mode, redirect `/sys/fs/cgroup` -> `<run_dir>/cgroup`,
         // `/dev/console` -> `<run_dir>/console.log`, and non-bridge/non-user `/run` -> `<run_dir>/guest-run`.
         if self.pid1_mode && self.run_dir_len > 0 {
