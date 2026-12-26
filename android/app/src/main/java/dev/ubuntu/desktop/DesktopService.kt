@@ -59,8 +59,9 @@ class DesktopService : Service() {
                 val refresh = intent.getIntExtra(EXTRA_REFRESH_HZ, 0).takeIf { it > 0 } ?: fallbackHz
                 val seamless = intent.getBooleanExtra(EXTRA_SEAMLESS, false)
                 val appCmd = intent.getStringExtra(EXTRA_APP_CMD)
+                val requestedBootMode = intent.getStringExtra(EXTRA_BOOT_MODE) ?: "hybrid"
                 startForeground(NOTIFICATION_ID, buildNotification("Starting Linux OS…"))
-                startDesktop(width, height, refresh, seamless, appCmd)
+                startDesktop(width, height, refresh, seamless, appCmd, requestedBootMode)
             }
         }
         return START_STICKY
@@ -198,6 +199,7 @@ class DesktopService : Service() {
         refreshHz: Int,
         seamless: Boolean,
         appCmd: String?,
+        requestedBootMode: String = "hybrid",
     ) {
         if (running) return
         running = true
@@ -216,10 +218,25 @@ class DesktopService : Service() {
             // for any guest user (greeter or logged-in account).
             rootfs.runDir.listFiles { f -> f.isDirectory && f.name.startsWith("user-") }
                 ?.forEach { it.listFiles()?.forEach { child -> child.deleteRecursively() } }
+            File(rootfs.runDir, "cgroup").deleteRecursively()
+            File(rootfs.runDir, "guest-run").let { gr ->
+                if (gr.exists()) {
+                    runCatching { Os.chmod(File(gr, "systemd/inaccessible/dir").absolutePath, 0x1c0) }
+                    gr.deleteRecursively()
+                }
+            }
             rootfs.sessionLogFile.writeText("")
             File(rootfs.runDir, "session-raw.log").writeText("")
-            val bootMode = if (boot.runAsRoot && !seamless) "os-managed" else "user=${boot.user}:${boot.uid}"
+            val useSystemdPid1 = requestedBootMode == "systemd" && !seamless && rootfs.hasSystemdInit()
+            val bootMode = when {
+                useSystemdPid1 -> "systemd-pid1"
+                boot.runAsRoot && !seamless -> "os-managed"
+                else -> "user=${boot.user}:${boot.uid}"
+            }
             appendLog("[service] Booting ${boot.name} (${width}x${height} @ ${refreshHz}Hz, $bootMode, disk=rw, seamless=$seamless)")
+            if (useSystemdPid1) {
+                rootfs.prepareSystemdRuntimeOverrides()
+            }
             rootfs.applyMinimalGuestPrep(if (boot.runAsRoot && !seamless) 0 else boot.uid, if (boot.runAsRoot && !seamless) "" else boot.home)
             syncAndroidDns(null)
             registerDnsNetworkCallback()
@@ -261,15 +278,23 @@ class DesktopService : Service() {
                 boot.initCmd
             }
 
-            val osManaged = boot.runAsRoot && !seamless
+            val osManaged = (boot.runAsRoot || useSystemdPid1) && !seamless
             val launchUid = if (osManaged) 0 else boot.uid
             val launchGid = if (osManaged) 0 else boot.gid
             val launchUser = if (osManaged) "root" else boot.user
 
-            val autoLogin = if (osManaged) rootfs.resolveAutoLoginConfig() else null
+            val autoLogin = if (osManaged && !useSystemdPid1) rootfs.resolveAutoLoginConfig() else null
             val greetdRuntimeConf = File(rootfs.runDir, "greetd-runtime.toml").apply { delete() }
             val bootAutoLoginScript = File(rootfs.runDir, "boot-autologin.sh").apply { delete() }
-            val effectiveGuestCmd = if (autoLogin != null && autoLogin.pamService == "gdm-autologin") {
+            val effectiveGuestCmd = if (useSystemdPid1) {
+                appendLog("[service] Experimental systemd PID 1 mode (container=droidlinux, multi-user.target)")
+                listOf(
+                    "/usr/lib/systemd/systemd",
+                    "--system",
+                    "--unit=multi-user.target",
+                    "--log-target=null",
+                )
+            } else if (autoLogin != null && autoLogin.pamService == "gdm-autologin") {
                 val esc = { s: String -> s.replace("\\", "\\\\").replace("\"", "\\\"") }
                 greetdRuntimeConf.writeText(
                     """
@@ -363,7 +388,11 @@ class DesktopService : Service() {
             if (shimBin.exists() && rootfs.isRootfsReady()) {
                 val cmd = buildList {
                     add(shimBin.absolutePath)
-                    if (boot.runAsRoot) add("--root")
+                    if (boot.runAsRoot || useSystemdPid1) add("--root")
+                    if (useSystemdPid1) {
+                        add("--pid1")
+                        add("--env"); add("container=droidlinux")
+                    }
                     if (!osManaged) {
                         add("--uid"); add(boot.uid.toString())
                         add("--gid"); add(boot.gid.toString())
@@ -392,9 +421,9 @@ class DesktopService : Service() {
             //    only if the guest OS brings up a system D-Bus socket.
             val logindBin = File(nativeDir, "liblogindshim.so")
             val gdmBin = File(nativeDir, "libgdmshim.so")
-            val guestHasGnome = osManaged &&
+            val guestHasGnome = osManaged && !useSystemdPid1 &&
                 (rootfs.guestPathExists("/usr/bin/gnome-shell") || rootfs.guestPathExists("/usr/sbin/gdm3"))
-            if (logindBin.exists() || (guestHasGnome && gdmBin.exists())) {
+            if (!useSystemdPid1 && (logindBin.exists() || (guestHasGnome && gdmBin.exists()))) {
                 Thread({
                     var attempts = 0
                     while (running && attempts < 200) {
@@ -680,5 +709,6 @@ class DesktopService : Service() {
         const val EXTRA_REFRESH_HZ = "refresh_hz"
         const val EXTRA_SEAMLESS = "seamless"
         const val EXTRA_APP_CMD = "app_cmd"
+        const val EXTRA_BOOT_MODE = "boot_mode"
     }
 }

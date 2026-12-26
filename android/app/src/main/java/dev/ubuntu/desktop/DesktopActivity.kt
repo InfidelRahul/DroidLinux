@@ -526,14 +526,49 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
     }
 
+    private fun currentBootMode(): String =
+        getSharedPreferences("droidlinux", Context.MODE_PRIVATE)
+            .getString("boot_mode", "hybrid") ?: "hybrid"
+
+    private fun showBootModePicker() {
+        val modes = arrayOf(
+            "Hybrid (Stable — greetd + logind-shim)" to "hybrid",
+            "systemd PID 1 (Experimental — multi-user.target)" to "systemd",
+        )
+        val cur = currentBootMode()
+        val checked = modes.indexOfFirst { it.second == cur }.coerceAtLeast(0)
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Boot Mode")
+            .setSingleChoiceItems(modes.map { it.first }.toTypedArray(), checked) { dlg, which ->
+                getSharedPreferences("droidlinux", Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("boot_mode", modes[which].second)
+                    .apply()
+                Toast.makeText(
+                    this,
+                    "Boot mode set to ${modes[which].second} (applies on next boot)",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                dlg.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun showSettingsDialog() {
         val seamlessLabel = if (seamlessMode) "Seamless App Mode: ON" else "Seamless App Mode: OFF"
         val (curW, curH) = currentOutputSize()
         val resLabel = "Display Resolution: ${curW}×${curH} (${resolutionLabelShort()})"
         val hzLabel = "Refresh Rate: ${refreshSummaryLabel()}"
+        val bootModeLabel = if (currentBootMode() == "systemd") {
+            "Boot Mode: systemd PID 1 (Experimental)"
+        } else {
+            "Boot Mode: Hybrid (Stable)"
+        }
         val items = mutableListOf(
             resLabel,
             hzLabel,
+            bootModeLabel,
             "Import Rootfs (.tar.xz / .tar.gz / .tar)",
             "Link ~/Android Folder",
             seamlessLabel,
@@ -551,6 +586,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 when (items[which]) {
                     resLabel -> showResolutionPicker()
                     hzLabel -> showRefreshPicker()
+                    bootModeLabel -> showBootModePicker()
                     "Import Rootfs (.tar.xz / .tar.gz / .tar)" -> pickRootfsTarball()
                     "Link ~/Android Folder" -> pickSafAndroidFolder()
                     seamlessLabel -> {
@@ -838,6 +874,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             putExtra(DesktopService.EXTRA_HEIGHT, outHeight)
             putExtra(DesktopService.EXTRA_REFRESH_HZ, refreshHz)
             putExtra(DesktopService.EXTRA_SEAMLESS, seamlessMode)
+            putExtra(DesktopService.EXTRA_BOOT_MODE, currentBootMode())
         }
         startForegroundService(intent)
         startRequestedAtMs = System.currentTimeMillis()

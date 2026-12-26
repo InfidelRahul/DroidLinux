@@ -305,6 +305,67 @@ class RootfsManager(private val context: Context) {
         )
     }
 
+    fun hasSystemdInit(): Boolean =
+        guestPathExists("/usr/lib/systemd/systemd") || guestPathExists("/lib/systemd/systemd")
+
+    /**
+     * Prepare runtime-only `systemd` container overrides inside `files/run/guest-run/systemd/`
+     * (never modifying the deployed rootfs tarball): volatile bounded journald and `/dev/null`
+     * masks for hardware-only or Android-managed units.
+     */
+    fun prepareSystemdRuntimeOverrides() {
+        val sdRoot = File(runDir, "guest-run/systemd")
+        val sysDir = File(sdRoot, "system").apply { mkdirs() }
+        val jConfDir = File(sdRoot, "journald.conf.d").apply { mkdirs() }
+        File(jConfDir, "droidlinux.conf").writeText(
+            """
+            [Journal]
+            Storage=volatile
+            RuntimeMaxUse=16M
+            ReadKMsg=no
+            ForwardToConsole=no
+            """.trimIndent() + "\n",
+        )
+        val maskedUnits = listOf(
+            "kdump-tools.service", "plymouth-read-write.service", "systemd-sysusers.service",
+            "netplan-configure.service", "systemd-tmpfiles-setup.service", "dracut-shutdown.service",
+            "systemd-journal-catalog-update.service", "systemd-update-done.service", "systemd-update-utmp.service",
+            "tpm-udev.path", "ModemManager.service", "NetworkManager.service", "NetworkManager-wait-online.service",
+            "wpa_supplicant.service", "cups.service", "cups-browsed.service", "cups.path", "cups.socket",
+            "avahi-daemon.service", "avahi-daemon.socket", "console-setup.service", "keyboard-setup.service",
+            "tmp.mount", "sys-kernel-debug.mount", "sys-kernel-tracing.mount", "sys-fs-fuse-connections.mount",
+            "dev-hugepages.mount", "dev-mqueue.mount", "sys-kernel-config.mount",
+            "secureboot-db.service", "e2scrub_reap.service", "unattended-upgrades.service",
+            "ubuntu-advantage.service", "ua-reboot-cmds.service", "sssd.service",
+            "systemd-oomd.service", "systemd-oomd.socket",
+            "systemd-udevd.service", "systemd-udevd-control.socket", "systemd-udevd-kernel.socket",
+            "systemd-udev-trigger.service", "systemd-udev-settle.service",
+            "systemd-tmpfiles-setup-dev.service", "systemd-tmpfiles-setup-dev-early.service",
+            "systemd-modules-load.service", "systemd-sysctl.service", "systemd-remount-fs.service",
+            "systemd-networkd.service", "systemd-resolved.service", "systemd-timesyncd.service",
+            "systemd-ask-password-console.path", "systemd-ask-password-wall.path",
+            "systemd-ask-password-console.service", "systemd-ask-password-wall.service",
+            "systemd-binfmt.service", "systemd-pstore.service", "systemd-random-seed.service",
+            "systemd-journal-flush.service", "systemd-hwdb-update.service", "systemd-firstboot.service",
+            "systemd-hostnamed.service", "systemd-timedated.service", "systemd-localed.service",
+            "systemd-user-sessions.service", "systemd-journald.service",
+            "openvpn.service", "cron.service", "anacron.service", "gdm.service", "gdm3.service",
+            "getty@.service", "serial-getty@.service", "console-getty.service",
+            "plymouth-start.service", "plymouth-quit.service", "plymouth-quit-wait.service",
+            "apport.service", "rsyslog.service", "ufw.service",
+            "modprobe@.service", "kmod-static-nodes.service", "ldconfig.service",
+            "polkit.service", "colord.service", "switcheroo-control.service", "power-profiles-daemon.service",
+            "udisks2.service", "upower.service", "thermald.service", "bluetooth.service",
+        )
+        for (unit in maskedUnits) {
+            val link = File(sysDir, unit)
+            runCatching {
+                link.delete()
+                Os.symlink("/dev/null", link.absolutePath)
+            }
+        }
+    }
+
     private fun userExistsInPasswd(targetUser: String): Boolean {
         val passwd = overlayFile("/etc/passwd") ?: return false
         return runCatching {
