@@ -98,6 +98,7 @@ struct Config {
     greetd_socket: String,
     peer_socket: String,
     peer_address: String,
+    run_dir: Option<String>,
     rootfs_dir: Option<String>,
     ready_file: Option<String>,
     auth_uid: u32,
@@ -443,6 +444,46 @@ fn resolve_session_cmd(rootfs: Option<&str>, selected: &str) -> Vec<String> {
     vec!["/bin/sh".into(), "-l".into()]
 }
 
+fn load_runtime_gpu_env(run_dir: Option<&str>) -> Vec<String> {
+    let Some(dir) = run_dir else {
+        return Vec::new();
+    };
+    let path = Path::new(dir).join("gpu/gpu.env");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && l.contains('='))
+        .map(String::from)
+        .collect()
+}
+
+fn maybe_wrap_session_cmd(run_dir: Option<&str>, mut cmd: Vec<String>) -> Vec<String> {
+    let Some(dir) = run_dir else {
+        return cmd;
+    };
+    let wrapper = Path::new(dir).join("gpu/droidlinux-session-rt");
+    if !wrapper.is_file() {
+        return cmd;
+    }
+    let Some(first) = cmd.first() else {
+        return cmd;
+    };
+    let is_legacy_script = matches!(
+        first.as_str(),
+        "/usr/local/bin/droidlinux-gnome-session"
+            | "/usr/local/bin/droidlinux-ubuntu-session"
+            | "/usr/local/bin/droidlinux-session"
+    );
+    if is_legacy_script {
+        let mut wrapped = vec!["/bin/bash".into(), "/run/android-bridge/gpu/droidlinux-session-rt".into()];
+        wrapped.extend(cmd.drain(1..));
+        return wrapped;
+    }
+    cmd
+}
+
 fn make_reply(serial: u32, reply_to: u32, dest: Option<&str>, sig: &str, body: Vec<u8>) -> DBusMessage {
     DBusMessage {
         msg_type: MSG_METHOD_RETURN,
@@ -677,12 +718,21 @@ fn handle_peer_connection(mut read_stream: UnixStream, shared: Arc<Shared>) {
                     }
                 };
                 if let Some((mut gs, selected)) = taken {
-                    let cmd = resolve_session_cmd(shared.cfg.rootfs_dir.as_deref(), &selected);
+                    let cmd = maybe_wrap_session_cmd(
+                        shared.cfg.run_dir.as_deref(),
+                        resolve_session_cmd(shared.cfg.rootfs_dir.as_deref(), &selected),
+                    );
+                    let gpu_env = load_runtime_gpu_env(shared.cfg.run_dir.as_deref());
                     let cmd_json: Vec<String> = cmd.iter().map(|c| json_escape(c)).collect();
-                    let req = format!("{{\"type\":\"start_session\",\"cmd\":[{}],\"env\":[]}}", cmd_json.join(","));
+                    let env_json: Vec<String> = gpu_env.iter().map(|e| json_escape(e)).collect();
+                    let req = format!(
+                        "{{\"type\":\"start_session\",\"cmd\":[{}],\"env\":[{}]}}",
+                        cmd_json.join(","),
+                        env_json.join(",")
+                    );
                     match greetd_rpc(&mut gs, &req) {
                         Ok(reply) => {
-                            eprintln!("gdm-shim: start_session cmd={cmd:?} reply={reply}");
+                            eprintln!("gdm-shim: start_session cmd={cmd:?} env_count={} reply={reply}", gpu_env.len());
                             if json_get_string(&reply, "type").as_deref() == Some("success") {
                                 if let Some(marker) = &shared.cfg.ready_file {
                                     let _ = fs::write(marker, "ok\n");
@@ -969,6 +1019,7 @@ fn parse_args() -> Result<Config, String> {
         greetd_socket,
         peer_socket,
         peer_address: GUEST_PEER_ADDR.into(),
+        run_dir: Some(run_dir),
         rootfs_dir,
         ready_file,
         auth_uid,
@@ -1033,5 +1084,41 @@ fn main() {
     if let Err(e) = run_bus_client(shared) {
         eprintln!("gdm-shim: bus client exited: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_gpu_env_and_wraps_legacy_session_script() {
+        let dir = std::env::temp_dir().join(format!("dl-gdm-test-{}", std::process::id()));
+        let gpu = dir.join("gpu");
+        fs::create_dir_all(&gpu).unwrap();
+        fs::write(
+            gpu.join("gpu.env"),
+            "# comment\nVK_DRIVER_FILES=/run/android-bridge/gpu/turnip_kgsl_icd.json\n\nGALLIUM_DRIVER=zink\nINVALID\n",
+        )
+        .unwrap();
+        fs::write(gpu.join("droidlinux-session-rt"), "#!/bin/bash\n").unwrap();
+
+        let dir_s = dir.to_str().unwrap();
+        assert_eq!(
+            load_runtime_gpu_env(Some(dir_s)),
+            vec![
+                "VK_DRIVER_FILES=/run/android-bridge/gpu/turnip_kgsl_icd.json",
+                "GALLIUM_DRIVER=zink",
+            ]
+        );
+        assert_eq!(
+            maybe_wrap_session_cmd(Some(dir_s), vec!["/usr/local/bin/droidlinux-ubuntu-session".into()]),
+            vec!["/bin/bash", "/run/android-bridge/gpu/droidlinux-session-rt"]
+        );
+        assert_eq!(
+            maybe_wrap_session_cmd(Some(dir_s), vec!["/usr/bin/gnome-session".into(), "--session=ubuntu".into()]),
+            vec!["/usr/bin/gnome-session", "--session=ubuntu"]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
