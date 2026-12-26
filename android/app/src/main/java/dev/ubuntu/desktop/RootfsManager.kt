@@ -281,6 +281,59 @@ class RootfsManager(private val context: Context) {
             }
     }
 
+    /**
+     * Restores missing `S_ISUID` (`04000`) and sticky (`01000`) bits stripped by earlier
+     * versions of `rootfs_extract.rs` (`& 0o0777`) so existing deployed rootfs images do
+     * not need to be re-imported for `sudo`, `su`, `pkexec`, and `/tmp`.
+     */
+    fun repairLegacySetuidModes(log: (String) -> Unit) {
+        val setuidBins = listOf(
+            "usr/bin/sudo.ws",
+            "usr/bin/sudo",
+            "usr/bin/su",
+            "usr/bin/pkexec",
+            "usr/bin/mount",
+            "usr/bin/umount",
+            "usr/bin/fusermount3",
+            "usr/bin/ntfs-3g",
+            "usr/lib/dbus-1.0/dbus-daemon-launch-helper",
+            "usr/lib/openssh/ssh-keysign",
+        )
+        var repaired = 0
+        var strippedWarned = false
+        for (rel in setuidBins) {
+            val f = File(rootfsDir, rel)
+            val st = runCatching { Os.lstat(f.absolutePath) }.getOrNull() ?: continue
+            if (!OsConstants.S_ISREG(st.st_mode)) continue
+            val mode = st.st_mode and 0xfff
+            if ((mode and 0x800) != 0) continue
+            runCatching {
+                Os.chmod(f.absolutePath, mode or 0x800)
+                val after = Os.stat(f.absolutePath)
+                if ((after.st_mode and 0x800) != 0) {
+                    repaired++
+                } else if (!strippedWarned) {
+                    strippedWarned = true
+                    log("[service] WARN: filesystem cleared setuid bit on /$rel")
+                }
+            }
+        }
+        for (rel in listOf("tmp", "var/tmp")) {
+            val d = File(rootfsDir, rel)
+            val st = runCatching { Os.lstat(d.absolutePath) }.getOrNull() ?: continue
+            if (!OsConstants.S_ISDIR(st.st_mode)) continue
+            val mode = st.st_mode and 0xfff
+            if ((mode and 0x200) != 0) continue
+            runCatching {
+                Os.chmod(d.absolutePath, mode or 0x200)
+                repaired++
+            }
+        }
+        if (repaired > 0) {
+            log("[service] Restored special permission bits (setuid/sticky) on $repaired existing rootfs entries")
+        }
+    }
+
     fun readSessionLogTail(maxLines: Int = 14): String {
         if (!sessionLogFile.exists()) return ""
         return runCatching {

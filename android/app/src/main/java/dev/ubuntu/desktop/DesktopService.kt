@@ -401,6 +401,7 @@ class DesktopService : Service() {
             }
 
             if (shimBin.exists() && rootfs.isRootfsReady()) {
+                rootfs.repairLegacySetuidModes(::appendLog)
                 val cmd = buildList {
                     add(shimBin.absolutePath)
                     if (boot.runAsRoot || useSystemdPid1) add("--root")

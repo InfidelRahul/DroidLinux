@@ -165,6 +165,11 @@ class InputHandler {
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 mainHandler.removeCallbacks(longPressRunnable)
+                if (event.pointerCount >= 3) {
+                    // Yield 3+-finger gestures (e.g. OEM swipe-down screenshot) to Android.
+                    resetActiveState()
+                    return false
+                }
                 if (event.pointerCount >= 2) {
                     // Cancel pending tap/active drag cleanly so 2-finger scroll never mis-clicks.
                     pendingLeftDown = false
@@ -315,6 +320,10 @@ class InputHandler {
                 }
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
+                if (event.pointerCount >= 3) {
+                    resetActiveState()
+                    return false
+                }
                 if (event.pointerCount >= 2) {
                     if (dragging) {
                         NativeBridge.nativePointerButton(BTN_LEFT, false)
@@ -507,6 +516,7 @@ class InputHandler {
         KeyEvent.KEYCODE_PAGE_DOWN -> 109
         KeyEvent.KEYCODE_INSERT -> 110
         KeyEvent.KEYCODE_FORWARD_DEL -> 111
+        KeyEvent.KEYCODE_SYSRQ -> 99
         KeyEvent.KEYCODE_META_LEFT -> 125
         else -> 0
     }
