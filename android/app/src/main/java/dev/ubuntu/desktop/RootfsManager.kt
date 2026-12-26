@@ -2,8 +2,10 @@ package dev.ubuntu.desktop
 
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.system.Os
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -81,6 +83,95 @@ class RootfsManager(private val context: Context) {
 
     fun savedAndroidFolderPath(): String {
         return File(baseDir, "shared-android").apply { mkdirs() }.absolutePath
+    }
+
+    /** Resolves the primary guest user's home directory on disk (e.g. `lower/home/ubuntu`). */
+    fun guestHomeDir(): File {
+        val u = detectDefaultUser()
+        val rel = u.home.removePrefix("/").ifBlank { "root" }
+        return File(rootfsDir, rel).apply { mkdirs() }
+    }
+
+    /** Resolves the guest display path for a host file inside `rootfsDir` or `shared-android`. */
+    fun toGuestPath(file: File): String {
+        val shared = File(savedAndroidFolderPath())
+        val home = guestHomeDir()
+        return when {
+            file.canonicalPath.startsWith(shared.canonicalPath) ->
+                "~/Android" + file.canonicalPath.removePrefix(shared.canonicalPath)
+            file.canonicalPath.startsWith(home.canonicalPath) ->
+                "~" + file.canonicalPath.removePrefix(home.canonicalPath)
+            file.canonicalPath.startsWith(rootfsDir.canonicalPath) ->
+                file.canonicalPath.removePrefix(rootfsDir.canonicalPath).ifBlank { "/" }
+            else -> file.name
+        }
+    }
+
+    /**
+     * Imports a user-selected Android document into `<guest_home>/Downloads/`,
+     * sanitizing the filename and avoiding accidental overwrites.
+     */
+    fun importFileFromUri(uri: Uri): Result<String> = runCatching {
+        val rawName = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+            ?: uri.lastPathSegment?.substringAfterLast('/')
+            ?: "imported-${System.currentTimeMillis()}"
+        val safeName = rawName
+            .replace('/', '_')
+            .replace('\\', '_')
+            .replace("\u0000", "")
+            .trim()
+            .trimStart('.')
+            .ifBlank { "imported-${System.currentTimeMillis()}" }
+        val downloadsDir = File(guestHomeDir(), "Downloads").apply { mkdirs() }
+        var dest = File(downloadsDir, safeName)
+        if (dest.exists()) {
+            val dot = safeName.lastIndexOf('.')
+            val base = if (dot > 0) safeName.substring(0, dot) else safeName
+            val ext = if (dot > 0) safeName.substring(dot) else ""
+            var n = 1
+            while (dest.exists() && n < 1000) {
+                dest = File(downloadsDir, "$base ($n)$ext")
+                n++
+            }
+        }
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(dest).use { output ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    output.write(buf, 0, read)
+                }
+            }
+        } ?: error("Cannot read selected file")
+        runCatching { Os.chmod(dest.absolutePath, 0x1a4) } // 0644
+        toGuestPath(dest)
+    }
+
+    /** Streams a guest file inside `rootfsDir` or `shared-android` to an Android SAF destination URI. */
+    fun exportFileToUri(guestFile: File, destUri: Uri): Result<Long> = runCatching {
+        val canon = guestFile.canonicalPath
+        val allowedRoots = listOf(rootfsDir.canonicalPath, File(savedAndroidFolderPath()).canonicalPath)
+        require(allowedRoots.any { canon == it || canon.startsWith("$it/") }) {
+            "Refusing to export path outside guest storage"
+        }
+        require(guestFile.isFile && guestFile.canRead()) { "File is not readable" }
+        var total = 0L
+        FileInputStream(guestFile).use { input ->
+            context.contentResolver.openOutputStream(destUri)?.use { output ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    output.write(buf, 0, read)
+                    total += read
+                }
+            } ?: error("Cannot open export destination")
+        }
+        total
     }
 
     fun clearRootfs(): Boolean {

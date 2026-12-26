@@ -80,8 +80,18 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private var backCallback: Any? = null
     private var lastBaseW = 0
     private var lastBaseH = 0
+    private var pendingExportFile: File? = null
+    private var lastPushedClip = ""
+    private var lastPulledClip = ""
     private val displayPrefs by lazy { getSharedPreferences("droidlinux", MODE_PRIVATE) }
     private val relaxRefreshRunnable = Runnable { applySurfaceFrameRate(boost = false) }
+    private val clipboardPollRunnable = object : Runnable {
+        override fun run() {
+            if (!sessionActive) return
+            pullGuestClipboardToAndroid(showToast = false)
+            handler.postDelayed(this, 700L)
+        }
+    }
 
     private val bootPollRunnable = object : Runnable {
         override fun run() {
@@ -226,6 +236,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         if (importing) return
         if (DesktopService.isRunning) {
             restoreActiveSessionUi()
+            pushAndroidClipboardToGuest(showToast = false)
         } else if (sessionActive && System.currentTimeMillis() - startRequestedAtMs > 2500L) {
             restoreStartupUi()
         } else if (!sessionActive) {
@@ -235,12 +246,14 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
 
     override fun onPause() {
         DesktopService.onStateChanged = null
+        handler.removeCallbacks(clipboardPollRunnable)
         super.onPause()
     }
 
     override fun onDestroy() {
         updateBackHandler(false)
         handler.removeCallbacks(bootPollRunnable)
+        handler.removeCallbacks(clipboardPollRunnable)
         displayManager.unregisterDisplayListener(this)
         presentation?.dismiss()
         presentation = null
@@ -262,6 +275,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && sessionActive) {
             setImmersiveFullscreen(true)
+            pushAndroidClipboardToGuest(showToast = false)
         }
     }
 
@@ -575,8 +589,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             resLabel,
             hzLabel,
             bootModeLabel,
+            "Files & Clipboard",
             "Import Rootfs (.tar.xz / .tar.gz / .tar)",
-            "Link ~/Android Folder",
             seamlessLabel,
             "Clear Rootfs (Re-import Needed)",
             "Battery Optimization",
@@ -593,8 +607,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                     resLabel -> showResolutionPicker()
                     hzLabel -> showRefreshPicker()
                     bootModeLabel -> showBootModePicker()
+                    "Files & Clipboard" -> showFilesAndClipboardDialog()
                     "Import Rootfs (.tar.xz / .tar.gz / .tar)" -> pickRootfsTarball()
-                    "Link ~/Android Folder" -> pickSafAndroidFolder()
                     seamlessLabel -> {
                         seamlessMode = !seamlessMode
                         refreshStartupState()
@@ -857,10 +871,13 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             handler.removeCallbacks(bootPollRunnable)
             handler.postDelayed(bootPollRunnable, 300L)
         }
+        handler.removeCallbacks(clipboardPollRunnable)
+        handler.postDelayed(clipboardPollRunnable, 700L)
     }
 
     private fun restoreStartupUi() {
         handler.removeCallbacks(bootPollRunnable)
+        handler.removeCallbacks(clipboardPollRunnable)
         sessionActive = false
         updateBackHandler(false)
         setImmersiveFullscreen(false)
@@ -899,6 +916,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
         handler.removeCallbacks(bootPollRunnable)
         handler.postDelayed(bootPollRunnable, 300L)
+        handler.removeCallbacks(clipboardPollRunnable)
+        handler.postDelayed(clipboardPollRunnable, 700L)
     }
 
     private fun shutdownDesktopSession() {
@@ -946,20 +965,217 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         startActivityForResult(intent, REQ_PICK_SAF)
     }
 
+    private fun showFilesAndClipboardDialog() {
+        val items = arrayOf(
+            "Import File to Linux (~/Downloads)",
+            "Export File from Linux",
+            "Push Android Clipboard → Linux",
+            "Pull Linux Clipboard → Android",
+            "Link ~/Android Folder (SAF)",
+        )
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Files & Clipboard")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> pickImportFiles()
+                    1 -> {
+                        if (!rootfs.isRootfsReady()) {
+                            Toast.makeText(this, "Import a rootfs first", Toast.LENGTH_SHORT).show()
+                        } else {
+                            showExportFileBrowser(rootfs.guestHomeDir())
+                        }
+                    }
+                    2 -> pushAndroidClipboardToGuest(showToast = true)
+                    3 -> pullGuestClipboardToAndroid(showToast = true)
+                    4 -> pickSafAndroidFolder()
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun pickImportFiles() {
+        if (!rootfs.isRootfsReady()) {
+            Toast.makeText(this, "Import a rootfs first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, REQ_IMPORT_FILE)
+    }
+
+    private fun showExportFileBrowser(startDir: File) {
+        val homeDir = rootfs.guestHomeDir()
+        val sharedDir = File(rootfs.savedAndroidFolderPath())
+        val shortcuts = listOf(
+            "Home" to homeDir,
+            "Downloads" to File(homeDir, "Downloads"),
+            "Documents" to File(homeDir, "Documents"),
+            "Android" to sharedDir,
+            "/tmp" to File(rootfs.rootfsDir, "tmp"),
+        )
+        var currentDir = if (startDir.isDirectory) startDir else homeDir
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 16, 24, 8)
+        }
+        val pathText = TextView(this).apply {
+            textSize = 11.5f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextColor(0xFF8B949E.toInt())
+            setPadding(4, 0, 4, 8)
+        }
+        val chipsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val chipsScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(chipsRow)
+        }
+        val listLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val listScroll = ScrollView(this).apply { addView(listLayout) }
+        lateinit var dialog: AlertDialog
+
+        fun renderDir(dir: File) {
+            currentDir = dir.apply { mkdirs() }
+            pathText.text = rootfs.toGuestPath(currentDir)
+            listLayout.removeAllViews()
+            val entries = mutableListOf<Pair<String, () -> Unit>>()
+            val parent = currentDir.parentFile
+            val rootCanon = rootfs.rootfsDir.canonicalPath
+            if (parent != null && parent.canonicalPath.startsWith(rootCanon)) {
+                entries.add("..  (Parent folder)" to { renderDir(parent) })
+            }
+            val children = currentDir.listFiles().orEmpty()
+                .sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+            for (child in children) {
+                val label = if (child.isDirectory) "📁 ${child.name}/" else "📄 ${child.name}  (${child.length() / 1024} KB)"
+                entries.add(label to {
+                    if (child.isDirectory) {
+                        renderDir(child)
+                    } else {
+                        pendingExportFile = child
+                        val ext = child.extension.lowercase()
+                        val mime = android.webkit.MimeTypeMap.getSingleton()
+                            .getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = mime
+                            putExtra(Intent.EXTRA_TITLE, child.name)
+                        }
+                        dialog.dismiss()
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(intent, REQ_EXPORT_FILE)
+                    }
+                })
+            }
+            if (entries.isEmpty()) {
+                listLayout.addView(TextView(this).apply {
+                    text = "(Empty directory)"
+                    setTextColor(0xFF8B949E.toInt())
+                    setPadding(12, 24, 12, 24)
+                })
+            } else {
+                for ((label, action) in entries) {
+                    listLayout.addView(TextView(this).apply {
+                        text = label
+                        textSize = 14f
+                        setTextColor(0xFFE6EDF3.toInt())
+                        setPadding(16, 20, 16, 20)
+                        setOnClickListener { action() }
+                    })
+                }
+            }
+        }
+
+        shortcuts.forEach { (label, dir) ->
+            chipsRow.addView(TextView(this).apply {
+                text = label
+                textSize = 12f
+                setPadding(22, 12, 22, 12)
+                setBackgroundColor(0xFF21262D.toInt())
+                setTextColor(0xFFC9D1D9.toInt())
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { rightMargin = 8 }
+                setOnClickListener { renderDir(dir) }
+            })
+        }
+        root.addView(pathText)
+        root.addView(chipsScroll)
+        root.addView(
+            listScroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.45).toInt(),
+            ),
+        )
+        dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Export File from Linux")
+            .setView(root)
+            .setNegativeButton("Cancel", null)
+            .create()
+        renderDir(currentDir)
+        dialog.show()
+    }
+
     @Deprecated("Using framework Activity result callback to keep zero AndroidX dependencies")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (resultCode != RESULT_OK || data?.data == null) return
-        val uri: Uri = data.data!!
+        if (resultCode != RESULT_OK || data == null) return
         when (requestCode) {
-            REQ_IMPORT_TARBALL -> startTarballImport(uri)
-            REQ_PICK_SAF -> {
+            REQ_IMPORT_TARBALL -> data.data?.let { startTarballImport(it) }
+            REQ_PICK_SAF -> data.data?.let { uri ->
                 contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                 )
                 rootfs.saveAndroidFolderUri(uri)
                 Toast.makeText(this, "Linked ~/Android folder", Toast.LENGTH_SHORT).show()
+            }
+            REQ_IMPORT_FILE -> {
+                val uris = mutableListOf<Uri>()
+                data.clipData?.let { cd ->
+                    for (i in 0 until cd.itemCount) {
+                        cd.getItemAt(i).uri?.let { uris.add(it) }
+                    }
+                } ?: data.data?.let { uris.add(it) }
+                if (uris.isEmpty()) return
+                io.execute {
+                    val imported = mutableListOf<String>()
+                    var failed = 0
+                    for (u in uris) {
+                        rootfs.importFileFromUri(u)
+                            .onSuccess { imported.add(it) }
+                            .onFailure { failed++ }
+                    }
+                    runOnUiThread {
+                        val msg = when {
+                            imported.size == 1 && failed == 0 -> "Imported to ${imported[0]}"
+                            imported.isNotEmpty() -> "Imported ${imported.size} file(s) to ~/Downloads" + if (failed > 0) " ($failed failed)" else ""
+                            else -> "Import failed"
+                        }
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            REQ_EXPORT_FILE -> {
+                val uri = data.data ?: return
+                val src = pendingExportFile ?: return
+                pendingExportFile = null
+                io.execute {
+                    val res = rootfs.exportFileToUri(src, uri)
+                    runOnUiThread {
+                        val msg = res.fold(
+                            onSuccess = { bytes -> "Exported ${src.name} (${bytes / 1024} KB)" },
+                            onFailure = { e -> "Export failed: ${e.message}" },
+                        )
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    }
+                }
             }
         }
     }
@@ -1242,19 +1458,46 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
     }
 
+    private fun pushAndroidClipboardToGuest(showToast: Boolean) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val text = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+        if (text.isEmpty()) {
+            if (showToast) Toast.makeText(this, "Android clipboard is empty", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (text == lastPulledClip && !showToast) return
+        if (text != lastPushedClip || showToast) {
+            lastPushedClip = text
+            runCatching { NativeBridge.nativeSetClipboard(text) }
+            if (showToast) Toast.makeText(this, "Clipboard sent to Linux", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun pullGuestClipboardToAndroid(showToast: Boolean) {
+        val text = runCatching { NativeBridge.nativeTakeGuestClipboard() }.getOrDefault("")
+        if (text.isEmpty()) {
+            if (showToast) Toast.makeText(this, "No new Linux clipboard text", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (text == lastPushedClip && !showToast) return
+        lastPulledClip = text
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("DroidLinux", text))
+        if (showToast) Toast.makeText(this, "Copied Linux clipboard to Android", Toast.LENGTH_SHORT).show()
+    }
+
     private fun syncClipboardToGuest() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.addPrimaryClipChangedListener {
-            val text = cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-            if (text.isNotEmpty()) {
-                runCatching { NativeBridge.nativeSetClipboard(text) }
-            }
+            pushAndroidClipboardToGuest(showToast = false)
         }
     }
 
     companion object {
         private const val REQ_IMPORT_TARBALL = 2001
         private const val REQ_PICK_SAF = 2002
+        private const val REQ_IMPORT_FILE = 2003
+        private const val REQ_EXPORT_FILE = 2004
         private const val KEY_RES_PCT = "resolution_pct"
         private const val KEY_OUT_W = "output_w"
         private const val KEY_OUT_H = "output_h"
