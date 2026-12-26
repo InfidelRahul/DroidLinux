@@ -1234,8 +1234,8 @@ fn handle_client(
                         *attached_buffer = buf_id;
                     }
                 }
-                (ObjectKind::Surface { .. }, 2 | 4 | 5 | 9 | 10) => {
-                    // damage, set_opaque_region, set_input_region, damage_buffer, offset
+                (ObjectKind::Surface { .. }, 2 | 4 | 5 | 8 | 9 | 10) => {
+                    // damage, set_opaque_region, set_input_region, set_buffer_scale, damage_buffer, offset
                 }
                 (ObjectKind::Surface { .. }, 3) => {
                     // frame(callback): pace to active display refresh with monotonic ms timestamps.
