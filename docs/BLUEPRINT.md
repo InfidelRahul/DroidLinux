@@ -192,10 +192,18 @@ Optional INI keys: `NAME`, `INIT`, `USER`, `UID`, `GID`, `HOME`, `SHELL`, `ROOT`
 
 ---
 
-## 7. Known Gaps & Open Items (Honest Baseline)
+## 7. Current Status & Open Items (Honest Baseline)
 
+### Completed & Verified on `aarch64-linux-android` (Termux)
+- **Phase 0 (`DL/`):** `gdm-shim`, `--pid1`, `gdm3`, dead `greetd` helpers, and Ubuntu scripts removed; `logind-shim` static `LockedHint` fixed; `preload-fastpath` rootfs component-boundary bug fixed with dynamic `DROIDLINUX_UID` + unit tests; `handler.rs` repeated `/proc/self/fd/` `readlinkat` consolidated into `fmt_proc_self_fd` / `readlink_proc_fd`.
+- **Phase 1–2 (`dl-desktop/` + `DL/android-jni`):** Smithay `0.7.1` locked (links with static PIC `libxkbcommon.a`, `NEEDED` only `libdl.so`/`libc.so`, `0x4000` `LOAD` alignment); `dl-compositor` wired behind optional `android-jni/dl-compositor` feature with `Choreographer` VSync and native `wl_touch` routing; standalone non-feature `DL/` build remains green.
+- **Phase 3 (`dl-session` + Debian Turnip KGSL):** pure-Rust `dl-session` daemon passes unit + live `0600` Unix-socket integration tests; `build-dl-session-linux.sh` targets full `glibc` (`aarch64-unknown-linux-gnu`); `DesktopService.kt` prefers `/run/android-bridge/dl/dl-session` with explicit Wayland/XDG/D-Bus env vars; Turnip KGSL switched to `debian_trixie_arm64` (verified SHA-256, `0x10000` `LOAD`, zero `libdisplay-info` dependency).
+- **Phase 4–5 (`dl-ui`, `dl-shell`, 4 real Wayland apps):** `dl-shell` state machine, declarative `SceneBuilder`, `dl-ipc` `SessionClient`, `dl-ui` SDF rounded-rect/bitmap-font canvas + `MemoryRenderBuffer` compositor layers, and live `SessionClient` + UTC clock sync in `dl_host.rs` implemented and verified; `dl-files`, `dl-terminal` (live PTY test), `dl-settings` (atomic versioned config), and `dl-monitor` (`/proc` parser) built and tested with 0 clippy warnings.
+- **Phase 6 prep (`dl-platform-linux` + packaging):** non-privileged Linux host probe/capability mapping and `packaging/linux/` `.desktop` manifests added; legacy `DL/.cargo/config.toml` and `tests/run_host_probe.sh` switched to full `aarch64-unknown-linux-gnu`.
+
+### Pending CI / Physical-Device Validation (Not Yet Run Here)
 - **Hard unrooted Android ceiling (unchanged):** no real kernel namespaces (Docker/Podman), `cgroup v2`, `udev`, kernel modules, real multi-user kernel isolation, or `/dev/dri/renderD128`.
-- **Android Gradle build in Termux:** `./gradlew` is not present in `android/` and `gradle` is not on `PATH`; restore/document Gradle invocation so Kotlin compilation and APK signing run reproducibly.
-- **Turnip KGSL on Debian:** verify `assets/gpu/libvulkan_freedreno_kgsl.so` (`ubuntu-resolute` stamp) and `hasTurnipKgslGuestDeps()` (`libdisplay-info.so.3`, etc.) against Debian `arm64`'s `glibc` during Phase 3.
-- **Legacy `handler.rs` decomposition:** `crates/shim-core/src/handler.rs` (~2.8k LOC) still repeats `readlinkat("/proc/self/fd/...")` in 6 spots; extract a small helper when next modifying it and add targeted regression tests for `execve` sibling-thread exit, `AF_UNIX` `sendmsg`/`sendto` rewrite, `mknodat` FIFO, `statx` `makedev`, and `FD_CLOEXEC`.
+- **Android Gradle build in Termux:** `./gradlew` is not present in `android/` and `gradle` is not on `PATH`; Kotlin compilation, APK signing, and on-device live EGL rendering / touch / rotation testing must run where Gradle and a device are available.
+- **Full `glibc` `dl-session` & `preload-fastpath` builds:** require a Linux/CI host with `rust-std` for `aarch64-unknown-linux-gnu`.
+- **Turnip/Zink runtime & zero-copy `dmabuf`:** `zwp_linux_dmabuf_v1` + `AHardwareBuffer` / `ASurfaceTransaction`, guest PipeWire/`AAudio` & `VA-API`/`AMediaCodec` plugins, Mali Path B Vulkan proxy, live Debian Trixie rootfs boot, Linux `DRM/KMS` + `libinput` + rootless `XWayland` runtime, and 2nd non-Debian `arm64` distro test remain to be executed on target hosts with measured benchmarks.
 - **`nativeResetOverlay` naming:** still named for OverlayFS though used to wipe Direct RW `rootfsDir`; keep ABI name until a coordinated `NativeBridge` cleanup.
