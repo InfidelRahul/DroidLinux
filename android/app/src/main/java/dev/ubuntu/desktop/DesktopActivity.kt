@@ -81,6 +81,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private var lastBaseW = 0
     private var lastBaseH = 0
     private var pendingExportFile: File? = null
+    private var syncedHostSessionSeq = 0L
     private var lastPushedClip = ""
     private var lastPulledClip = ""
     private val displayPrefs by lazy { getSharedPreferences("droidlinux", MODE_PRIVATE) }
@@ -88,6 +89,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private val clipboardPollRunnable = object : Runnable {
         override fun run() {
             if (!sessionActive) return
+            ensureClipboardSessionSynced()
             pullGuestClipboardToAndroid(showToast = false)
             handler.postDelayed(this, 700L)
         }
@@ -236,6 +238,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         if (importing) return
         if (DesktopService.isRunning) {
             restoreActiveSessionUi()
+            ensureClipboardSessionSynced()
             pushAndroidClipboardToGuest(showToast = false)
         } else if (sessionActive && System.currentTimeMillis() - startRequestedAtMs > 2500L) {
             restoreStartupUi()
@@ -275,6 +278,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && sessionActive) {
             setImmersiveFullscreen(true)
+            ensureClipboardSessionSynced()
             pushAndroidClipboardToGuest(showToast = false)
         }
     }
@@ -872,12 +876,15 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             handler.postDelayed(bootPollRunnable, 300L)
         }
         handler.removeCallbacks(clipboardPollRunnable)
+        ensureClipboardSessionSynced()
         handler.postDelayed(clipboardPollRunnable, 700L)
     }
 
     private fun restoreStartupUi() {
         handler.removeCallbacks(bootPollRunnable)
         handler.removeCallbacks(clipboardPollRunnable)
+        lastPushedClip = ""
+        lastPulledClip = ""
         sessionActive = false
         updateBackHandler(false)
         setImmersiveFullscreen(false)
@@ -916,6 +923,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
         handler.removeCallbacks(bootPollRunnable)
         handler.postDelayed(bootPollRunnable, 300L)
+        lastPushedClip = ""
+        lastPulledClip = ""
         handler.removeCallbacks(clipboardPollRunnable)
         handler.postDelayed(clipboardPollRunnable, 700L)
     }
@@ -982,7 +991,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                         if (!rootfs.isRootfsReady()) {
                             Toast.makeText(this, "Import a rootfs first", Toast.LENGTH_SHORT).show()
                         } else {
-                            showExportFileBrowser(rootfs.guestHomeDir())
+                            runCatching { rootfs.guestHomeDir() }
+                                .onSuccess { showExportFileBrowser(it) }
+                                .onFailure { e -> Toast.makeText(this, "Unsafe guest home: ${e.message}", Toast.LENGTH_LONG).show() }
                         }
                     }
                     2 -> pushAndroidClipboardToGuest(showToast = true)
@@ -1018,7 +1029,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             "Android" to sharedDir,
             "/tmp" to File(rootfs.rootfsDir, "tmp"),
         )
-        var currentDir = if (startDir.isDirectory) startDir else homeDir
+        var currentDir = if (startDir.isDirectory && rootfs.isAllowedExportPath(startDir)) startDir else homeDir
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(24, 16, 24, 8)
@@ -1039,16 +1050,23 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         lateinit var dialog: AlertDialog
 
         fun renderDir(dir: File) {
-            currentDir = dir.apply { mkdirs() }
+            if (runCatching { android.system.Os.lstat(dir.absolutePath) }.isFailure) {
+                dir.mkdirs()
+            }
+            if (!rootfs.isAllowedExportPath(dir)) {
+                Toast.makeText(this, "Blocked path outside guest storage", Toast.LENGTH_SHORT).show()
+                return
+            }
+            currentDir = dir
             pathText.text = rootfs.toGuestPath(currentDir)
             listLayout.removeAllViews()
             val entries = mutableListOf<Pair<String, () -> Unit>>()
             val parent = currentDir.parentFile
-            val rootCanon = rootfs.rootfsDir.canonicalPath
-            if (parent != null && parent.canonicalPath.startsWith(rootCanon)) {
+            if (parent != null && rootfs.isAllowedExportPath(parent)) {
                 entries.add("..  (Parent folder)" to { renderDir(parent) })
             }
             val children = currentDir.listFiles().orEmpty()
+                .filter { rootfs.isAllowedExportPath(it) }
                 .sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
             for (child in children) {
                 val label = if (child.isDirectory) "📁 ${child.name}/" else "📄 ${child.name}  (${child.length() / 1024} KB)"
@@ -1455,6 +1473,17 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 insets.systemWindowInsetRight,
                 insets.systemWindowInsetBottom,
             )
+        }
+    }
+
+    /** Reset deduplication caches and re-seed the guest whenever a new native compositor starts. */
+    private fun ensureClipboardSessionSynced() {
+        val seq = DesktopService.hostSessionSeq
+        if (seq != 0L && seq != syncedHostSessionSeq) {
+            syncedHostSessionSeq = seq
+            lastPushedClip = ""
+            lastPulledClip = ""
+            pushAndroidClipboardToGuest(showToast = false)
         }
     }
 

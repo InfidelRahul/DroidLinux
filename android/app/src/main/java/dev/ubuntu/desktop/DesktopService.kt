@@ -275,6 +275,7 @@ class DesktopService : Service() {
                 activeSeamless = false
                 return@execute
             }
+            hostSessionSeq++
             appendLog("[service] Wayland compositor listening at $runDir/wayland-0")
 
             // 2. Launch gpu-host proxy if staged
@@ -725,6 +726,10 @@ class DesktopService : Service() {
 
         @Volatile
         var lastExitCode: Int? = null
+            private set
+
+        @Volatile
+        var hostSessionSeq: Long = 0L
             private set
 
         @Volatile

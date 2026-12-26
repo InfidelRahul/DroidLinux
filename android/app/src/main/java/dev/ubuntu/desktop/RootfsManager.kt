@@ -3,7 +3,9 @@ package dev.ubuntu.desktop
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.system.ErrnoException
 import android.system.Os
+import android.system.OsConstants
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -85,31 +87,99 @@ class RootfsManager(private val context: Context) {
         return File(baseDir, "shared-android").apply { mkdirs() }.absolutePath
     }
 
-    /** Resolves the primary guest user's home directory on disk (e.g. `lower/home/ubuntu`). */
-    fun guestHomeDir(): File {
-        val u = detectDefaultUser()
-        val rel = u.home.removePrefix("/").ifBlank { "root" }
-        return File(rootfsDir, rel).apply { mkdirs() }
+    /** Returns true iff [childCanon] equals [rootCanon] or sits beneath `[rootCanon]/`. */
+    fun isWithinCanonicalRoot(childCanon: String, rootCanon: String): Boolean {
+        val normRoot = rootCanon.trimEnd('/')
+        if (normRoot.isEmpty()) return false
+        return childCanon == normRoot || childCanon.startsWith("$normRoot/")
     }
 
-    /** Resolves the guest display path for a host file inside `rootfsDir` or `shared-android`. */
-    fun toGuestPath(file: File): String {
-        val shared = File(savedAndroidFolderPath())
-        val home = guestHomeDir()
-        return when {
-            file.canonicalPath.startsWith(shared.canonicalPath) ->
-                "~/Android" + file.canonicalPath.removePrefix(shared.canonicalPath)
-            file.canonicalPath.startsWith(home.canonicalPath) ->
-                "~" + file.canonicalPath.removePrefix(home.canonicalPath)
-            file.canonicalPath.startsWith(rootfsDir.canonicalPath) ->
-                file.canonicalPath.removePrefix(rootfsDir.canonicalPath).ifBlank { "/" }
-            else -> file.name
-        }
-    }
+    /** Returns true iff [file] resolves inside `rootfsDir` or `shared-android` without escaping via symlinks. */
+    fun isAllowedExportPath(file: File): Boolean = runCatching {
+        val rootCanon = rootfsDir.canonicalPath
+        val sharedCanon = File(savedAndroidFolderPath()).canonicalPath
+        val st = Os.lstat(file.absolutePath)
+        if (OsConstants.S_ISLNK(st.st_mode)) return@runCatching false
+        val canon = file.canonicalPath
+        isWithinCanonicalRoot(canon, rootCanon) || isWithinCanonicalRoot(canon, sharedCanon)
+    }.getOrDefault(false)
 
     /**
-     * Imports a user-selected Android document into `<guest_home>/Downloads/`,
-     * sanitizing the filename and avoiding accidental overwrites.
+     * Validates a guest-relative path component chain beneath [rootDir], rejecting `..`,
+     * NUL bytes, symlink segments, and any canonical escape outside [rootDir].
+     */
+    private fun resolveSafeContainedDir(
+        rootDir: File,
+        guestRelPath: String,
+        createMissing: Boolean,
+    ): File {
+        require(!guestRelPath.contains('\u0000')) { "Invalid NUL byte in guest path" }
+        val rootCanon = rootDir.canonicalPath
+        val parts = guestRelPath.split('/').filter { it.isNotEmpty() }
+        var cur = rootDir
+        for (part in parts) {
+            if (part == "." ) continue
+            if (part == "..") {
+                throw SecurityException("Path traversal rejected in guest path: $guestRelPath")
+            }
+            cur = File(cur, part)
+            val exists = runCatching { Os.lstat(cur.absolutePath) }.getOrNull()
+            if (exists != null) {
+                if (OsConstants.S_ISLNK(exists.st_mode)) {
+                    throw SecurityException("Symlink component rejected in guest path: $part")
+                }
+                if (!OsConstants.S_ISDIR(exists.st_mode)) {
+                    throw SecurityException("Non-directory component in guest path: $part")
+                }
+            } else if (createMissing) {
+                if (!cur.mkdir() && !cur.isDirectory) {
+                    throw IllegalStateException("Failed to create directory: ${cur.name}")
+                }
+                val created = Os.lstat(cur.absolutePath)
+                if (OsConstants.S_ISLNK(created.st_mode) || !OsConstants.S_ISDIR(created.st_mode)) {
+                    throw SecurityException("Created path is not a regular directory: $part")
+                }
+            }
+            if (!isWithinCanonicalRoot(cur.canonicalPath, rootCanon)) {
+                throw SecurityException("Guest path escaped rootfs boundary: $guestRelPath")
+            }
+        }
+        return cur
+    }
+
+    /** Resolves and strictly validates the primary guest user's home directory on disk. */
+    fun guestHomeDir(createMissing: Boolean = true): File {
+        val u = detectDefaultUser()
+        val rawHome = u.home.trim()
+        if (!rawHome.startsWith("/")) {
+            throw SecurityException("Guest home path must be absolute: $rawHome")
+        }
+        val rel = rawHome.removePrefix("/").ifBlank { "root" }
+        return resolveSafeContainedDir(rootfsDir, rel, createMissing)
+    }
+
+    /** Resolves the guest display path for a host file strictly inside `rootfsDir` or `shared-android`. */
+    fun toGuestPath(file: File): String = runCatching {
+        val canon = file.canonicalPath
+        val sharedCanon = File(savedAndroidFolderPath()).canonicalPath
+        val rootCanon = rootfsDir.canonicalPath
+        val homeCanon = runCatching { guestHomeDir(createMissing = false).canonicalPath }.getOrNull()
+        when {
+            isWithinCanonicalRoot(canon, sharedCanon) ->
+                "~/Android" + canon.removePrefix(sharedCanon.trimEnd('/'))
+            homeCanon != null && isWithinCanonicalRoot(canon, homeCanon) ->
+                "~" + canon.removePrefix(homeCanon.trimEnd('/'))
+            isWithinCanonicalRoot(canon, rootCanon) ->
+                canon.removePrefix(rootCanon.trimEnd('/')).ifBlank { "/" }
+            else -> file.name
+        }
+    }.getOrDefault(file.name)
+
+    /**
+     * Imports a user-selected Android document into `<guest_home>/Downloads/` with:
+     *  - strict canonical & non-symlink validation on both `home` and `Downloads`
+     *  - atomic exclusive creation (`O_CREAT | O_EXCL | O_NOFOLLOW`) preventing overwrites
+     *  - cleanup of partial files on mid-copy failure
      */
     fun importFileFromUri(uri: Uri): Result<String> = runCatching {
         val rawName = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -125,38 +195,66 @@ class RootfsManager(private val context: Context) {
             .trim()
             .trimStart('.')
             .ifBlank { "imported-${System.currentTimeMillis()}" }
-        val downloadsDir = File(guestHomeDir(), "Downloads").apply { mkdirs() }
-        var dest = File(downloadsDir, safeName)
-        if (dest.exists()) {
-            val dot = safeName.lastIndexOf('.')
-            val base = if (dot > 0) safeName.substring(0, dot) else safeName
-            val ext = if (dot > 0) safeName.substring(dot) else ""
-            var n = 1
-            while (dest.exists() && n < 1000) {
-                dest = File(downloadsDir, "$base ($n)$ext")
-                n++
+
+        val homeDir = guestHomeDir(createMissing = true)
+        val downloadsDir = resolveSafeContainedDir(homeDir, "Downloads", createMissing = true)
+        val rootCanon = rootfsDir.canonicalPath
+        if (!isWithinCanonicalRoot(downloadsDir.canonicalPath, rootCanon)) {
+            throw SecurityException("Downloads directory escaped rootfs boundary")
+        }
+
+        val dot = safeName.lastIndexOf('.')
+        val base = if (dot > 0) safeName.substring(0, dot) else safeName
+        val ext = if (dot > 0) safeName.substring(dot) else ""
+
+        var dest: File? = null
+        var fd: java.io.FileDescriptor? = null
+        val flags = OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_NOFOLLOW
+        for (attempt in 0 until 1000) {
+            val candidateName = if (attempt == 0) safeName else "$base ($attempt)$ext"
+            val candidate = File(downloadsDir, candidateName)
+            try {
+                fd = Os.open(candidate.absolutePath, flags, 0x1a4) // 0644
+                dest = candidate
+                break
+            } catch (e: ErrnoException) {
+                if (e.errno != OsConstants.EEXIST) throw e
             }
         }
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(dest).use { output ->
+        val finalDest = dest ?: error("Too many filename collisions in ~/Downloads")
+        val finalFd = fd ?: error("Failed to create destination file")
+        var completed = false
+        try {
+            if (!isWithinCanonicalRoot(finalDest.canonicalPath, rootCanon)) {
+                throw SecurityException("Destination file escaped rootfs boundary")
+            }
+            context.contentResolver.openInputStream(uri)?.use { input ->
                 val buf = ByteArray(64 * 1024)
                 while (true) {
                     val read = input.read(buf)
                     if (read <= 0) break
-                    output.write(buf, 0, read)
+                    var off = 0
+                    while (off < read) {
+                        val written = Os.write(finalFd, buf, off, read - off)
+                        if (written <= 0) error("Short write during import")
+                        off += written
+                    }
                 }
+            } ?: error("Cannot read selected file")
+            completed = true
+            toGuestPath(finalDest)
+        } finally {
+            runCatching { Os.close(finalFd) }
+            if (!completed) {
+                runCatching { finalDest.delete() }
             }
-        } ?: error("Cannot read selected file")
-        runCatching { Os.chmod(dest.absolutePath, 0x1a4) } // 0644
-        toGuestPath(dest)
+        }
     }
 
-    /** Streams a guest file inside `rootfsDir` or `shared-android` to an Android SAF destination URI. */
+    /** Streams a guest file strictly inside `rootfsDir` or `shared-android` to an Android SAF destination URI. */
     fun exportFileToUri(guestFile: File, destUri: Uri): Result<Long> = runCatching {
-        val canon = guestFile.canonicalPath
-        val allowedRoots = listOf(rootfsDir.canonicalPath, File(savedAndroidFolderPath()).canonicalPath)
-        require(allowedRoots.any { canon == it || canon.startsWith("$it/") }) {
-            "Refusing to export path outside guest storage"
+        require(isAllowedExportPath(guestFile)) {
+            "Refusing to export path outside guest storage or symlink"
         }
         require(guestFile.isFile && guestFile.canRead()) { "File is not readable" }
         var total = 0L
