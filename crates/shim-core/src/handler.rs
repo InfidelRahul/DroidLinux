@@ -146,6 +146,45 @@ pub unsafe fn install_sigsys_handler() -> Result<usize, isize> {
     Ok(alt as usize)
 }
 
+unsafe fn ensure_child_sigaltstack(state: &mut ShimState, uctx: *mut u8) {
+    const SS_DISABLE: i32 = 2;
+    let mut old_ss = StackT {
+        ss_sp: core::ptr::null_mut(),
+        ss_flags: 0,
+        _pad: 0,
+        ss_size: 0,
+    };
+    let rc = sc2(SYS_SIGALTSTACK, 0, &mut old_ss as *mut StackT as usize);
+    if rc < 0 || (old_ss.ss_flags & SS_DISABLE) != 0 || old_ss.ss_size < SIGALTSTACK_SIZE {
+        let alt = sc6(
+            SYS_MMAP,
+            0,
+            SIGALTSTACK_SIZE,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            usize::MAX,
+            0,
+        );
+        if alt >= 0 {
+            let ss = StackT {
+                ss_sp: alt as *mut u8,
+                ss_flags: 0,
+                _pad: 0,
+                ss_size: SIGALTSTACK_SIZE,
+            };
+            // On aarch64, rt_sigreturn runs restore_altstack(&frame->uc.uc_stack), so we must
+            // update uctx->uc_stack (offset 16) in addition to installing via sigaltstack();
+            // otherwise rt_sigreturn resets the child's altstack back to SS_DISABLE.
+            if sc2(SYS_SIGALTSTACK, &ss as *const StackT as usize, 0) >= 0 {
+                core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_STACK) as *mut StackT, ss);
+                state.alt_stack_addr = alt as usize;
+            } else {
+                let _ = sc2(SYS_MUNMAP, alt as usize, SIGALTSTACK_SIZE);
+            }
+        }
+    }
+}
+
 pub unsafe fn activate_runtime(trap_sysv_ipc: bool) -> Result<usize, isize> {
     let alt = install_sigsys_handler()?;
     let ip = whitelisted_ip();
@@ -2727,7 +2766,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                 // Convert vfork / posix_spawn(CLONE_VM|CLONE_VFORK) into an isolated COW fork so
                 // child execve never unmaps parent PT_LOAD segments or mutates shared SHIM state.
                 // Pass child_stack=0 to the kernel so the child finishes rt_sigreturn on its COW
-                // sigaltstack copy, then switch ucontext SP to child_stack (when non-zero) for
+                // stack copy, then switch ucontext SP to child_stack (when non-zero) for
                 // glibc __clone(fn, child_stack, ...).
                 let safe_flags = flags & !(CLONE_VM | CLONE_VFORK);
                 let rc = sc5(SYS_CLONE, safe_flags, 0, a[2], a[3], a[4]);
@@ -2736,6 +2775,11 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                 }
                 if rc == 0 {
                     publish_self_cred(state);
+                    // Worker threads created via pthread_create bypass SIGSYS (CLONE_THREAD)
+                    // and therefore inherit no sigaltstack. Without one, a subsequent SYS_EXECVE
+                    // trap executes do_execve (>64 KiB frame) on posix_spawn's ~32 KiB child_stack
+                    // and segfaults before the target ELF loads.
+                    ensure_child_sigaltstack(state, uctx);
                     if child_stack != 0 {
                         core::ptr::write_unaligned(
                             uctx.add(UCONTEXT_OFF_SP) as *mut u64,
