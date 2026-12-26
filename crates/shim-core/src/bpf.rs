@@ -95,6 +95,7 @@ pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
     // Network, mount & sandbox namespace tracing
     SYS_BIND,
     SYS_CONNECT,
+    SYS_SENDTO,
     SYS_GETSOCKOPT,
     SYS_SENDMSG,
     SYS_RECVMSG,

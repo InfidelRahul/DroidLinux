@@ -1338,75 +1338,92 @@ unsafe fn publish_self_cred(state: &ShimState) {
 }
 
 /// Rewrite outbound `SCM_CREDENTIALS` uid/gid to real host uid/gid so the kernel accepts
-/// GDBus/libdbus credential messages instead of rejecting virtual uid=1000 with -EPERM.
-unsafe fn do_sendmsg_creds(fd: usize, msg_ptr: *const u8, flags: usize) -> isize {
+/// Rewrite `AF_UNIX` `msg_name` (needed for `sd_notify` / `SOCK_DGRAM` targeting `/run/...`)
+/// and normalize `SCM_CREDENTIALS` to real kernel `(pid, euid, egid)` so the kernel accepts
+/// GDBus/libdbus credential messages instead of rejecting virtual ids with `-EPERM`/`-EINVAL`.
+unsafe fn do_sendmsg_creds(fd: usize, msg_ptr: *const u8, flags: usize, vfs: &VfsState) -> isize {
     const MSG_HDR_LEN: usize = 56;
+    const MSG_OFF_NAME: usize = 0;
+    const MSG_OFF_NAMELEN: usize = 8;
     const MSG_OFF_CONTROL: usize = 32;
     const MSG_OFF_CONTROLLEN: usize = 40;
     const CMSG_HDR_LEN: usize = 16;
     const UCRED_LEN: usize = 12;
     const MAX_CTRL: usize = 1024;
 
+    let name_ptr = core::ptr::read_unaligned(msg_ptr.add(MSG_OFF_NAME) as *const usize);
+    let name_len = core::ptr::read_unaligned(msg_ptr.add(MSG_OFF_NAMELEN) as *const u32) as usize;
+    let mut sbuf = [0u8; 128];
+    let rewritten_name_len = if name_ptr != 0 && name_len >= 3 {
+        maybe_rewrite_unix_sockaddr(vfs, name_ptr as *const u8, name_len, &mut sbuf)
+    } else {
+        None
+    };
+
     let ctrl_ptr = core::ptr::read_unaligned(msg_ptr.add(MSG_OFF_CONTROL) as *const usize);
     let ctrl_len = core::ptr::read_unaligned(msg_ptr.add(MSG_OFF_CONTROLLEN) as *const usize);
-    if ctrl_ptr == 0 || ctrl_len < CMSG_HDR_LEN + UCRED_LEN || ctrl_len > MAX_CTRL {
-        return sc3(SYS_SENDMSG, fd, msg_ptr as usize, flags);
-    }
-
     let mut ctrl_aligned = [0u64; MAX_CTRL / 8];
-    let ctrl_bytes = core::slice::from_raw_parts_mut(ctrl_aligned.as_mut_ptr() as *mut u8, ctrl_len);
-    core::ptr::copy_nonoverlapping(ctrl_ptr as *const u8, ctrl_bytes.as_mut_ptr(), ctrl_len);
-
-    let real_pid = sc0(SYS_GETPID) as u32;
-    let real_euid = sc0(SYS_GETEUID) as u32;
-    let real_egid = sc0(SYS_GETEGID) as u32;
     let mut patched = false;
-    let mut off = 0usize;
-    while off + CMSG_HDR_LEN <= ctrl_len {
-        let base = ctrl_bytes.as_mut_ptr().add(off);
-        let cmsg_len = core::ptr::read_unaligned(base as *const usize);
-        if cmsg_len < CMSG_HDR_LEN || off.saturating_add(cmsg_len) > ctrl_len {
-            break;
-        }
-        let level = core::ptr::read_unaligned(base.add(8) as *const u32) as usize;
-        let ctype = core::ptr::read_unaligned(base.add(12) as *const u32);
-        if level == SOL_SOCKET && ctype == SCM_CREDENTIALS && cmsg_len >= CMSG_HDR_LEN + UCRED_LEN {
-            let ucred = base.add(CMSG_HDR_LEN);
-            let pid = core::ptr::read_unaligned(ucred as *const u32);
-            let uid = core::ptr::read_unaligned(ucred.add(4) as *const u32);
-            let gid = core::ptr::read_unaligned(ucred.add(8) as *const u32);
-            // Kernel validates ucred.pid == current->tgid; rewrite virtual PID (e.g. --pid1).
-            if pid != real_pid {
-                core::ptr::write_unaligned(ucred as *mut u32, real_pid);
-                patched = true;
+    if ctrl_ptr != 0 && ctrl_len >= CMSG_HDR_LEN + UCRED_LEN && ctrl_len <= MAX_CTRL {
+        let ctrl_bytes = core::slice::from_raw_parts_mut(ctrl_aligned.as_mut_ptr() as *mut u8, ctrl_len);
+        core::ptr::copy_nonoverlapping(ctrl_ptr as *const u8, ctrl_bytes.as_mut_ptr(), ctrl_len);
+
+        let real_pid = sc0(SYS_GETPID) as u32;
+        let real_euid = sc0(SYS_GETEUID) as u32;
+        let real_egid = sc0(SYS_GETEGID) as u32;
+        let mut off = 0usize;
+        while off + CMSG_HDR_LEN <= ctrl_len {
+            let base = ctrl_bytes.as_mut_ptr().add(off);
+            let cmsg_len = core::ptr::read_unaligned(base as *const usize);
+            if cmsg_len < CMSG_HDR_LEN || off.saturating_add(cmsg_len) > ctrl_len {
+                break;
             }
-            if uid != real_euid {
-                core::ptr::write_unaligned(ucred.add(4) as *mut u32, real_euid);
-                patched = true;
+            let level = core::ptr::read_unaligned(base.add(8) as *const u32) as usize;
+            let ctype = core::ptr::read_unaligned(base.add(12) as *const u32);
+            if level == SOL_SOCKET && ctype == SCM_CREDENTIALS && cmsg_len >= CMSG_HDR_LEN + UCRED_LEN {
+                let ucred = base.add(CMSG_HDR_LEN);
+                let pid = core::ptr::read_unaligned(ucred as *const u32);
+                let uid = core::ptr::read_unaligned(ucred.add(4) as *const u32);
+                let gid = core::ptr::read_unaligned(ucred.add(8) as *const u32);
+                // Kernel validates ucred.pid == current->tgid; rewrite virtual PID (e.g. --pid1).
+                if pid != real_pid {
+                    core::ptr::write_unaligned(ucred as *mut u32, real_pid);
+                    patched = true;
+                }
+                if uid != real_euid {
+                    core::ptr::write_unaligned(ucred.add(4) as *mut u32, real_euid);
+                    patched = true;
+                }
+                if gid != real_egid {
+                    core::ptr::write_unaligned(ucred.add(8) as *mut u32, real_egid);
+                    patched = true;
+                }
             }
-            if gid != real_egid {
-                core::ptr::write_unaligned(ucred.add(8) as *mut u32, real_egid);
-                patched = true;
+            let step = (cmsg_len.saturating_add(7)) & !7usize;
+            if step == 0 {
+                break;
             }
+            off = off.saturating_add(step);
         }
-        let step = (cmsg_len.saturating_add(7)) & !7usize;
-        if step == 0 {
-            break;
-        }
-        off = off.saturating_add(step);
     }
 
-    if !patched {
+    if rewritten_name_len.is_none() && !patched {
         return sc3(SYS_SENDMSG, fd, msg_ptr as usize, flags);
     }
 
     let mut msg_copy = [0u64; MSG_HDR_LEN / 8];
     let msg_bytes = msg_copy.as_mut_ptr() as *mut u8;
     core::ptr::copy_nonoverlapping(msg_ptr, msg_bytes, MSG_HDR_LEN);
-    core::ptr::write_unaligned(
-        msg_bytes.add(MSG_OFF_CONTROL) as *mut usize,
-        ctrl_bytes.as_ptr() as usize,
-    );
+    if let Some(slen) = rewritten_name_len {
+        core::ptr::write_unaligned(msg_bytes.add(MSG_OFF_NAME) as *mut usize, sbuf.as_ptr() as usize);
+        core::ptr::write_unaligned(msg_bytes.add(MSG_OFF_NAMELEN) as *mut u32, slen as u32);
+    }
+    if patched {
+        core::ptr::write_unaligned(
+            msg_bytes.add(MSG_OFF_CONTROL) as *mut usize,
+            ctrl_aligned.as_ptr() as usize,
+        );
+    }
     sc3(SYS_SENDMSG, fd, msg_bytes as usize, flags)
 }
 
@@ -2575,11 +2592,23 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             }
             rc
         }
+        SYS_SENDTO => {
+            let mut sbuf = [0u8; 128];
+            if a[4] != 0 && a[5] >= 3 {
+                if let Some(slen) = maybe_rewrite_unix_sockaddr(&state.vfs, a[4] as *const u8, a[5], &mut sbuf) {
+                    sc6(SYS_SENDTO, a[0], a[1], a[2], a[3], sbuf.as_ptr() as usize, slen)
+                } else {
+                    sc6(SYS_SENDTO, a[0], a[1], a[2], a[3], a[4], a[5])
+                }
+            } else {
+                sc6(SYS_SENDTO, a[0], a[1], a[2], a[3], a[4], a[5])
+            }
+        }
         SYS_SENDMSG => {
             if a[1] == 0 {
                 sc3(SYS_SENDMSG, a[0], a[1], a[2])
             } else {
-                do_sendmsg_creds(a[0], a[1] as *const u8, a[2])
+                do_sendmsg_creds(a[0], a[1] as *const u8, a[2], &state.vfs)
             }
         }
         SYS_RECVMSG => {

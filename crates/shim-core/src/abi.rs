@@ -87,6 +87,7 @@ pub const SYS_SHMDT: usize = 197;
 pub const SYS_SOCKET: usize = 198;
 pub const SYS_BIND: usize = 200;
 pub const SYS_CONNECT: usize = 203;
+pub const SYS_SENDTO: usize = 206;
 pub const SYS_GETSOCKOPT: usize = 209;
 pub const SYS_SENDMSG: usize = 211;
 pub const SYS_RECVMSG: usize = 212;
