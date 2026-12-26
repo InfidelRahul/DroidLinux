@@ -669,12 +669,16 @@ class RootfsManager(private val context: Context) {
         }
 
         val config = if (usePathA) {
+            // Without zwp_linux_dmabuf_v1, Mesa 26.2.4 Zink eglSwapBuffers() over wl_shm writes
+            // zeroed (0x00000000) frames under GSK_RENDERER=gl (verified on Adreno 830).
+            // Keep GSK_RENDERER=cairo for wl_shm window presentation while leaving Vulkan/EGL/GL
+            // (Gtk.GLArea, print-renderer, apps, games) hardware-accelerated on Turnip KGSL + Zink.
             val env = linkedMapOf(
                 "DROIDLINUX_GPU_PATH" to "A",
                 "VK_DRIVER_FILES" to "/run/android-bridge/gpu/turnip_kgsl_icd.json",
                 "GALLIUM_DRIVER" to "zink",
                 "MESA_LOADER_DRIVER_OVERRIDE" to "zink",
-                "GSK_RENDERER" to "gl",
+                "GSK_RENDERER" to "cairo",
             )
             val reason = if (dmaHeapR) {
                 "kgsl=rw dma_heap=r (Turnip KGSL + Zink)"
