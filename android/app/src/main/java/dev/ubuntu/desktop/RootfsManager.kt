@@ -1276,6 +1276,9 @@ class RootfsManager(private val context: Context) {
                     echo "[systemd] gdm-c1-procs: $(for p in $(cat /sys/fs/cgroup/apps/*/*/user.slice/user-60578.slice/session-*.scope/cgroup.procs 2>/dev/null | sort -u); do echo -n "${'$'}p:$(cat /proc/${'$'}p/comm 2>/dev/null) "; done)"
                     echo "[systemd] gdm-c1-st: $(loginctl session-status c1 2>&1 | head -n 15 | tr '\n' ';')"
                     echo "[systemd] gdm-dbg-lines: $(wc -l < /run/android-bridge/gdm-debug.log 2>/dev/null || echo 0)"
+                    echo "[systemd] gdm-procs: $(for f in /proc/[0-9]*/comm; do c=$(cat "${'$'}f" 2>/dev/null); case "${'$'}c" in *gdm*|*gnome*|*mutter*) echo -n "${'$'}{f%/comm}:${'$'}c ";; esac; done)"
+                    echo "[systemd] gdm-dirs: $(ls -la /run/gdm3/home /run/gdm3/dbus /var/log/gdm3 2>&1 | tr '\n' ';')"
+                    journalctl --no-pager -n 35 -o cat 2>&1 | sed 's/^/[systemd] j: /' || true
                     if [ -s /run/android-bridge/gdm-debug.log ]; then
                         grep -v -E 'libselinux|PR_SET_MM|Reading /|: setting ' /run/android-bridge/gdm-debug.log | tail -n 35 | sed 's/^/[systemd] gd: /' || true
                     fi
