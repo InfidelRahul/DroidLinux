@@ -1400,12 +1400,48 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
         }
         SYS_FACCESSAT | SYS_FACCESSAT2 => {
             let flags = if nr == SYS_FACCESSAT2 { a[3] } else { 0 };
-            let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
-            match resolve_simple(state, a[0] as i32, a[1] as *const u8, follow, false, &mut h1, &mut g1) {
-                Ok((ResolvedKind::RelativeDirFd, _, _)) => sc3(SYS_FACCESSAT, a[0], h1.as_ptr() as usize, a[2]),
-                Ok((ResolvedKind::HostPath, _, _)) => sc3(SYS_FACCESSAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2]),
-                Ok((ResolvedKind::ProcSelfExe | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv | ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId, _, _)) => 0,
-                Err(e) => e,
+            let empty_path = (flags & AT_EMPTY_PATH) != 0 && a[1] != 0 && *(a[1] as *const u8) == 0;
+            if empty_path {
+                let rc = sc4(SYS_FACCESSAT2, a[0], a[1], a[2], flags);
+                if (rc == -ENOSYS || rc == -EINVAL) && (a[0] as i32) >= 0 {
+                    // Fallback for older Android kernels lacking faccessat2(AT_EMPTY_PATH).
+                    let mut fdp = [0u8; 64];
+                    let mut nbuf = [0u8; 20];
+                    let ds = fmt_u64(a[0] as u64, &mut nbuf);
+                    const PFX: &[u8] = b"/proc/self/fd/";
+                    if PFX.len() + ds.len() < fdp.len() {
+                        fdp[..PFX.len()].copy_from_slice(PFX);
+                        fdp[PFX.len()..PFX.len() + ds.len()].copy_from_slice(ds);
+                        fdp[PFX.len() + ds.len()] = 0;
+                        sc3(SYS_FACCESSAT, AT_FDCWD as usize, fdp.as_ptr() as usize, a[2])
+                    } else {
+                        rc
+                    }
+                } else {
+                    rc
+                }
+            } else {
+                let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+                match resolve_simple(state, a[0] as i32, a[1] as *const u8, follow, false, &mut h1, &mut g1) {
+                    Ok((ResolvedKind::RelativeDirFd, _, _)) => {
+                        if nr == SYS_FACCESSAT2 {
+                            let rc = sc4(SYS_FACCESSAT2, a[0], h1.as_ptr() as usize, a[2], flags);
+                            if rc == -ENOSYS { sc3(SYS_FACCESSAT, a[0], h1.as_ptr() as usize, a[2]) } else { rc }
+                        } else {
+                            sc3(SYS_FACCESSAT, a[0], h1.as_ptr() as usize, a[2])
+                        }
+                    }
+                    Ok((ResolvedKind::HostPath, _, _)) => {
+                        if nr == SYS_FACCESSAT2 {
+                            let rc = sc4(SYS_FACCESSAT2, AT_FDCWD as usize, h1.as_ptr() as usize, a[2], flags);
+                            if rc == -ENOSYS { sc3(SYS_FACCESSAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2]) } else { rc }
+                        } else {
+                            sc3(SYS_FACCESSAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2])
+                        }
+                    }
+                    Ok((ResolvedKind::ProcSelfExe | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv | ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId, _, _)) => 0,
+                    Err(e) => e,
+                }
             }
         }
         SYS_NEWFSTATAT => {
