@@ -286,29 +286,42 @@ fn greetd_rpc(stream: &mut UnixStream, json_payload: &str) -> io::Result<String>
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
+fn find_latest_greetd_sock(dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("greetd-") && name.ends_with(".sock") {
+            let path = entry.path();
+            let mtime = fs::symlink_metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            let pstr = path.to_string_lossy().into_owned();
+            if best.as_ref().map(|(t, _)| mtime >= *t).unwrap_or(true) {
+                best = Some((mtime, pstr));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 fn resolve_greetd_socket(cfg: &Config) -> String {
-    if Path::new(&cfg.greetd_socket).exists() {
+    let sock_path = Path::new(&cfg.greetd_socket);
+    if sock_path.exists() {
         return cfg.greetd_socket.clone();
+    }
+    // Search the configured socket's parent first (e.g. guest-run/ in --pid1 mode) so we
+    // never pick up a stale greetd-*.sock left behind in <rootfs>/run/ from another boot mode.
+    if let Some(parent) = sock_path.parent() {
+        if let Some(found) = find_latest_greetd_sock(parent) {
+            return found;
+        }
     }
     if let Some(root) = &cfg.rootfs_dir {
         let run_dir = Path::new(root).join("run");
-        if let Ok(entries) = fs::read_dir(&run_dir) {
-            let mut best: Option<(std::time::SystemTime, String)> = None;
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("greetd-") && name.ends_with(".sock") {
-                    let path = entry.path();
-                    let mtime = fs::symlink_metadata(&path)
-                        .and_then(|m| m.modified())
-                        .unwrap_or(std::time::UNIX_EPOCH);
-                    let pstr = path.to_string_lossy().into_owned();
-                    if best.as_ref().map(|(t, _)| mtime >= *t).unwrap_or(true) {
-                        best = Some((mtime, pstr));
-                    }
-                }
-            }
-            if let Some((_, p)) = best {
-                return p;
+        if sock_path.parent() != Some(run_dir.as_path()) {
+            if let Some(found) = find_latest_greetd_sock(&run_dir) {
+                return found;
             }
         }
     }
