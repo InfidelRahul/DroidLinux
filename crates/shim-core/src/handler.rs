@@ -2111,21 +2111,38 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             0
         }
         SYS_FCHOWNAT => {
-            match resolve_simple(state, a[0] as i32, a[1] as *const u8, (a[4] & AT_SYMLINK_NOFOLLOW) == 0, false, &mut h1, &mut g1) {
-                Ok((ResolvedKind::HostPath, _, _)) => {
-                    if let Some(set_hook) = state.set_hook {
-                        let mut st = Stat::default();
-                        if sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, h1.as_ptr() as usize, &mut st as *mut Stat as usize, a[4]) == 0 {
-                            let mut mask = 0u32;
-                            if a[2] as i32 != -1 { mask |= 0b0001; }
-                            if a[3] as i32 != -1 { mask |= 0b0010; }
-                            set_hook(st.st_dev, st.st_ino, a[2] as u32, a[3] as u32, 0, 0, mask);
-                        }
+            let empty_path =
+                (a[4] & AT_EMPTY_PATH) != 0 && a[1] != 0 && *(a[1] as *const u8) == 0;
+            if empty_path {
+                // Match systemd's fchmod_and_chown_with_fallback() which calls
+                // fchownat(o_path_fd, "", uid, gid, AT_EMPTY_PATH) in cg_set_access().
+                if let Some(set_hook) = state.set_hook {
+                    let mut st = Stat::default();
+                    if sc2(SYS_FSTAT, a[0], &mut st as *mut Stat as usize) == 0 {
+                        let mut mask = 0u32;
+                        if a[2] as i32 != -1 { mask |= 0b0001; }
+                        if a[3] as i32 != -1 { mask |= 0b0010; }
+                        set_hook(st.st_dev, st.st_ino, a[2] as u32, a[3] as u32, 0, 0, mask);
                     }
-                    0
                 }
-                Ok(_) => 0,
-                Err(e) => e,
+                0
+            } else {
+                match resolve_simple(state, a[0] as i32, a[1] as *const u8, (a[4] & AT_SYMLINK_NOFOLLOW) == 0, false, &mut h1, &mut g1) {
+                    Ok((ResolvedKind::HostPath, _, _)) => {
+                        if let Some(set_hook) = state.set_hook {
+                            let mut st = Stat::default();
+                            if sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, h1.as_ptr() as usize, &mut st as *mut Stat as usize, a[4]) == 0 {
+                                let mut mask = 0u32;
+                                if a[2] as i32 != -1 { mask |= 0b0001; }
+                                if a[3] as i32 != -1 { mask |= 0b0010; }
+                                set_hook(st.st_dev, st.st_ino, a[2] as u32, a[3] as u32, 0, 0, mask);
+                            }
+                        }
+                        0
+                    }
+                    Ok(_) => 0,
+                    Err(e) => e,
+                }
             }
         }
         SYS_UTIMENSAT => {
