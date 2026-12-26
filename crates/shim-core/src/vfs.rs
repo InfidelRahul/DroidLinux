@@ -55,8 +55,6 @@ pub enum ResolvedKind {
     ProcHostname,
     /// Virtual `/proc/self/status` or `/proc/<pid>/status` rewriting `Uid:`, `Gid:`, and `NoNewPrivs:`.
     ProcStatus(u32),
-    /// Virtual `/proc/self/cgroup` or `/proc/<pid>/cgroup` resolved from `<run_dir>/cgroup` in `--pid1` mode.
-    ProcCgroup(u32),
     /// Virtual `/proc/sys/*` kernel limits denied by Android SELinux (`cap_last_cap`, etc.).
     ProcSysConst(u8),
     /// Pass-through relative path anchored at non-`AT_FDCWD` `dirfd`.
@@ -118,10 +116,6 @@ pub struct VfsState {
     // Real host executable path (e.g. `.../liblinuxshim.so`), captured before seccomp.
     pub host_exe: [u8; PATH_MAX_LEN],
     pub host_exe_len: usize,
-
-    // Virtual PID 1 / `systemd` mode: redirects `/sys/fs/cgroup` and `/run`, rewrites `/proc/1/*`.
-    pub pid1_mode: bool,
-    pub pid1_host_pid: u32,
 }
 
 impl VfsState {
@@ -164,8 +158,6 @@ impl VfsState {
             comm_len: 0,
             host_exe: [0u8; PATH_MAX_LEN],
             host_exe_len: 0,
-            pid1_mode: false,
-            pid1_host_pid: 0,
         }
     }
 
@@ -450,22 +442,15 @@ impl VfsState {
                 )?;
                 return Ok(Some((ResolvedKind::HostPath, n)));
             }
-            let fallback = if home_android_len == 0 {
-                [b"/home/ubuntu/Android".as_slice(), b"/root/Android".as_slice()]
-            } else {
-                [b"/root/Android".as_slice(), b"/root/Android".as_slice()]
-            };
-            for prefix in fallback {
-                if starts_with_component(norm, prefix) {
-                    let suffix = &norm[prefix.len()..];
-                    let n = join_host_path(
-                        out,
-                        &self.android_dir_host[..self.android_dir_len],
-                        b"",
-                        suffix,
-                    )?;
-                    return Ok(Some((ResolvedKind::HostPath, n)));
-                }
+            if starts_with_component(norm, b"/root/Android") {
+                let suffix = &norm[b"/root/Android".len()..];
+                let n = join_host_path(
+                    out,
+                    &self.android_dir_host[..self.android_dir_len],
+                    b"",
+                    suffix,
+                )?;
+                return Ok(Some((ResolvedKind::HostPath, n)));
             }
         }
 
@@ -503,11 +488,6 @@ impl VfsState {
         if eq_bytes(norm, b"/proc/self/status") || eq_bytes(norm, b"/proc/thread-self/status") {
             return Ok(Some((ResolvedKind::ProcStatus(0), 0)));
         }
-        if self.pid1_mode
-            && (eq_bytes(norm, b"/proc/self/cgroup") || eq_bytes(norm, b"/proc/thread-self/cgroup"))
-        {
-            return Ok(Some((ResolvedKind::ProcCgroup(0), 0)));
-        }
         if let Some(rest) = norm.strip_prefix(b"/proc/") {
             if let Some(pid_s) = rest.strip_suffix(b"/status") {
                 if !pid_s.is_empty() && pid_s.iter().all(|b| b.is_ascii_digit()) {
@@ -516,32 +496,7 @@ impl VfsState {
                         vpid = vpid.saturating_mul(10).saturating_add((b - b'0') as u32);
                     }
                     if vpid > 0 {
-                        let real_pid = if self.pid1_mode && vpid == 1 {
-                            let shared = crate::fakeroot_bridge::get_shared_pid1_host_pid();
-                            if shared > 0 { shared } else { self.pid1_host_pid }
-                        } else {
-                            vpid
-                        };
-                        return Ok(Some((ResolvedKind::ProcStatus(real_pid), 0)));
-                    }
-                }
-            }
-            if self.pid1_mode {
-                if let Some(pid_s) = rest.strip_suffix(b"/cgroup") {
-                    if !pid_s.is_empty() && pid_s.iter().all(|b| b.is_ascii_digit()) {
-                        let mut vpid = 0u32;
-                        for &b in pid_s {
-                            vpid = vpid.saturating_mul(10).saturating_add((b - b'0') as u32);
-                        }
-                        if vpid > 0 {
-                            let real_pid = if vpid == 1 {
-                                let shared = crate::fakeroot_bridge::get_shared_pid1_host_pid();
-                                if shared > 0 { shared } else { self.pid1_host_pid }
-                            } else {
-                                vpid
-                            };
-                            return Ok(Some((ResolvedKind::ProcCgroup(real_pid), 0)));
-                        }
+                        return Ok(Some((ResolvedKind::ProcStatus(vpid), 0)));
                     }
                 }
             }
@@ -607,73 +562,9 @@ impl VfsState {
         if eq_bytes(norm, b"/proc/bus/pci/devices") {
             return Ok(Some((ResolvedKind::ProcSysConst(15), 0)));
         }
-        // In `--pid1` (`systemd`) mode, redirect `/sys/fs/cgroup` -> `<run_dir>/cgroup`,
-        // `/dev/console` -> `<run_dir>/console.log`, and non-bridge/non-user `/run` -> `<run_dir>/guest-run`.
-        if self.pid1_mode && self.run_dir_len > 0 {
-            if eq_bytes(norm, b"/dev/console") {
-                let n = join_host_path(
-                    out,
-                    &self.run_dir_host[..self.run_dir_len],
-                    b"/console.log",
-                    b"",
-                )?;
-                return Ok(Some((ResolvedKind::HostPath, n)));
-            }
-            if starts_with_component(norm, b"/sys/fs/cgroup") {
-                let suffix = &norm[b"/sys/fs/cgroup".len()..];
-                let n = join_host_path(
-                    out,
-                    &self.run_dir_host[..self.run_dir_len],
-                    b"/cgroup",
-                    suffix,
-                )?;
-                return Ok(Some((ResolvedKind::HostPath, n)));
-            }
-            if starts_with_component(norm, b"/run")
-                && !starts_with_component(norm, b"/run/android-bridge")
-                && !eq_bytes(norm, b"/run")
-            {
-                let suffix = &norm[b"/run".len()..];
-                let n = join_host_path(
-                    out,
-                    &self.run_dir_host[..self.run_dir_len],
-                    b"/guest-run",
-                    suffix,
-                )?;
-                return Ok(Some((ResolvedKind::HostPath, n)));
-            }
-        }
-
         // Only short-circuit `/proc` and `/sys` when the full path is finalized so
-        // `/proc/self/exe`, `/proc/mounts`, and `/sys/fs/cgroup` virtual handlers match first.
+        // `/proc/self/exe`, `/proc/mounts`, and virtual `/proc/sys/*` handlers match first.
         if starts_with_component(norm, b"/proc") || starts_with_component(norm, b"/sys") {
-            if self.pid1_mode && (eq_bytes(norm, b"/proc/1") || starts_with(norm, b"/proc/1/")) {
-                if eq_bytes(norm, b"/proc/1/root") {
-                    let n = copy_into_nul(out, &self.rootfs_host[..self.rootfs_host_len])?;
-                    return Ok(Some((ResolvedKind::HostPath, n)));
-                }
-                if eq_bytes(norm, b"/proc/1/cmdline") {
-                    return Ok(Some((ResolvedKind::ProcSelfCmdline, 0)));
-                }
-                if eq_bytes(norm, b"/proc/1/comm") {
-                    return Ok(Some((ResolvedKind::ProcSelfComm, 0)));
-                }
-                let shared = crate::fakeroot_bridge::get_shared_pid1_host_pid();
-                let p1 = if shared != 0 { shared } else { self.pid1_host_pid };
-                if p1 > 1 {
-                    let mut nbuf = [0u8; 20];
-                    let pid_s = fmt_u64(p1 as u64, &mut nbuf);
-                    let suffix = &norm[b"/proc/1".len()..];
-                    let p = copy_slice(out, 0, b"/proc/").ok_or(-ENAMETOOLONG)?;
-                    let p = copy_slice(out, p, pid_s).ok_or(-ENAMETOOLONG)?;
-                    let p = copy_slice(out, p, suffix).ok_or(-ENAMETOOLONG)?;
-                    if p >= out.len() {
-                        return Err(-ENAMETOOLONG);
-                    }
-                    out[p] = 0;
-                    return Ok(Some((ResolvedKind::HostPath, p)));
-                }
-            }
             let n = copy_into_nul(out, norm)?;
             return Ok(Some((ResolvedKind::HostPath, n)));
         }
@@ -770,16 +661,11 @@ impl VfsState {
             norm_len = copy_slice(&mut norm, norm_len, comp).ok_or(-ENAMETOOLONG)?;
 
             // Short-circuit virtual / pass-through mounts once reached.
-            if self.pid1_mode && has_more && (eq_bytes(&norm[..norm_len], b"/run") || eq_bytes(&norm[..norm_len], b"/run/user")) {
-                // Keep walking so `/run/android-bridge`, `/run/user/<uid>`, and `/run/*` match cleanly.
-                continue;
-            }
             if let Some((kind, host_len)) = self.match_passthrough(&norm[..norm_len], out_host)? {
                 let is_proc_or_sys = starts_with_component(&norm[..norm_len], b"/proc")
                     || starts_with_component(&norm[..norm_len], b"/sys");
-                let is_cgroup = self.pid1_mode && starts_with_component(&norm[..norm_len], b"/sys/fs/cgroup");
-                if has_more && is_proc_or_sys && !is_cgroup {
-                    // Keep walking components so /proc/self/exe, /proc/mounts, and /sys/fs/cgroup match.
+                if has_more && is_proc_or_sys {
+                    // Keep walking components so /proc/self/exe, /proc/mounts, and /proc/sys/* match.
                 } else if !has_more || kind == ResolvedKind::HostPath {
                     // Append any remaining suffix directly to host path for HostPath binds
                     if has_more && kind == ResolvedKind::HostPath {

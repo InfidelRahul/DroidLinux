@@ -93,24 +93,6 @@ pub fn init_arena(
     Ok(())
 }
 
-/// Store the host PID mapped to virtual guest PID 1 in the shared arena.
-pub fn set_shared_pid1_host_pid(pid: u32) {
-    let ptr = ARENA_PTR.load(Ordering::Acquire);
-    if !ptr.is_null() {
-        unsafe { (*ptr).set_pid1_host_pid(pid) };
-    }
-}
-
-/// Read the host PID mapped to virtual guest PID 1 from the shared arena.
-pub fn get_shared_pid1_host_pid() -> u32 {
-    let ptr = ARENA_PTR.load(Ordering::Acquire);
-    if ptr.is_null() {
-        0
-    } else {
-        unsafe { (*ptr).pid1_host_pid() }
-    }
-}
-
 /// Publish `(host_pid -> virt_uid, virt_gid)` into the shared arena for authentic `SO_PEERCRED`.
 pub fn set_shared_pid_cred(pid: u32, uid: u32, gid: u32) {
     let ptr = ARENA_PTR.load(Ordering::Acquire);

@@ -7,11 +7,9 @@ compile_error!("shim-core targets aarch64 Linux/Android only");
 
 pub mod abi;
 pub mod bpf;
-pub mod cgroup_vfs;
 pub mod elf_loader;
 pub mod fakeroot_bridge;
 pub mod handler;
-pub mod pid_virt;
 pub mod proc_net;
 pub mod sandbox_stubs;
 pub mod syscall;

@@ -18,8 +18,6 @@ cp "$OUT_DIR/linuxshim"              "$JNI_DIR/liblinuxshim.so"
 cp "$OUT_DIR/host-probe"             "$JNI_DIR/libhostprobe.so"
 cp "$OUT_DIR/gpu-host"               "$JNI_DIR/libgpuhost.so"
 cp "$OUT_DIR/logind-shim"            "$JNI_DIR/liblogindshim.so"
-cp "$OUT_DIR/gdm-shim"               "$JNI_DIR/libgdmshim.so"
-cp "$OUT_DIR/libpreload_fastpath.so" "$JNI_DIR/libpreload_fastpath.so"
 chmod 755 "$JNI_DIR"/*.so
 
 echo "==> Staged libraries in $JNI_DIR:"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Phase 1 verification gate: boot /bin/bash from an Ubuntu 26.04.1 LTS arm64 rootfs.
-# Usage: ./tests/test_bash.sh /path/to/ubuntu-26.04.1-rootfs
+# Phase 1 verification gate: boot /bin/bash from an arm64 Linux rootfs.
+# Usage: ./tests/test_bash.sh /path/to/arm64-rootfs
 
 set -euo pipefail
 
@@ -11,7 +11,7 @@ RUN_DIR="$(mktemp -d)"
 trap 'rm -rf "$RUN_DIR"' EXIT
 
 if [[ -z "$ROOTFS" || ! -d "$ROOTFS" ]]; then
-    echo "Usage: $0 <path-to-ubuntu-26.04.1-rootfs>" >&2
+    echo "Usage: $0 <path-to-arm64-rootfs>" >&2
     exit 1
 fi
 if [[ ! -x "$SHIM" ]]; then

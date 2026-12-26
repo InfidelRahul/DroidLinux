@@ -416,10 +416,6 @@ tmpfs /run/android-bridge tmpfs rw,nosuid,nodev,mode=0700 0 0\n";
     push!(gid_s);
     push!(b" 0 0");
     push!(TAIL);
-    if vfs.pid1_mode {
-        push!(b"tmpfs /run tmpfs rw,nosuid,nodev,mode=0755 0 0\n");
-        push!(b"cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate 0 0\n");
-    }
 
     open_synthetic_bytes(&vfs.run_dir_host[..vfs.run_dir_len], b"proc-mounts\0", &line[..pos])
 }
@@ -641,7 +637,6 @@ pub fn open_synthetic_proc_status(
     target_pid: u32,
     self_creds: &CredState,
     guest_no_new_privs: bool,
-    pid1_mode: bool,
 ) -> isize {
     let self_pid = unsafe { sc0(SYS_GETPID) } as u32;
     let is_self = target_pid == 0 || target_pid == self_pid;
@@ -684,7 +679,7 @@ pub fn open_synthetic_proc_status(
         )
     } else {
         let (vuid, vgid) = crate::fakeroot_bridge::get_shared_pid_cred(target_pid)
-            .unwrap_or(if pid1_mode { (0, 0) } else { (self_creds.euid, self_creds.egid) });
+            .unwrap_or((self_creds.euid, self_creds.egid));
         (vuid, vuid, vuid, vgid, vgid, vgid)
     };
 
@@ -755,259 +750,6 @@ pub fn open_synthetic_proc_status(
     }
     sf.write_all(&out[..opos]);
     sf.finish()
-}
-
-fn cgroup_procs_contains(dir_host: &[u8], target_a: &[u8], target_b: &[u8]) -> bool {
-    let mut path = [0u8; PATH_MAX_LEN];
-    let Some(_end) = copy_slice(&mut path, 0, dir_host)
-        .and_then(|p| copy_slice(&mut path, p, b"/cgroup.procs\0"))
-    else {
-        return false;
-    };
-    let fd = unsafe {
-        sc4(
-            SYS_OPENAT,
-            AT_FDCWD as usize,
-            path.as_ptr() as usize,
-            O_RDONLY | O_CLOEXEC,
-            0,
-        )
-    };
-    if fd < 0 {
-        return false;
-    }
-    let mut buf = [0u8; 4096];
-    let n = unsafe { sc3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len()) };
-    unsafe { let _ = sc1(SYS_CLOSE, fd as usize); }
-    if n <= 0 {
-        return false;
-    }
-    let data = &buf[..n as usize];
-    let mut start = 0usize;
-    while start < data.len() {
-        let mut end = start;
-        while end < data.len() && data[end] != b'\n' && data[end] != b' ' && data[end] != b'\t' {
-            end += 1;
-        }
-        let tok = &data[start..end];
-        if !tok.is_empty() && (eq_bytes(tok, target_a) || (!target_b.is_empty() && eq_bytes(tok, target_b))) {
-            return true;
-        }
-        start = end + 1;
-    }
-    false
-}
-
-fn is_session_scope_rel(rel: &[u8]) -> bool {
-    let base = match rel.iter().rposition(|&b| b == b'/') {
-        Some(i) => &rel[i + 1..],
-        None => rel,
-    };
-    base.starts_with(b"session-") && base.ends_with(b".scope")
-}
-
-fn find_pid_cgroup_rel(
-    root_len: usize,
-    cur_host: &[u8],
-    target_a: &[u8],
-    target_b: &[u8],
-    depth: u8,
-    out_rel: &mut [u8; PATH_MAX_LEN],
-    out_len: &mut usize,
-) -> bool {
-    if depth > 7 {
-        return false;
-    }
-    let mut dir_nul = [0u8; 512];
-    if copy_slice(&mut dir_nul, 0, cur_host).and_then(|p| copy_slice(&mut dir_nul, p, b"\0")).is_none() {
-        return false;
-    }
-    let dfd = unsafe {
-        sc4(
-            SYS_OPENAT,
-            AT_FDCWD as usize,
-            dir_nul.as_ptr() as usize,
-            O_RDONLY | O_DIRECTORY | O_CLOEXEC,
-            0,
-        )
-    };
-    if dfd < 0 {
-        return false;
-    }
-    let mut dbuf = [0u8; 1024];
-    let mut found_session = false;
-    loop {
-        let n = unsafe { sc3(SYS_GETDENTS64, dfd as usize, dbuf.as_mut_ptr() as usize, dbuf.len()) };
-        if n <= 0 {
-            break;
-        }
-        let mut off = 0usize;
-        while off + 19 <= n as usize {
-            let reclen = u16::from_ne_bytes([dbuf[off + 16], dbuf[off + 17]]) as usize;
-            if reclen < 19 || off + reclen > n as usize {
-                break;
-            }
-            let d_type = dbuf[off + 18];
-            let name_start = off + 19;
-            let name_end = dbuf[name_start..off + reclen]
-                .iter()
-                .position(|&b| b == 0)
-                .map(|i| name_start + i)
-                .unwrap_or(off + reclen);
-            let name = &dbuf[name_start..name_end];
-            off += reclen;
-            if name.is_empty() || eq_bytes(name, b".") || eq_bytes(name, b"..") {
-                continue;
-            }
-            // d_type == 4 (DT_DIR) or 0 (DT_UNKNOWN)
-            if d_type != 4 && d_type != 0 {
-                continue;
-            }
-            let mut child = [0u8; 512];
-            let Some(clen) = copy_slice(&mut child, 0, cur_host)
-                .and_then(|p| copy_slice(&mut child, p, b"/"))
-                .and_then(|p| copy_slice(&mut child, p, name))
-            else {
-                continue;
-            };
-            if find_pid_cgroup_rel(root_len, &child[..clen], target_a, target_b, depth + 1, out_rel, out_len) {
-                found_session = true;
-                break;
-            }
-        }
-        if found_session {
-            break;
-        }
-    }
-    unsafe { let _ = sc1(SYS_CLOSE, dfd as usize); }
-    if found_session {
-        return true;
-    }
-    // Check this directory after children so the deepest scope/service wins, and prefer
-    // `session-*.scope` over service units (virtual cgroup writes don't remove old entries).
-    if depth > 0 && cgroup_procs_contains(cur_host, target_a, target_b) {
-        let rel = &cur_host[root_len..];
-        if !rel.is_empty() {
-            let is_sess = is_session_scope_rel(rel);
-            if is_sess || *out_len == 0 {
-                if let Some(rl) = copy_slice(out_rel, 0, rel) {
-                    *out_len = rl;
-                    return is_sess;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn read_proc_ppid(pid: u32) -> u32 {
-    let mut path = [0u8; 48];
-    let mut pnb = [0u8; 20];
-    if copy_slice(&mut path, 0, b"/proc/")
-        .and_then(|p| copy_slice(&mut path, p, fmt_u64(pid as u64, &mut pnb)))
-        .and_then(|p| copy_slice(&mut path, p, b"/status\0"))
-        .is_none()
-    {
-        return 0;
-    }
-    let fd = unsafe { sc4(SYS_OPENAT, AT_FDCWD as usize, path.as_ptr() as usize, O_RDONLY | O_CLOEXEC, 0) };
-    if fd < 0 {
-        return 0;
-    }
-    let mut buf = [0u8; 2048];
-    let n = unsafe { sc3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len()) };
-    unsafe { let _ = sc1(SYS_CLOSE, fd as usize); }
-    if n <= 0 {
-        return 0;
-    }
-    let data = &buf[..n as usize];
-    let mut start = 0usize;
-    while start < data.len() {
-        let mut end = start;
-        while end < data.len() && data[end] != b'\n' {
-            end += 1;
-        }
-        let line = &data[start..end];
-        if let Some(rest) = line.strip_prefix(b"PPid:\t") {
-            let mut val = 0u32;
-            for &b in rest {
-                if !b.is_ascii_digit() {
-                    break;
-                }
-                val = val.saturating_mul(10).saturating_add((b - b'0') as u32);
-            }
-            return val;
-        }
-        start = end + 1;
-    }
-    0
-}
-
-/// Create a synthetic `/proc/self/cgroup` or `/proc/<pid>/cgroup` read-only fd in `--pid1`
-/// mode so `sd_pid_get_session()` (used by GNOME Shell and `polkitd`) sees the virtual
-/// `session-*.scope` / unit cgroup written by `systemd` under `<run_dir>/cgroup/`.
-pub fn open_synthetic_proc_cgroup(vfs: &VfsState, target_pid: u32) -> isize {
-    let self_pid = unsafe { sc0(SYS_GETPID) } as u32;
-    let start_pid = if target_pid == 0 { self_pid } else { target_pid };
-    let pid1_host = {
-        let shared = crate::fakeroot_bridge::get_shared_pid1_host_pid();
-        if shared > 0 { shared } else { vfs.pid1_host_pid }
-    };
-    let rd = &vfs.run_dir_host[..vfs.run_dir_len];
-    if !rd.is_empty() {
-        let mut cg_root = [0u8; PATH_MAX_LEN];
-        if let Some(root_len) = copy_slice(&mut cg_root, 0, rd)
-            .and_then(|p| copy_slice(&mut cg_root, p, b"/cgroup"))
-        {
-            let mut cur_pid = start_pid;
-            let mut hops = 0u32;
-            let mut a_buf = [0u8; 20];
-            let mut rel_buf = [0u8; PATH_MAX_LEN];
-            while cur_pid > 0 && hops < 16 {
-                let ta = fmt_u64(cur_pid as u64, &mut a_buf);
-                let tb: &[u8] = if hops == 0 && pid1_host > 0 && cur_pid == pid1_host {
-                    b"1"
-                } else {
-                    b""
-                };
-                let mut rlen = 0usize;
-                let _ = find_pid_cgroup_rel(root_len, &cg_root[..root_len], ta, tb, 0, &mut rel_buf, &mut rlen);
-                if rlen > 0 {
-                    let mut out = [0u8; PATH_MAX_LEN + 8];
-                    if let Some(olen) = copy_slice(&mut out, 0, b"0::")
-                        .and_then(|p| copy_slice(&mut out, p, &rel_buf[..rlen]))
-                        .and_then(|p| copy_slice(&mut out, p, b"\n"))
-                    {
-                        return open_synthetic_bytes(rd, b"proc-cgroup\0", &out[..olen]);
-                    }
-                }
-                if cur_pid <= 1 || (pid1_host > 0 && cur_pid == pid1_host) {
-                    break;
-                }
-                let parent = read_proc_ppid(cur_pid);
-                if parent == 0 || parent == cur_pid || parent <= 1 || (pid1_host > 0 && parent == pid1_host) {
-                    break;
-                }
-                cur_pid = parent;
-                hops += 1;
-            }
-        }
-    }
-    // Fallback: pass through real kernel /proc/<pid>/cgroup.
-    let mut path = [0u8; 48];
-    let mut pnb = [0u8; 20];
-    let ok = if target_pid == 0 {
-        copy_slice(&mut path, 0, b"/proc/self/cgroup\0").is_some()
-    } else {
-        copy_slice(&mut path, 0, b"/proc/")
-            .and_then(|p| copy_slice(&mut path, p, fmt_u64(target_pid as u64, &mut pnb)))
-            .and_then(|p| copy_slice(&mut path, p, b"/cgroup\0"))
-            .is_some()
-    };
-    if !ok {
-        return -ENOENT;
-    }
-    unsafe { sc4(SYS_OPENAT, AT_FDCWD as usize, path.as_ptr() as usize, O_RDONLY | O_CLOEXEC, 0) }
 }
 
 /// Create a synthetic `/proc/self/cmdline` read-only fd containing the guest's NUL-separated `argv`.

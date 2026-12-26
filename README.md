@@ -1,45 +1,48 @@
 # DroidLinux
 
-Unrooted, native `arm64` **Ubuntu 26.04.1 LTS minimal desktop (GNOME)** runtime on Android, built in **Rust** with a Kotlin Android app shell.
+Unrooted, native `arm64` **Hybrid Linux runtime** on Android, built in **Rust** with a thin Kotlin Android host shell.
 
 ## Architecture Overview
 
-Android runs a real `aarch64` Linux kernel. DroidLinux avoids CPU emulation (no QEMU) and avoids `ptrace` (no `proot`). Most Linux syscalls run natively on the host kernel while `shim-core` (`#![no_std]` seccomp-BPF + `SIGSYS` on a 64 KiB `sigaltstack`) and `preload-fastpath` (`LD_PRELOAD`) handle virtual rootfs translation, 2-layer OverlayFS, userland ELF64 execution, virtual credentials (`uid=1000` default for GNOME, `uid=0` via `--root` / `sudo`), and zero-copy Wayland/GPU/AAudio/VA-API bridging.
+Android runs a real `aarch64` Linux kernel. DroidLinux avoids CPU emulation (no QEMU) and avoids `ptrace` (no `proot`). Non-trapped Linux syscalls run natively on the host kernel while `shim-core` (`#![no_std]` seccomp-BPF + `SIGSYS` on a `512 KiB` `sigaltstack`) and optional `preload-fastpath` (`LD_PRELOAD`) handle virtual rootfs translation, direct RW filesystem access (optional OverlayFS retained), userland ELF64 execution, virtual credentials (`fakeroot-shm`), and Wayland/GPU/AAudio/VA-API host bridging.
+
+`DL/` is being kept strictly **distro-agnostic and DE-agnostic**. The planned custom cross-platform **`dl`** desktop environment (`dl-core`, `dl-ipc`, `dl-compositor`, `dl-shell`, `dl-session`, and built-in Linux apps) will live in a separate workspace repository at `../dl-desktop/`, targeting a clean minimal **Debian `arm64`** guest first.
+
+> [!NOTE]
+> The older Ubuntu + GNOME + `systemd` PID 1 + `gdm3` / `gdm-shim` prototype is preserved on git tag `archive/ubuntu-systemd-gdm3`.
 
 ## Workspace Layout
 
 ```text
-DroidLinux/
-├── Cargo.toml                      # Workspace root (all 9 crates)
+DL/
+├── Cargo.toml                      # Workspace root (8 crates)
 ├── .cargo/config.toml              # Cross-compile linkers (musl static + Android NDK/Termux)
 ├── crates/
-│   ├── host-probe/                 # Phase 0: kernel & SELinux capability probe
-│   ├── shim-core/                  # Phase 1–2: #![no_std] seccomp BPF + SIGSYS + VFS + OverlayFS + ELF64
-│   ├── fakeroot-shm/               # Phase 2: #![no_std] memfd shared arena + futex lock + fakeroot.bin
-│   ├── logind-shim/                # Phase 2: D-Bus v1 org.freedesktop.login1 service
-│   ├── gdm-shim/                   # Opt-in org.gnome.DisplayManager <-> greetd D-Bus adapter
-│   ├── wayland-bridge/             # Phase 3–5: Wayland compositor + AAudio + VA-API/AMediaCodec
-│   ├── android-jni/                # Phase 3–4: cdylib (libdesktop_host.so) JNI + ANativeWindow/AHB
-│   ├── gpu-host/                   # Phase 4: Vulkan capability proxy (Turnip/Zink, Venus/PanVK)
-│   └── preload-fastpath/           # Phase 4: LD_PRELOAD userspace path/UID accelerator
-├── rootfs-scripts/
-│   └── prep-26.04.sh               # Strip snapd, configure uid=1000 ubuntu user, PipeWire, Mesa
+│   ├── host-probe/                 # Kernel & SELinux capability probe
+│   ├── shim-core/                  # #![no_std] seccomp BPF + SIGSYS + VFS + ELF64 + SysV fallback
+│   ├── fakeroot-shm/               # #![no_std] memfd shared arena + futex lock + pid_creds + fakeroot.bin
+│   ├── logind-shim/                # Standalone org.freedesktop.login1 + user-scope D-Bus service
+│   ├── wayland-bridge/             # Wayland compositor bridge + AAudio + VA-API/AMediaCodec
+│   ├── android-jni/                # cdylib (libdesktop_host.so) JNI + ANativeWindow/AHB + tar/gz/xz extractor
+│   ├── gpu-host/                   # Vulkan capability probe/proxy (Path A Turnip/Zink, Path B fallback)
+│   └── preload-fastpath/           # Optional LD_PRELOAD userspace path/UID accelerator
 ├── tests/
 │   ├── run_host_probe.sh           # Build & run Phase 0 probe
-│   ├── test_bash.sh                # Ubuntu 26.04.1 LTS /bin/bash boot gate
+│   ├── test_bash.sh                # Guest /bin/bash boot gate
 │   ├── test_shim_mini.sh           # Live freestanding arm64 ELF64 + OverlayFS + SysV test
 │   ├── test_phase2.sh              # Live dbus-daemon + gdbus org.freedesktop.login1 test
 │   ├── test_wayland_bridge.py      # Live Wayland, SCM_RIGHTS, AAudio, and VA-API test
 │   └── stage_jni_libs.sh           # Build workspace & stage jniLibs/arm64-v8a/lib*.so
 ├── docs/
+│   ├── BLUEPRINT.md                # Active Hybrid + ../dl-desktop + Debian blueprint
 │   └── phase0-probe-results.md     # Recorded Android 15 kernel 6.6 baseline
-└── android/                        # Kotlin Android shell (DesktopActivity, DesktopService, Presentation, Input)
+└── android/                        # Thin Kotlin Android shell (DesktopActivity, DesktopService, Presentation, Input)
 ```
 
 ## Build & Verify
 
 ```bash
-# Build all 9 Rust crates and stage jniLibs/arm64-v8a/lib*.so
+# Build all 8 Rust crates and stage jniLibs/arm64-v8a/lib*.so
 ./tests/stage_jni_libs.sh aarch64-linux-android
 
 # Run live verification checks on an arm64 Android device
@@ -49,9 +52,8 @@ DroidLinux/
 python3 tests/test_wayland_bridge.py
 ./target/aarch64-linux-android/release/gpu-host --probe
 
-# Prepare and test an extracted Ubuntu 26.04.1 LTS arm64 rootfs tarball
-./rootfs-scripts/prep-26.04.sh /path/to/ubuntu-26.04.1-rootfs
-./tests/test_bash.sh /path/to/ubuntu-26.04.1-rootfs
+# Test an extracted arm64 Linux rootfs /bin/bash boot gate
+./tests/test_bash.sh /path/to/arm64-rootfs
 ```
 
 ## Git Convention

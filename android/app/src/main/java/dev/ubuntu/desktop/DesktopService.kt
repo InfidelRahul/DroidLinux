@@ -60,9 +60,8 @@ class DesktopService : Service() {
                 val refresh = intent.getIntExtra(EXTRA_REFRESH_HZ, 0).takeIf { it > 0 } ?: fallbackHz
                 val seamless = intent.getBooleanExtra(EXTRA_SEAMLESS, false)
                 val appCmd = intent.getStringExtra(EXTRA_APP_CMD)
-                val requestedBootMode = intent.getStringExtra(EXTRA_BOOT_MODE) ?: "hybrid"
-                startForeground(NOTIFICATION_ID, buildNotification("Starting Linux OS…"))
-                startDesktop(width, height, refresh, seamless, appCmd, requestedBootMode)
+                startForeground(NOTIFICATION_ID, buildNotification("Starting DroidLinux…"))
+                startDesktop(width, height, refresh, seamless, appCmd)
             }
         }
         return START_STICKY
@@ -110,8 +109,6 @@ class DesktopService : Service() {
             line.contains("mod.rt") ||
             line.contains("Activating service name=") ||
             line.contains("Successfully activated service") ||
-            (!line.startsWith("[gdm-shim] ") && !line.startsWith("[linuxshim] [systemd]") && line.contains("org.gnome.DisplayManager")) ||
-            (!line.startsWith("[linuxshim] [systemd]") && line.contains("org.freedesktop.PolicyKit1")) ||
             line.contains("org.freedesktop.GeoClue2") ||
             line.contains("libvulkan_powervr_mesa.so") ||
             line.contains("pvr_instance.c") ||
@@ -133,7 +130,6 @@ class DesktopService : Service() {
             line.startsWith("[pkg-setup] ") -> "PACKAGES" to line.removePrefix("[pkg-setup] ").removePrefix("[packages] ")
             line.startsWith("[gpu-host] ") -> "GPU" to line.removePrefix("[gpu-host] ").removePrefix("gpu-host: ")
             line.startsWith("[logind-shim] ") -> "LOGIND" to line.removePrefix("[logind-shim] ").removePrefix("logind-shim: ")
-            line.startsWith("[gdm-shim] ") -> "GDM" to line.removePrefix("[gdm-shim] ").removePrefix("gdm-shim: ")
             line.startsWith("[wayland] ") -> "WAYLAND" to line.removePrefix("[wayland] ")
             line.startsWith("[linuxshim] ") -> "DESKTOP" to line.removePrefix("[linuxshim] ").removePrefix("[session] ")
             else -> "DESKTOP" to line
@@ -200,7 +196,6 @@ class DesktopService : Service() {
         refreshHz: Int,
         seamless: Boolean,
         appCmd: String?,
-        requestedBootMode: String = "hybrid",
     ) {
         if (running) return
         running = true
@@ -231,43 +226,25 @@ class DesktopService : Service() {
             }
             rootfs.sessionLogFile.writeText("")
             File(rootfs.runDir, "session-raw.log").writeText("")
-            val useSystemdPid1 = requestedBootMode == "systemd" && !seamless && rootfs.hasSystemdInit()
-            val useGdm3 = useSystemdPid1 && rootfs.hasGdm3Headless()
-            val bootMode = when {
-                useGdm3 -> "systemd-pid1, gdm3"
-                useSystemdPid1 -> "systemd-pid1"
-                boot.runAsRoot && !seamless -> "os-managed"
-                else -> "user=${boot.user}:${boot.uid}"
-            }
-            val osManaged = (boot.runAsRoot || useSystemdPid1) && !seamless
-            val autoLogin = if (osManaged) rootfs.resolveAutoLoginConfig() else null
-            appendLog("[service] Booting ${boot.name} (${width}x${height} @ ${refreshHz}Hz, $bootMode, disk=rw, seamless=$seamless)")
+            val bootMode = if (seamless) "seamless" else "dl"
+            appendLog("[service] Booting ${boot.name} (${width}x${height} @ ${refreshHz}Hz, $bootMode, disk=rw)")
             val systemBusSock = File(rootfs.runDir, "system_bus_socket").apply { delete() }
-            val systemdBusSock = File(rootfs.runDir, "guest-run/dbus/system_bus_socket")
-            val systemdBootstrapLog = File(rootfs.runDir, "systemd-bootstrap.log").apply { delete() }
             val nativeDir = File(applicationInfo.nativeLibraryDir)
             val gpuBin = File(nativeDir, "libgpuhost.so")
-            val (kgslRw, dmaHeapR, maliRw, gpuDeviceName) = probeGpuDevices(gpuBin)
+            val (kgslRw, dmaHeapR, maliRw, _) = probeGpuDevices(gpuBin)
             val gpuCfg = rootfs.prepareGpuRuntime(kgslRw, dmaHeapR, maliRw, ::appendLog)
             appendLog("[service] GPU path=${gpuCfg.path} backend=${gpuCfg.backend} (${gpuCfg.reason})")
-            if (useSystemdPid1) {
-                val targetUser = rootfs.resolveDefaultSessionUser()
-                rootfs.prepareSystemdRuntimeOverrides(
-                    defaultUser = targetUser.first,
-                    defaultUid = targetUser.second,
-                    defaultGid = targetUser.third,
-                    autoLogin = autoLogin,
-                    gpuConfig = gpuCfg,
-                )
-            }
-            rootfs.applyMinimalGuestPrep(if (boot.runAsRoot && !seamless) 0 else boot.uid, if (boot.runAsRoot && !seamless) "" else boot.home)
+            val targetUser = rootfs.resolveDefaultSessionUser()
+            val launchUid = targetUser.second
+            val launchGid = targetUser.third
+            val launchUser = targetUser.first
+            val launchHome = boot.home.ifBlank { "/home/$launchUser" }
+            rootfs.applyMinimalGuestPrep(launchUid, launchHome)
             syncAndroidDns(null)
             registerDnsNetworkCallback()
 
             val runDir = rootfs.runDir.absolutePath
             val powerMarker = File(rootfs.runDir, "power_action").apply { delete() }
-            val gdmReadyMarker = File(rootfs.runDir, "gdm-session-ready").apply { delete() }
-            File(rootfs.runDir, "gdm-dbus.sock").delete()
             val waylandTrace = File(rootfs.runDir, "wayland.log").apply { delete() }
             val sandboxTrace = File(rootfs.runDir, "sandbox.log").apply { delete() }
 
@@ -286,78 +263,49 @@ class DesktopService : Service() {
             hostSessionSeq++
             appendLog("[service] Wayland compositor listening at $runDir/wayland-0")
 
-            // 2. Launch gpu-host proxy if staged
-            if (gpuBin.exists()) {
-                spawn("gpu-host", listOf(gpuBin.absolutePath, "--run-dir", runDir))
-            }
+            // 2. Skip resident gpu-host daemon until Path B Vulkan proxy is implemented;
+            //    --probe already runs above to detect Path A/B capabilities.
 
             // 3. Launch Linux guest inside linuxshim — OS owns packages, login, session, and desktop.
             val shimBin = File(nativeDir, "liblinuxshim.so")
-            val guestCmd = if (seamless && !appCmd.isNullOrBlank()) {
+            val sessionScript = File(rootfs.runDir, "dl-session.sh")
+            val effectiveGuestCmd = if (seamless && !appCmd.isNullOrBlank()) {
                 listOf(boot.shell, "-lc", appCmd)
             } else {
-                boot.initCmd
-            }
-
-            val launchUid = if (osManaged) 0 else boot.uid
-            val launchGid = if (osManaged) 0 else boot.gid
-            val launchUser = if (osManaged) "root" else boot.user
-
-            val greetdRuntimeConf = File(rootfs.runDir, "greetd-runtime.toml").apply { delete() }
-            val bootAutoLoginScript = File(rootfs.runDir, "boot-autologin.sh").apply { delete() }
-            val effectiveGuestCmd = if (useSystemdPid1) {
-                appendLog("[service] Experimental systemd PID 1 mode (container=droidlinux, multi-user.target)")
-                if (autoLogin != null && autoLogin.pamService == "gdm-autologin") {
-                    appendLog("[service] OS auto-login enabled for ${autoLogin.user} (from GDM custom.conf)")
-                }
-                listOf(
-                    "/usr/lib/systemd/systemd",
-                    "--system",
-                    "--unit=multi-user.target",
-                    "--log-target=null",
-                )
-            } else if (autoLogin != null && autoLogin.pamService == "gdm-autologin") {
-                val esc = { s: String -> s.replace("\\", "\\\\").replace("\"", "\\\"") }
-                greetdRuntimeConf.writeText(
-                    """
-                    [general]
-                    service = "greetd"
-
-                    [terminal]
-                    vt = "none"
-
-                    [initial_session]
-                    command = "${esc(rootfs.effectiveSessionCommand(autoLogin.sessionCmd, gpuCfg.sessionWrapperReady))}"
-                    user = "${esc(autoLogin.user)}"
-                    service = "${esc(autoLogin.pamService)}"
-
-                    [default_session]
-                    command = "${esc(autoLogin.greeterCmd)}"
-                    user = "${esc(autoLogin.greeterUser)}"
-                    """.trimIndent() + "\n",
-                )
-                bootAutoLoginScript.writeText(
+                sessionScript.writeText(
                     """
                     #!/bin/bash
                     set -u
                     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-                    export HOME=/root
-                    export USER=root
-                    export LOGNAME=root
+                    export HOME="${launchHome}"
+                    export USER="${launchUser}"
+                    export LOGNAME="${launchUser}"
+                    export XDG_RUNTIME_DIR="/run/user/${launchUid}"
                     export WAYLAND_DISPLAY=/run/android-bridge/wayland-0
+                    export XDG_SESSION_TYPE=wayland
+                    export XDG_CURRENT_DESKTOP=DL
+                    export XDG_DATA_DIRS=/usr/local/share:/usr/share
+                    export GDK_BACKEND=wayland
+                    export QT_QPA_PLATFORM=wayland
+                    export MOZ_ENABLE_WAYLAND=1
                     export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/android-bridge/system_bus_socket"
-                    mkdir -p /run/dbus /run/android-bridge /run/user/0
-                    chmod 0700 /run/user/0
-                    SYS_BUS_PID=""
-                    ACCT_PID=""
-                    cleanup_init() {
-                        [ -n "${'$'}ACCT_PID" ] && kill "${'$'}ACCT_PID" 2>/dev/null || true
+                    export DBUS_SESSION_BUS_ADDRESS="unix:path=${'$'}XDG_RUNTIME_DIR/bus"
+                    mkdir -p /run/dbus /run/android-bridge "${'$'}XDG_RUNTIME_DIR"
+                    chmod 0700 "${'$'}XDG_RUNTIME_DIR"
+                    if [ -f /run/android-bridge/gpu/gpu-env.sh ]; then
+                        . /run/android-bridge/gpu/gpu-env.sh
+                    fi
+                    SYS_BUS_PID=""; SES_BUS_PID=""; PW_PID=""; WP_PID=""
+                    cleanup() {
+                        [ -n "${'$'}WP_PID" ] && kill "${'$'}WP_PID" 2>/dev/null || true
+                        [ -n "${'$'}PW_PID" ] && kill "${'$'}PW_PID" 2>/dev/null || true
+                        [ -n "${'$'}SES_BUS_PID" ] && kill "${'$'}SES_BUS_PID" 2>/dev/null || true
                         [ -n "${'$'}SYS_BUS_PID" ] && kill "${'$'}SYS_BUS_PID" 2>/dev/null || true
                     }
-                    trap cleanup_init EXIT INT TERM
+                    trap cleanup EXIT INT TERM
                     SYS_BUS_SOCK="/run/android-bridge/system_bus_socket"
                     SYS_BUS_CONF="/run/android-bridge/system-bus.conf"
-                    rm -f "${'$'}SYS_BUS_SOCK" /run/dbus/system_bus_socket /run/greetd.sock
+                    rm -f "${'$'}SYS_BUS_SOCK" /run/dbus/system_bus_socket "${'$'}XDG_RUNTIME_DIR/bus" /run/android-bridge/dl-launcher.sock
                     if command -v dbus-daemon >/dev/null 2>&1; then
                         cat > "${'$'}SYS_BUS_CONF" <<'DBUS_EOF'
                     <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
@@ -378,50 +326,36 @@ class DesktopService : Service() {
                         SYS_BUS_PID=${'$'}!
                         i=0; while [ "${'$'}i" -lt 40 ]; do [ -S "${'$'}SYS_BUS_SOCK" ] && break; sleep 0.05; i=${'$'}((i + 1)); done
                         [ -S "${'$'}SYS_BUS_SOCK" ] && ln -sf "${'$'}SYS_BUS_SOCK" /run/dbus/system_bus_socket 2>/dev/null || true
-                        echo "[init] system dbus-daemon ready at ${'$'}SYS_BUS_SOCK (pid=${'$'}SYS_BUS_PID)"
-                        if command -v gdbus >/dev/null 2>&1; then
-                            j=0
-                            while [ "${'$'}j" -lt 50 ]; do
-                                if gdbus call --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1 --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
-                                    echo "[init] org.freedesktop.login1 ready"
-                                    break
-                                fi
-                                sleep 0.1
-                                j=${'$'}((j + 1))
-                            done
-                        fi
-                        if [ -x /usr/libexec/accounts-daemon ]; then
-                            /usr/libexec/accounts-daemon >/dev/null 2>&1 &
-                            ACCT_PID=${'$'}!
-                            echo "[init] accounts-daemon started (pid=${'$'}ACCT_PID)"
-                        fi
+                        echo "[session] system dbus ready (pid=${'$'}SYS_BUS_PID)"
+                        dbus-daemon --session --nofork --nopidfile --address="unix:path=${'$'}XDG_RUNTIME_DIR/bus" &
+                        SES_BUS_PID=${'$'}!
+                        i=0; while [ "${'$'}i" -lt 40 ]; do [ -S "${'$'}XDG_RUNTIME_DIR/bus" ] && break; sleep 0.05; i=${'$'}((i + 1)); done
+                        echo "[session] session dbus ready (pid=${'$'}SES_BUS_PID)"
                     fi
-                    echo "[init] auto-login enabled for user=${autoLogin.user} (via greetd initial_session)"
-                    /usr/sbin/greetd --config /run/android-bridge/greetd-runtime.toml --socket-path /run/greetd.sock
+                    if command -v pipewire >/dev/null 2>&1; then
+                        pipewire >/dev/null 2>&1 & PW_PID=${'$'}!
+                        i=0; while [ "${'$'}i" -lt 20 ]; do [ -S "${'$'}XDG_RUNTIME_DIR/pipewire-0" ] && break; sleep 0.05; i=${'$'}((i + 1)); done
+                        command -v wireplumber >/dev/null 2>&1 && { wireplumber >/dev/null 2>&1 & WP_PID=${'$'}!; }
+                    fi
+                    # Replaced by the Rust dl-session daemon from ../dl-desktop.
+                    echo "[session] dl session ready (user=${launchUser}, uid=${launchUid}, wayland=${'$'}WAYLAND_DISPLAY)"
+                    while [ ! -f /run/android-bridge/power_action ]; do
+                        sleep 0.5
+                    done
                     """.trimIndent() + "\n",
                 )
-                runCatching { Os.chmod(bootAutoLoginScript.absolutePath, 0x1ed) } // 0755
-                appendLog("[service] OS auto-login enabled for ${autoLogin.user} (from GDM custom.conf)")
-                listOf("/bin/bash", "/run/android-bridge/boot-autologin.sh")
-            } else {
-                guestCmd
+                runCatching { Os.chmod(sessionScript.absolutePath, 0x1ed) } // 0755
+                listOf("/bin/bash", "/run/android-bridge/dl-session.sh")
             }
 
             if (shimBin.exists() && rootfs.isRootfsReady()) {
                 rootfs.repairLegacySetuidModes(::appendLog)
                 val cmd = buildList {
                     add(shimBin.absolutePath)
-                    if (boot.runAsRoot || useSystemdPid1) add("--root")
-                    if (useSystemdPid1) {
-                        add("--pid1")
-                        add("--env"); add("container=droidlinux")
-                    }
-                    if (!osManaged) {
-                        add("--uid"); add(boot.uid.toString())
-                        add("--gid"); add(boot.gid.toString())
-                        add("--user"); add(boot.user)
-                        add("--home"); add(boot.home)
-                    }
+                    add("--uid"); add(launchUid.toString())
+                    add("--gid"); add(launchGid.toString())
+                    add("--user"); add(launchUser)
+                    add("--home"); add(launchHome)
                     add("--shell"); add(boot.shell)
                     gpuCfg.env.forEach { (k, v) ->
                         add("--env"); add("$k=$v")
@@ -443,80 +377,38 @@ class DesktopService : Service() {
                 appendLog("[service] ERROR: missing liblinuxshim.so (${shimBin.exists()}) or rootfs (${rootfs.isRootfsReady()})")
             }
 
-            // 4. Attach logind-shim (Hybrid mode only; systemd mode runs real systemd-logind)
-            //    and opt-in gdm-shim when the guest has GNOME Shell.
+            // 4. Attach lightweight non-systemd logind-shim (org.freedesktop.login1 + systemd-scope).
             val logindBin = File(nativeDir, "liblogindshim.so")
-            val gdmBin = File(nativeDir, "libgdmshim.so")
-            val guestHasGnome = osManaged &&
-                (rootfs.guestPathExists("/usr/bin/gnome-shell") || rootfs.guestPathExists("/usr/sbin/gdm3"))
-            val watchBusSock = if (useSystemdPid1) systemdBusSock else systemBusSock
-            val needLogind = !useSystemdPid1 && logindBin.exists()
-            val needGdm = guestHasGnome && gdmBin.exists() && (!useGdm3 || gpuCfg.path == "A")
-            if (needLogind || needGdm) {
+            if (logindBin.exists()) {
                 Thread({
                     var attempts = 0
                     while (running && attempts < 200) {
-                        if (watchBusSock.exists()) {
+                        if (systemBusSock.exists()) {
                             runCatching { Thread.sleep(100) }
                             if (!running) return@Thread
-                            if (needLogind) {
-                                appendLog("[service] Attaching logind-shim (auth_uid=$launchUid, mode=${if (osManaged) "dynamic" else "static"})")
-                                spawn(
-                                    "logind-shim",
-                                    buildList {
-                                        add(logindBin.absolutePath)
-                                        add("--bus-socket"); add(watchBusSock.absolutePath)
-                                        add("--uid"); add(launchUid.toString())
-                                        add("--auth-uid"); add(launchUid.toString())
-                                        add("--user"); add(launchUser)
-                                        add("--run-dir"); add(runDir)
-                                        add("--rootfs"); add(rootfs.rootfsDir.absolutePath)
-                                        add("--shutdown-file"); add(powerMarker.absolutePath)
-                                    },
-                                    launchUid,
-                                    launchGid,
-                                )
-                            }
-                            if (needGdm) {
-                                val switcherooOnly = useGdm3
-                                appendLog(
-                                    if (switcherooOnly) {
-                                        "[service] Attaching SwitcherooControl helper (gdm3 owns org.gnome.DisplayManager)"
-                                    } else {
-                                        "[service] Attaching opt-in gdm-shim (guest has gnome-shell)"
-                                    },
-                                )
-                                spawn(
-                                    "gdm-shim",
-                                    buildList {
-                                        add(gdmBin.absolutePath)
-                                        add("--bus-socket"); add(watchBusSock.absolutePath)
-                                        if (switcherooOnly) {
-                                            add("--switcheroo-only")
-                                        } else if (useSystemdPid1) {
-                                            add("--greetd-socket"); add("$runDir/guest-run/greetd.sock")
-                                        }
-                                        add("--run-dir"); add(runDir)
-                                        add("--rootfs"); add(rootfs.rootfsDir.absolutePath)
-                                        add("--auth-uid"); add(launchUid.toString())
-                                        if (!switcherooOnly) {
-                                            add("--ready-file"); add(gdmReadyMarker.absolutePath)
-                                        }
-                                        if (gpuCfg.path == "A" && gpuDeviceName.isNotBlank()) {
-                                            add("--gpu-name"); add(gpuDeviceName)
-                                        }
-                                    },
-                                    launchUid,
-                                    launchGid,
-                                )
-                            }
+                            appendLog("[service] Attaching logind-shim (uid=$launchUid, user=$launchUser)")
+                            spawn(
+                                "logind-shim",
+                                listOf(
+                                    logindBin.absolutePath,
+                                    "--bus-socket", systemBusSock.absolutePath,
+                                    "--uid", launchUid.toString(),
+                                    "--auth-uid", launchUid.toString(),
+                                    "--user", launchUser,
+                                    "--run-dir", runDir,
+                                    "--rootfs", rootfs.rootfsDir.absolutePath,
+                                    "--shutdown-file", powerMarker.absolutePath,
+                                ),
+                                launchUid,
+                                launchGid,
+                            )
                             return@Thread
                         }
                         attempts++
                         runCatching { Thread.sleep(100) }
                     }
                     if (running) {
-                        appendLog("[service] No system_bus_socket detected; skipping bus shims")
+                        appendLog("[service] No system_bus_socket detected; skipping logind-shim")
                     }
                 }, "bus-shim-watcher").start()
             }
@@ -531,7 +423,6 @@ class DesktopService : Service() {
             var loggedFrame = false
             var waylandLinesSeen = 0
             var sandboxLinesSeen = 0
-            var systemdLinesSeen = 0
             fun flushTraces() {
                 if (waylandTrace.exists()) {
                     val wlLines = runCatching { waylandTrace.readLines() }.getOrDefault(emptyList())
@@ -545,13 +436,6 @@ class DesktopService : Service() {
                     if (sbLines.size > sandboxLinesSeen) {
                         sbLines.drop(sandboxLinesSeen).forEach { appendLog("[linuxshim] sandbox $it") }
                         sandboxLinesSeen = sbLines.size
-                    }
-                }
-                if (systemdBootstrapLog.exists()) {
-                    val sdLines = runCatching { systemdBootstrapLog.readLines() }.getOrDefault(emptyList())
-                    if (sdLines.size > systemdLinesSeen) {
-                        sdLines.drop(systemdLinesSeen).forEach { appendLog("[linuxshim] $it") }
-                        systemdLinesSeen = sdLines.size
                     }
                 }
             }
@@ -804,6 +688,5 @@ class DesktopService : Service() {
         const val EXTRA_REFRESH_HZ = "refresh_hz"
         const val EXTRA_SEAMLESS = "seamless"
         const val EXTRA_APP_CMD = "app_cmd"
-        const val EXTRA_BOOT_MODE = "boot_mode"
     }
 }

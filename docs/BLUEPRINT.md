@@ -1,187 +1,201 @@
-# DroidLinux Architecture Blueprint & Master Plan
+# DroidLinux (`DL/`) & `dl` Desktop — Architecture Blueprint & Completion Roadmap
 
-DroidLinux is an unrooted, native `arm64` **multi-OS Linux runtime** on Android built in **Rust** with a thin Kotlin Android host shell. It uses a strict three-layer split: the Android app provides only a minimal hardware and boot host, the native shim layer provides the kernel-compatibility ABI (`linuxshim` + host bridges), and each guest OS rootfs image owns its own packages, login screen, session, audio stack, themes, icons, and apps.
+DroidLinux is an unrooted, native `arm64` **Hybrid Linux runtime host** on Android, paired with a standalone, portable, cross-platform custom Linux desktop environment (**`dl`**).
 
----
+- **`DL/`** *(this repo)*: thin Android host shell + `#![no_std]` kernel-compatibility runtime (`seccomp-BPF` + `SIGSYS` + `fakeroot-shm` + `logind-shim` + host AV/GPU bridges). **Distro-agnostic and DE-agnostic.**
+- **`../dl-desktop/`** *(separate Cargo workspace repo)*: **`dl`** — a real, Wayland-native, portrait-first/touch-first, Golden Gate-inspired Linux desktop environment targeting both **compatible Android hosts** and **conventional Linux computers**.
+- **First guest validation target:** clean, unmodified minimal **Debian `arm64`** rootfs (zero injected bridge files). A second non-Debian `arm64` distro is mandatory in Phase 6 to prove zero distro coupling.
 
-## 1. Non-Negotiable Principles & Constraints
-
-- **No root, no VM, no emulation**: zero `su`, `chroot()`, `mount()`, `CLONE_NEWUSER`, `binfmt_misc`, `ptrace`/`proot`, or QEMU.
-- **Native `arm64` execution**: `seccomp-BPF` + `SIGSYS` (`linuxshim`) intercepts only paths/credentials/IPC/exec/virtualization that the Android host kernel cannot serve directly.
-- **OS-agnostic host**: no distro-specific package managers, usernames, session scripts, or hardcoded resolutions inside the Android app.
-- **`#![no_std]` runtime safety**: `crates/shim-core` allocates zero heap memory and must never panic inside `SIGSYS` on its `512 KiB` `sigaltstack`.
-- **Android compatibility**: `compileSdk = 37`, `targetSdk = 37` (Android 17), `minSdk = 28`, Build-Tools `37.0.0`, all native `.so` `LOAD` segments `0x4000`-aligned.
-- **Engineering discipline**:
-  - One feature or fix per git commit (never squash entire phases).
-  - No guessing: capture concrete logs/syscall traces before changing runtime behavior.
-  - Keep Termux-verified facts distinct from on-device verified behavior.
-  - Never overwrite/rename `applicationId` (`dev.ubuntu.desktop`) without an explicit data-migration plan.
+> The archived Ubuntu + GNOME + `systemd` PID 1 + `gdm3` / `gdm-shim` prototype is preserved on git tag `archive/ubuntu-systemd-gdm3`. Generic kernel-compat fixes discovered during that work remain intact in `DL/`.
 
 ---
 
-## 2. Three-Layer System Architecture
+## 1. Non-Negotiable Principles & Security Invariants
 
-```mermaid
-flowchart TD
-    subgraph L1["Layer 1: Android Thin Boot Host (Kotlin + libdesktop_host.so)"]
-        UI["DesktopActivity / ExternalDisplayPresentation / InputHandler"]
-        SVC["DesktopService (Foreground Service, Categorized Logging)"]
-        RM["RootfsManager (OverlayFS Profiles, Tarball Extract, OsBootConfig)"]
-        WL["wayland-bridge (wayland-0, ANativeWindow / AHB)"]
-        GPU["gpu-host (gpu-host.sock, Turnip/Zink/Vulkan)"]
-        AV["aaudio.sock & vaapi.sock"]
-    end
-
-    subgraph L2["Layer 2: Kernel Compatibility Layer (linuxshim + Host Shims)"]
-        SHIM["linuxshim (seccomp-BPF, SIGSYS, VFS, OverlayFS, ELF64, FD_CLOEXEC)"]
-        FR["fakeroot-shm (memfd metadata arena)"]
-        LD["logind-shim (org.freedesktop.login1 on guest system D-Bus)"]
-        PF["preload-fastpath (optional LD_PRELOAD accelerator)"]
-    end
-
-    subgraph L3["Layer 3: Guest OS Rootfs Image (any arm64 Linux distro)"]
-        CONF["/etc/droidlinux/boot.conf"]
-        OS["Init / Login Manager / Session / Audio / Icons / Apps"]
-    end
-
-    UI --> SVC
-    SVC --> RM
-    SVC --> WL
-    SVC --> GPU
-    SVC --> AV
-    SVC --> SHIM
-    SVC --> LD
-    SHIM --> FR
-    SHIM --> PF
-    SHIM --> CONF
-    SHIM --> OS
-    OS --> WL
-    OS --> GPU
-    OS --> AV
-    OS --> LD
-```
-
-### Layer Responsibilities
-
-| Layer | Owns | Must NOT Own |
-|---|---|---|
-| **Android Host** (`android/`, `android-jni`, `wayland-bridge`, `gpu-host`) | Rootfs import/clear, direct RW disk layout, SAF `~/Android`, dynamic resolution & refresh rate, display/input/clipboard/audio/video/GPU sockets, `OsBootConfig` reading, categorized `session.log` | `apt`/`dnf`/`pacman`/`apk`, hardcoded `ubuntu`/`1000`, generated GNOME scripts, hardcoded `1280x720`/`60Hz` |
-| **Kernel Compat** (`shim-core`/`linuxshim`, `fakeroot-shm`, `logind-shim`, `gdm-shim`, `preload-fastpath`) | Syscall trap, userland `execve` + `FD_CLOEXEC`, `vfork`/`posix_spawn` COW isolation, direct RW VFS (`--rootfs`, optional OverlayFS retained in CLI), `/proc/*` virtualization, `SysV IPC` fallback, `SO_PEERCRED`, cross-distro `bwrap`/DRM/D-Bus compat, opt-in DM adapters (`gdm-shim` ↔ `greetd` + PAM) | Distro-specific desktop launch logic or package lists |
-| **OS Image** (deployed directly on disk, clean stock `.tar.xz`) | Standard Linux users/passwords, package manager, init/session/login manager (`GDM`/`SDDM`/`LightDM`/`greetd`), `PipeWire`/`PulseAudio`, themes/icons/wallpapers, apps | Android host UI or seccomp/JNI logic |
-
----
-
-## 3. Repository & Crate Map
-
-| Path | Role |
+| Principle | Requirement |
 |---|---|
-| `crates/host-probe` (`libhostprobe.so`) | Phase 0 kernel/SELinux/seccomp/GPU capability probe |
-| `crates/shim-core` (`liblinuxshim.so`) | `#![no_std]` seccomp-BPF + `SIGSYS` runtime, VFS, OverlayFS, ELF64 loader, `SysV` fallback |
-| `crates/fakeroot-shm` | `#![no_std]` `memfd` metadata arena + futex lock + `fakeroot.bin` persistence |
-| `crates/logind-shim` (`liblogindshim.so`) | Standalone or guest-bus `org.freedesktop.login1` D-Bus v1 daemon (`--auth-uid`) |
-| `crates/gdm-shim` (`libgdmshim.so`) | Opt-in OS-agnostic `org.gnome.DisplayManager` ↔ `greetd` D-Bus adapter (only attached when `gnome-shell` exists; zero rootfs files) |
-| `crates/wayland-bridge` | Wayland compositor (`wayland-0`), `aaudio.sock`, `vaapi.sock` |
-| `crates/android-jni` (`libdesktop_host.so`) | JNI bridge, `ANativeWindow`/`ASurfaceTransaction` presenter, pure-Rust `.tar`/`.gz`/`.xz` extractor |
-| `crates/gpu-host` (`libgpuhost.so`) | Vulkan GPU capability proxy (`turnip-zink-kgsl` on Adreno 830) |
-| `crates/preload-fastpath` (`libpreload_fastpath.so`) | Optional `LD_PRELOAD` userspace path/UID fast path |
-| `android/` | Kotlin thin boot host (`DesktopActivity`, `DesktopService`, `RootfsManager`, `InputHandler`, `ExternalDisplayPresentation`, `HostProbeActivity`, `NativeBridge`) |
-| `rootfs-scripts/` | Image-side preparation scripts (`prep-26.04.sh`, `check-packages.sh`) — reference OS recipe |
-| `tests/` | `run_host_probe.sh`, `test_bash.sh`, `test_shim_mini.sh`, `test_phase2.sh`, `test_wayland_bridge.py`, `stage_jni_libs.sh` |
+| **No root / VM / `ptrace` / emulation** | Zero `su`, `chroot()`, `mount()`, `CLONE_NEWUSER`, `binfmt_misc`, `ptrace`/`proot`, or QEMU. Normal syscalls execute directly on Android's Linux kernel via BPF `ALLOW`. |
+| **Rust-first (~90%)** | Portable runtime, IPC, compositor, window manager, shell, session daemon, and core logic live in Rust. Kotlin stays a narrow Android lifecycle/`Surface`/input/IME/SAF/notification/permission adapter. |
+| **Zero foreign kernel emulation** | Guest Linux binaries share Android's `aarch64` Linux kernel ABI directly; `shim-core` only intercepts paths, credentials, `execve`, SysV IPC fallback, and Android-blocked syscalls. |
+| **Distro & device independence** | No Ubuntu/Debian-only paths, package names, `systemd` PID 1 assumptions, or single-device hardcoding in `DL/` or `dl-core`. |
+| **Real desktop, real apps** | Genuine Wayland clients, real PTYs, real Linux files and permissions. Never simulate windows over a single screenshot or swap to a phone launcher skin. |
+| **Portrait-first desktop identity** | On smartphones, portrait is the primary workspace layout; landscape expands the **exact same** workspace preserving windows, focus, workspaces, dock state, and selection. |
+| **`#![no_std]` `SIGSYS` safety** | `crates/shim-core` performs zero heap allocations and must never panic inside `SIGSYS` on its `512 KiB` `sigaltstack`. |
+| **Safe IPC & host boundaries** | All local sockets live in `0700` runtime dirs with `SO_PEERCRED` verification. `dl-launcher.sock` exposes typed RPC only — **never** arbitrary shell command execution. |
+| **Android compatibility** | `compileSdk = 37`, `targetSdk = 37`, `minSdk = 28`, Build-Tools `37.0.0`, every native `.so` `LOAD` segment aligned to `0x4000` (`16 KiB`). |
+| **Data & upgrade safety** | Preserve `applicationId` (`dev.ubuntu.desktop`), `files/lower/`, `files/run/`, `files/fakeroot.bin` arena header layout, and existing `lib*.so` names unless an explicit reversible migration exists. |
+| **Evidence-driven engineering** | Distinguish static inspection, host unit tests, cross-compilation, emulator tests, and physical-device verification. Measure frame pacing, latency, CPU, and memory before claiming speedups. |
+| **Atomic commits** | Every feature and fix gets its own atomic commit (rollbacks and cleanups exempted). |
 
 ---
 
-## 4. OS Boot Contract (`/etc/droidlinux/boot.conf`)
+## 2. Two-Repository Architecture
 
-Any `arm64` Linux rootfs can provide `/etc/droidlinux/boot.conf` (OverlayFS `upper/` overrides `lower/`):
-
-```ini
-NAME=Ubuntu 26.04.1 LTS
-INIT=/bin/bash /usr/local/bin/droidlinux-session
-USER=ubuntu
-UID=1000
-GID=1000
-HOME=/home/ubuntu
-ROOT=0
+```text
+../
+├── DL/                              # Android Host & Hybrid Linux Runtime (8 crates)
+│   ├── crates/
+│   │   ├── host-probe/              # Kernel/SELinux/seccomp/GPU capability probe (libhostprobe.so)
+│   │   ├── shim-core/               # #![no_std] seccomp-BPF + SIGSYS + VFS + ELF64 (liblinuxshim.so)
+│   │   ├── fakeroot-shm/            # #![no_std] memfd arena + futex lock + pid_creds + fakeroot.bin
+│   │   ├── logind-shim/             # Multi-user org.freedesktop.login1 + user-scope socket (liblogindshim.so)
+│   │   ├── wayland-bridge/          # Legacy single-window bridge; keeps aaudio.sock & vaapi.sock AV bridges
+│   │   ├── android-jni/             # cdylib (libdesktop_host.so): JNI, ANativeWindow/AHB, tar/gz/xz extractor
+│   │   ├── gpu-host/                # GPU probe (Path A kgsl vs Path B stub) (libgpuhost.so)
+│   │   └── preload-fastpath/        # Optional LD_PRELOAD fast path (to be built vs guest glibc in Phase 6)
+│   ├── android/                     # Thin Kotlin host shell (pure Android framework APIs, zero AndroidX)
+│   ├── tests/                       # run_host_probe.sh, test_shim_mini.sh, test_phase2.sh, test_wayland_bridge.py
+│   └── docs/                        # BLUEPRINT.md, phase0-probe-results.md
+│
+└── dl-desktop/                      # Universal `dl` Desktop Environment (separate Cargo workspace)
+    ├── crates/
+    │   ├── dl-core/                 # Pure Rust: Platform traits, Capabilities, WM, LayoutEngine, DesignTokens
+    │   ├── dl-ipc/                  # Versioned length-framed typed RPC for dl-launcher.sock
+    │   ├── dl-compositor/           # Multi-client Wayland compositor + scene graph + Android/Linux backends
+    │   ├── dl-shell/                # Top Bar, Dock, Workspace, Chrome, Overview, Launcher, Quick Settings
+    │   └── dl-session/              # Guest daemon (dbus, pipewire, XDG discovery, app supervisor, dl-launcher.sock)
+    └── apps/                        # Phase 5 real Linux Wayland clients (toolkit chosen via prototype)
+        ├── dl-terminal/             # Real PTY, tabs, scrollback, touch/IME
+        ├── dl-files/                # Real Linux FS & permissions, tabs, split view, MIME associations
+        ├── dl-settings/             # Single ~/.config/dl/*.toml model, atomic writes, capability-gated
+        └── dl-monitor/              # Real /proc CPU, memory, storage, GPU, process list
 ```
 
-When omitted, `RootfsManager.resolveBootConfig()` auto-detects:
-1. `NAME` from `/etc/os-release` (`PRETTY_NAME`, then `NAME`, else `"Linux"`).
-2. Default user from `/etc/passwd` (first account with `uid` in `1000..65533`, else `root:0:0:/root`).
-3. `INIT` in order:
-   1. `/usr/local/bin/droidlinux-session`
-   2. `/usr/local/bin/droidlinux-gnome-session` (legacy Ubuntu 26.04.1 compatibility)
-   3. `/sbin/init`
-   4. `/bin/bash` or `/bin/sh`
+### Strict Dependency Direction
 
-`DesktopService` attaches `logind-shim` using the resolved `user`/`uid`/`gid` **only** if the guest brings up `files/run/system_bus_socket`.
+```text
+apps/* ──────► dl-ipc / freedesktop D-Bus
+dl-shell ────► dl-core ◄──── dl-compositor ◄──── host adapters (DL/android-jni | Linux DRM/KMS)
+dl-session ──► dl-ipc
+```
 
----
-
-## 5. Current Status Snapshot (2026-12-25)
-
-### Verified live on-device (Android 17, Adreno 830, Ubuntu 26.04.1 / GNOME Shell 50.1)
-- Host probe ready (`svc +4`, `anon/memfd RX`, `O_PATH`, `/dev/kgsl-3d0` RW, `SysV` fallback required).
-- `gpu-host` initializes Turnip/Zink on Adreno 830 (Vulkan `1.3.284`).
-- OverlayFS directory merging + canonical `/data/data` path resolution (`org.gnome.shell` schema, 91 XMLs).
-- `FD_CLOEXEC` enforcement on userland `execve` (eliminates GLib `g_spawn` / `dbus` / `ibus` / `gst-plugin-scanner` pipe deadlocks).
-- Guest system D-Bus + `logind-shim` (`--auth-uid 1000`) + `PipeWire` + `WirePlumber`.
-- Primary `Meta-0` headless GNOME Shell 50.1 + `mutter-devkit` streaming live to Android `SurfaceView`.
-- Dynamic active display resolution & refresh rate with hardware `SafeArea` (`displayCutout` + `RoundedCorner`, live `1080x2227 @ 60Hz`, borderless fullscreen, immersive system bars, bottom-end floating chip, live `wl_output`/`xdg_toplevel` reconfigure).
-- Full-screen blinking cursor surface fixed (cursor `32x32` surface separated from toplevel desktop surface).
-- Session persistence across minimize, resume, and Back (`last_frame` cached re-blit, `DesktopService.isRunning` UI restore, `OnBackInvokedDispatcher` `moveTaskToBack`, clean guest-exit handling, fresh-boot `XDG_RUNTIME_DIR` cleanup).
-- `ubuntushim` → `linuxshim` (`liblinuxshim.so`) rename, OS-agnostic `OsBootConfig`, and thin `DesktopService` / `RootfsManager` / UI (**M1 passed**).
-- `bwrap` + `glycin 2.1.5` SVG & icon rendering (**M2 passed**): ignoring finite `RLIMIT_AS`/`RLIMIT_DATA` caps (`prlimit64`/`setrlimit`) eliminated `-ENOMEM` on `execve("/usr/bin/bwrap")`, virtualizing `/proc/sys/kernel/overflow{uid,gid}` as `65534` eliminated `-EACCES`, and Android's `-EINVAL` on `clone(CLONE_NEW*)` triggers `glycin`'s unsandboxed fallback cleanly — zero `St-WARNING` errors, crisp top-bar and dock SVG icons.
-- Categorized, de-noised `session.log` + filter chips + raw `session-raw.log` fallback + `sandbox.log` syscall tracer.
-- Interactive desktop verified via direct touch: top-bar clock/calendar, Activities toggle, Power/Quick Settings dropdown, GNOME Settings, and wallpaper setting.
-
-### Termux-verified, pending on-device check
-- Clean service stop & return to launcher when the guest exits (`DesktopService.onStateChanged`), plus flushing `wayland.log`/`sandbox.log` before stopping (`e6b85cf`).
-- OS-managed `ROOT=1` boot (`DesktopService.kt` omits user identity flags and attaches `logind-shim --auth-uid 0`; clears all `user-*` runtime dirs on fresh boot).
-- `shim-core` `mlock*` no-op and BPF `NETLINK_AUDIT -> EPROTONOSUPPORT` (`f102bbb`), plus resetting caught signal handlers to `SIG_DFL` on userland `execve` (`ef2f3b3`, fixing `gtkgreet`/`python3` `SIGCHLD` `SIGSEGV`).
-- Dynamic multi-user `logind-shim` (`CreateSession` + `SCM_RIGHTS` FIFO fd, `ReleaseSession`, `GetUser`, `ListUsers`, signals, dynamic `user-<uid>` creation; `3f24514`).
-- Full US QWERTY XKB keymap, `wl_keyboard.modifiers`, and `InputEvent::TextCommit` in `wayland-bridge` (`e957afd`), plus Android `GuestImeView` + `Keys` chip button and expanded `androidKeyToEvdev` (`a2b4298`).
-- Guest Ubuntu 26.04.1 GDM-mode login + built-in OSK (guest-side only, zero Ubuntu logic in Android host): real `/usr/libexec/accounts-daemon` (`/org/freedesktop/Accounts/User1000`), `droidlinux-gdm-bridge` (`org.gnome.DisplayManager` → real `greetd` + PAM), `gnome-shell --headless --mode=gdm` + `mutter-devkit` (`RegisterSession`/`RegisterDisplay` clean, `1080x2227` shm frames), wrong-password rejection + valid-password auth + `c1 (_greetd) -> c2 (ubuntu)` session handoff, Ubuntu orange `gtkgreet` fallback, and `99_droidlinux-osk.gschema.override` (`screen-keyboard-enabled=true`).
-
-### Known open items
-- Tapping the top-bar orange screencast indicator (from `mutter-devkit`'s `RecordVirtual` stream) stops `Meta-0` and shuts down the session; will vanish once moving off `mutter-devkit` (**M5**).
-- Confirm whether `Show Applications` (9 dots) opens App Grid vs hides Overview (and check `ls /usr/share/applications` + minimal rootfs `ubuntu-wallpapers`).
-- Desktop currently uses software rendering (`LIBGL_ALWAYS_SOFTWARE=1` / `llvmpipe`), not `gpu-host` yet.
-- `25s` D-Bus activation timeout logged for `org.gnome.Shell.CalendarServer` and screencast service.
-- `apt` postinst previously logged `SIGSEGV`/`SIGILL` on `python3-ibus-1.0`/`ibus`/`gnome-keyring`/`gcr4` (deferred diagnostic).
-- `applicationId` is still `dev.ubuntu.desktop` (renaming wipes app data unless migrated carefully).
+`dl-core` and `dl-ipc` never import Android SDK classes, `shim-core`, Smithay, or distro-specific libraries.
 
 ---
 
-## 6. Ordered Roadmap (Direct Disk RW & Clean Multi-DE)
+## 3. Runtime Topology (Android Hybrid vs. Conventional Linux)
 
-Core rules: **Direct Disk RW** (`--rootfs`, real persistent disk writes like a laptop partition, avoiding OverlayFS complexity), **unmodified stock Linux rootfs tarballs** (zero `droidlinux-*` bridge files inside tarballs or permanently copied into rootfs), and **all Linux Desktop Environments** (no GNOME/GDM-only assumptions in the host).
+### Android Host Topology (Zero `SIGSYS` on Graphics, Input, or VSync)
 
-- **R1 — Direct Disk RW & Persistence Fix** *(done)*: `RootfsManager`/`DesktopService`/`DesktopActivity` switched to `--rootfs files/lower` (direct RW disk writes), canonical `lower_canon` populated, clean `"Clear Rootfs"` action.
-- **R2 — Host-Side Rust `gdm-shim`** *(done)*: `crates/gdm-shim` (`libgdmshim.so`) speaking `org.gnome.DisplayManager` ↔ `greetd` + `SessionOpened(ss)` + auto-login via `greetd` `[initial_session]`; `droidlinux-gdm-bridge` removed from rootfs tarball.
-- **R2.5 — Ptyxis & `systemd-run --user --scope`** *(done)*: Fixed `faccessat2(AT_EMPTY_PATH | AT_EACCESS)` in `shim-core` (`3979601`) and added minimal user-scope peer listener in `logind-shim` (`476d788`).
-- **S0–S4 — Experimental `systemd 259` PID 1 Stack** *(Termux-verified, dual-boot selectable in Settings; Hybrid remains default until on-device pass)*:
-  - Modularized `shim-core` with `pid_virt.rs` (virtual PID 1 + `PR_SET_CHILD_SUBREAPER` + `/proc/1/*`), `sandbox_stubs.rs` (`keyctl`/`fanotify_init`/`statmount`/`listmount`/`sethostname`/`bpf`/new mount API/`reboot`→`power_action`), `cgroup_vfs.rs` (`cgroup2fs` magic `0x63677270`, seeded control files, `tmpfs` magic `0x01021994` on `/run`), virtual `/proc/sys/*` (`hostname`, `cap_last_cap`, `ngroups_max`, `pid_max`, `threads-max`, `nr_open`, `osrelease`), `EPOLL_CTL` `-EPERM` fallback for synthetic procfs memfds, dummy `AF_UNIX` `SOCK_DGRAM` socket for `NETLINK_KOBJECT_UEVENT`, and `prctl` capability/securebit virtualization.
-  - Fixed `fakeroot-shm` cross-process futex deadlock (`FUTEX_WAIT`/`FUTEX_WAKE` on `MAP_SHARED` arena) and added shared `pid_creds[1024]` table for authentic `SO_PEERCRED` (host helpers like `gdm-shim` treated as `root` in `--pid1` mode).
-  - Termux verified (`5.5s` boot, zero rootfs edits): `dbus.service`, `systemd-journald.service`, `polkit.service`, `dl-logind.service` (`seat0`), `dl-accounts.service`, `dl-user1000.service` (`/run/user/1000/systemd/private` + `pipewire-0` + `bus`), real **`systemd-run --user --scope`** (`REAL_SCOPE_OK uid=1000`), and host **`gdm-shim`** claiming `org.gnome.DisplayManager` on unmodified `dbus.service` (`Properties.GetAll` + `OpenSession` via relative `system_bus_socket -> guest-run/dbus/system_bus_socket`).
-  - Wired S3/S4 into `RootfsManager.kt` (`service.d/10-droidlinux.conf`, per-service `20-droidlinux.conf` drop-ins, `dl-bootstrap.service`, `greetd-systemd.toml` honoring `AutomaticLogin`, runtime `systemd-greeter.sh` using stock-policy `Properties.Get`) and `DesktopService.kt` (no `logind-shim` in `systemd` mode, `gdm-shim` watching `guest-run/dbus/system_bus_socket` + `--greetd-socket`).
-  - Remaining: on-device verification of **systemd PID 1** boot/desktop/Ptyxis, then **S5** benchmark & **S6** cleanup of superseded shims (`logind-shim`, `gdm-shim` once DRM/udev land).
-- **R3 — Zero-Script Host Boot & Auto-Detection**: Move remaining guest boot glue (system D-Bus, audio, env, DM/session launch) into a generic runtime runner launched from `files/run/android-bridge/`, auto-detecting `greetd`/DMs and `/usr/share/{wayland,x}sessions/*.desktop`, and strip remaining `droidlinux-*` helpers from the Ubuntu tarball.
-- **R4 — Multi-DE & `logind-shim` Completeness**: Expand `logind-shim` (`GetSeat`, `TakeControl`, `Inhibit`, power/reboot, session switching) and verify multiple distros/DEs (GNOME, KDE Plasma, XFCE/Sway/Hyprland) on the exact same unmodified APK.
-- **R5 — Direct Wayland & GPU Acceleration (M4/M5)**: Wire Mesa/Vulkan/EGL to `gpu-host.sock` (Turnip/Zink Adreno 830, PanVK fallback) and `dmabuf`/`AHardwareBuffer` presentation; reduce `mutter-devkit` dependency where direct Wayland works.
-- **R6 — Multi-OS Image Manager & Polish**: Side-by-side deployed OS images on disk, backup/export, DE power-menu shutdown/reboot hookup, and optional `dev.ubuntu.desktop` → `dev.droidlinux.app` package migration.
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Android App Process (outside linuxshim)                                 │
+│  ├── Kotlin Host Shell (Activity/Service, Surface, SafeArea, IME,       │
+│  │   Touch/Pointer/Keys, ExternalDisplayPresentation, SAF, Clipboard,   │
+│  │   Battery/Network read-only capabilities, RootfsManager)             │
+│  ├── libdesktop_host.so (android-jni)                                   │
+│  │   ├── dl-compositor (embedded lib, single-threaded epoll/calloop)    │
+│  │   │   ├── dl-shell (in-process first; splittable to layer-shell)     │
+│  │   │   └── EGL/GLES on ANativeWindow + AChoreographer VSync           │
+│  │   │       (+ wl_shm fallback; dmabuf/AHardwareBuffer in Phase 6)     │
+│  │   ├── aaudio.sock  (NDK libaaudio.so low-latency PCM bridge)         │
+│  │   └── vaapi.sock   (NDK AMediaCodec hardware decode bridge)          │
+│  └── liblogindshim.so (attached once system_bus_socket appears)         │
+└───────────────────┬───────────────────────────────┬─────────────────────┘
+                    │ /run/android-bridge/wayland-0 │ dl-launcher.sock
+                    ▼ (SO_PEERCRED, 0700)           ▼ (SO_PEERCRED, 0700)
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Minimal Debian arm64 Rootfs (inside linuxshim, Direct Disk RW)          │
+│  ├── dl-session (executed from /run/android-bridge/; ZERO rootfs edits) │
+│  │   ├── system + session dbus-daemon                                   │
+│  │   ├── pipewire + wireplumber (audio routing)                         │
+│  │   ├── XDG .desktop / icon / MIME discovery + XDG autostart           │
+│  │   └── app lifecycle supervisor (PID tracking, clean shutdown)        │
+│  └── Real Linux Wayland Apps (dl-terminal, dl-files, browsers, etc.)    │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+### Conventional Linux Host Topology
+
+The exact same `dl-compositor`, `dl-shell`, `dl-session`, and `apps/*` compile into native `x86_64`/`aarch64` Linux binaries using:
+- **Display/input backend:** `DRM/KMS` + `GBM`/`EGL`/`GLES` + `libinput` + `udev` (with a nested window backend for fast development).
+- **Session integration:** standard `logind` or `seatd`, `PipeWire`, `NetworkManager`, `BlueZ`, and `org.freedesktop.Notifications` (gracefully optional via `PlatformCapabilities`).
+- **Legacy X11:** rootless `XWayland`.
 
 ---
 
-### Previous Milestones (Completed)
-- **M1 — Thin Host & `linuxshim` Baseline** *(PASSED 2026-12-25)*: Renamed `ubuntushim` → `linuxshim`, OS-agnostic `OsBootConfig`, fullscreen live desktop, minimize/resume persistence.
-- **M2 — Cross-Distro Sandbox / SVG / Icon Loading (`bwrap` & `glycin`)** *(PASSED 2026-12-25)*: Fixed `RLIMIT_AS`/`RLIMIT_DATA` caps (`6464266`) and virtualized `/proc/sys/kernel/overflow{uid,gid}` (`2c8f354`); crisp SVG icons with zero `St-WARNING`.
+## 4. Core Contracts & Design Decisions
+
+### 4.1 `dl-core` Platform Abstraction & Capabilities
+
+Host adapters expose **capabilities**, never platform identity:
+- `graphics`: `hardware_acceleration`, `dmabuf_import`, `explicit_sync`, `blur_supported`
+- `display`: `rotation`, `multiple_outputs`, `refresh_rate_control`, `safe_area_insets`
+- `input`: `touch`, `pointer`, `keyboard`, `stylus`
+- `system`: `audio`, `networking`, `battery`, `notifications`
+- `integration`: `clipboard`, `ime`, `file_portal`
+
+Shell features query capabilities at runtime and hide or explicitly mark unavailable controls — never fake host hardware control.
+
+### 4.2 Window Management & Portrait-First Layout Engine (`dl-core`)
+
+- **Window state machine:** `Created -> Mapped -> Focused | Unfocused | Minimized | Maximized | Fullscreen -> Closed` (explicit, event-driven, robust to client disconnect, honoring Wayland configure/ack).
+- **Floating default:** genuine overlapping windows with move, resize, snapping, z-order, always-on-top, modal parent/child, grouping, workspaces, and focus history (`Alt+Tab`). Optional split/tiled mode later.
+- **LayoutEngine inputs (never a portrait/landscape boolean):** logical width/height, scale/density, rotation, safe-area insets (cutouts/rounded corners), touch vs. pointer vs. keyboard availability, window count, min/max client sizes, and active workspace.
+- **Portrait-first rules:** keep Top Bar, Dock, and desktop background recognizably desktop-like on phones; touch-sized chrome & resize handles; preserve full geometry/workspace state across rotation and surface recreation; never force every app full-screen.
+
+### 4.3 `dl-ipc` Protocol (`dl-launcher.sock`)
+
+- **Transport:** Unix-domain stream socket in `files/run/` (`0700`), `SO_PEERCRED`-verified on accept.
+- **Framing:** fixed header (`magic = "DLIP"`, `version: u16`, `kind: u16`, `len: u32`) + bounded payload (no unbounded reads, strict max message size).
+- **Typed messages (zero arbitrary shell execution):**
+  - `Ping` / `Pong`
+  - `ListApps` → `AppsList { apps: Vec<AppEntry> }` (scanned inside guest from XDG `.desktop` + icon paths)
+  - `LaunchApp { desktop_id, args }` → `LaunchResult { instance_id, pid }`
+  - `OpenPath { path }` → MIME-resolved launch inside guest
+  - `RunInTerminal { command }` → explicit user-triggered terminal action (never triggered by search typing)
+  - `TerminateInstance { instance_id }` / `ListInstances`
+  - `RequestPower { action: PowerAction }` (`PowerOff`, `Reboot`, `Logout`)
+  - Events: `InstanceStarted`, `InstanceExited { instance_id, exit_code }`, `AppsChanged`
+- **No secrets or raw shell strings** on ordinary launcher RPCs.
+
+### 4.4 Compositor Engine & Rendering Strategy
+
+- **Engine selection gate (Phase 1):** run a time-boxed **Smithay** cross-compile spike on `aarch64-linux-android` checking dependency graph, C libs (`libxkbcommon`/EGL/GLES), Termux buildability, `.so` size, and `0x4000` `LOAD` alignment.
+  - Pass → lock **Smithay** (best long-term `DRM/KMS`, `libinput`, `xdg_popup`, `layer-shell`, `XWayland` conformance).
+  - Fail/hostile on Android → build a lean, single-threaded `epoll` compositor in `dl-compositor` reusing `dl-core` (which stays backend-agnostic).
+- **Eliminate known `wayland-bridge` bottlenecks in `dl-compositor`:**
+  1. Single-threaded `epoll`/`calloop` loop + `eventfd` input wakeup (eliminates per-client `16ms` idle polling wakeups).
+  2. Persistent `wl_shm_pool` mappings + dirty-rect upload to reusable `EGL/GLES` texture with shader swizzle (eliminates per-frame `mmap` → `Vec<u8>` (~9 MB @ 1080×2227) → `munmap` → CPU pixel loop).
+  3. `AChoreographer` VSync pacing for `wl_surface.frame` callbacks (supports LTPO 1–120+ Hz cleanly).
+  4. Native `wl_touch` dispatch alongside `wl_pointer` (stop forcing touch → pointer except in trackpad/HDMI mode).
+  5. Keep mutexes out of rendering/I/O critical paths so `surfaceDestroyed()` never stalls on a blit.
+- **Guest GPU acceleration (Phase 6, measured):**
+  - Path A (Adreno): `/dev/kgsl-3d0` + `/dev/dma_heap/system` + Turnip KGSL (`libvulkan_freedreno_kgsl.so`, re-verified against Debian `glibc` sonames) → `zwp_linux_dmabuf_v1` → `AHardwareBuffer` / `ASurfaceTransaction`.
+  - Path B (Mali / non-Adreno): software `llvmpipe` fallback until a real Vulkan-to-Vulkan proxy is implemented in `gpu-host` (resident `gpu-host` daemon is **not** spawned until Path B proxy exists).
+
+### 4.5 OS Boot Contract (`/etc/dl/boot.conf` or legacy `/etc/droidlinux/boot.conf`)
+
+Optional INI keys: `NAME`, `INIT`, `USER`, `UID`, `GID`, `HOME`, `SHELL`, `ROOT`, `ENV`. When omitted, `RootfsManager.resolveBootConfig()` reads `/etc/os-release`, picks the first user with `uid` in `1000..65533` from `/etc/passwd` (else `root:0`), and prefers `/usr/local/bin/dl-session` → `/usr/local/bin/droidlinux-session` → `/sbin/init` → shell.
 
 ---
 
-## 7. Verification Checklist (Every Build)
+## 5. Design System (`dl-core::tokens` & `~/.config/dl/`)
 
-1. Run targeted Rust/script tests (`tests/test_shim_mini.sh`, `tests/test_wayland_bridge.py`, `tests/test_phase2.sh`, `bash -n`).
-2. Confirm `readelf -lW` `LOAD` segment alignment is `0x4000` (or `0x10000`) on every modified `.so`.
-3. Confirm APK `lib/arm64-v8a/*.so` SHA-256 hashes match `target/aarch64-linux-android/release/`.
-4. Verify APK V2 signature with `apksigner.jar`.
-5. Keep git commits atomic (one feature/fix per commit) and never include `jniLibs/**/*.so` or build artifacts.
+- **Direction:** refined translucent floating surfaces, crisp typography, subtle shadows, adaptive light/dark appearance, smooth interruptible motion — original `dl` branding and assets only.
+- **Restrained materials:** translucency/blur are capability-gated; always maintain text contrast, low overdraw, and graceful flat fallback under low-memory / thermal / software-renderer conditions.
+- **Portable versioned config (`~/.config/dl/`, atomic writes with validation & default recovery):** `desktop.toml`, `appearance.toml`, `windows.toml`, `workspaces.toml`, `shortcuts.toml`, `input.toml`, `platform.toml`.
+
+---
+
+## 6. Completion Roadmap & Exit Gates
+
+| Phase | Scope | Exit Gate |
+|---|---|---|
+| **0. Stabilize `DL/`** | Remove `gdm-shim`, `--pid1` (`pid_virt.rs`, `cgroup_vfs.rs`), `gdm3`, dead `greetd` helpers, duplicate Ubuntu scripts; fix `logind-shim` static `LockedHint`; set `test = false` on `linuxshim` bin; drop idle `gpu-host` spawn & Bionic `libpreload_fastpath.so` staging; generalize `test_bash.sh`; remove `/home/ubuntu/Android` fallback; preserve all generic kernel-compat fixes & `fakeroot.bin` ABI. | Release build (0 warnings), `0x4000` alignment check, `cargo test --workspace`, `test_shim_mini.sh`, `test_phase2.sh`, `test_wayland_bridge.py`, and `gpu-host --probe` all pass; clean commits on `feat/droidlinux-de`. |
+| **1. `../dl-desktop` Core + Spike** | Create `../dl-desktop` repo & Cargo workspace: `dl-core` (capabilities, WM state machine, portrait-first floating `LayoutEngine`, `DesignTokens`, unit tests) + `dl-ipc` (typed framed RPC codec + tests) + time-boxed **Smithay `aarch64-linux-android` cross-compile spike**. | `dl-core` & `dl-ipc` unit tests pass on host; Smithay vs. custom `epoll` compositor decision locked with real build output. |
+| **2. Vertical Slice: Multi-Client `dl-compositor`** | Implement `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat` (real `wl_touch` + `wl_pointer` + keyboard/XKB), `wl_output`, `xdg_wm_base`/`xdg_surface`/`xdg_toplevel` (floating default)/`xdg_popup`, `wl_data_device`, `wlr-layer-shell`, `xdg-decoration`, `fractional-scale`, `viewporter`, `zwp_text_input_v3`. Wire Android backend (`EGL/GLES` on `ANativeWindow` + `AChoreographer` VSync, `wl_shm` fallback) + Linux nested dev window. | **Vertical slice gate:** 1–2 real Wayland clients float, overlap, focus, move/resize, receive touch + pointer + IME, close cleanly, and survive rotation, background/resume, and client crash on real hardware. |
+| **3. `dl-session` + Minimal Debian `arm64`** | Replace `dl-session.sh` placeholder with Rust `dl-session` executed from `/run/android-bridge/` inside an unmodified minimal Debian `arm64` rootfs. Supervise `dbus-daemon`, `pipewire`/`wireplumber`, XDG `.desktop`/icon/MIME scan, autostart, app lifecycle, and `dl-launcher.sock`. | Host fetches real Debian apps/icons over `dl-launcher.sock`, launches and terminates them cleanly; zero files added to the Debian tarball. |
+| **4. `dl-shell` (Portrait-First Desktop)** | Build behind compositor-independent interfaces (in-process first, splittable to `wlr-layer-shell` later): persistent Workspace, Top Bar, Dock, touch-friendly floating window chrome, Overview & Workspaces, Launcher & Universal Search (explicit terminal run action), Quick Settings (capability-gated), and `org.freedesktop.Notifications`. | Coherent portrait-first desktop expanding smoothly to landscape, tablet, and HDMI `ExternalDisplayPresentation` on device. |
+| **5. Built-in Real Linux Apps** | Prototype **Slint vs. Iced vs. custom** on one tiny Wayland/touch/IME client before locking toolkit. Build `dl-terminal` (real PTY), `dl-files` (real FS/permissions/MIME), `dl-settings` (`~/.config/dl/*.toml`), and `dl-monitor` (real `/proc` telemetry). Later: editor, image viewer, archive manager, package-manager-adapter software center. | All 4 core apps run identically as real Wayland clients on Android (Debian) and conventional Linux. |
+| **6. GPU Zero-Copy, AV Plugins, Fast Path & Portability** | Adreno Path A Turnip/Zink + `zwp_linux_dmabuf_v1` + `AHardwareBuffer`/`ASurfaceTransaction` (with measured FPS/latency/CPU/power); guest PipeWire/`AAudio` & `VA-API`/`AMediaCodec` plugins; Debian-`glibc` `preload-fastpath` (fixing path-boundary bug); Mali Path B Vulkan proxy; Linux `DRM/KMS` + `libinput` + rootless `XWayland` + `.desktop` session packaging; **2nd non-Debian `arm64` distro test**. | Measured benchmarks (no guessed percentages); unmodified APK boots 2+ Linux distros cleanly; Android and conventional Linux validated separately. |
+
+---
+
+## 7. Known Gaps & Open Items (Honest Baseline)
+
+- **Hard unrooted Android ceiling (unchanged):** no real kernel namespaces (Docker/Podman), `cgroup v2`, `udev`, kernel modules, real multi-user kernel isolation, or `/dev/dri/renderD128`.
+- **Android Gradle build in Termux:** `./gradlew` is not present in `android/` and `gradle` is not on `PATH`; restore/document Gradle invocation so Kotlin compilation and APK signing run reproducibly.
+- **Turnip KGSL on Debian:** verify `assets/gpu/libvulkan_freedreno_kgsl.so` (`ubuntu-resolute` stamp) and `hasTurnipKgslGuestDeps()` (`libdisplay-info.so.3`, etc.) against Debian `arm64`'s `glibc` during Phase 3.
+- **Legacy `handler.rs` decomposition:** `crates/shim-core/src/handler.rs` (~2.8k LOC) still repeats `readlinkat("/proc/self/fd/...")` in 6 spots; extract a small helper when next modifying it and add targeted regression tests for `execve` sibling-thread exit, `AF_UNIX` `sendmsg`/`sendto` rewrite, `mknodat` FIFO, `statx` `makedev`, and `FD_CLOEXEC`.
+- **`nativeResetOverlay` naming:** still named for OverlayFS though used to wipe Direct RW `rootfsDir`; keep ABI name until a coordinated `NativeBridge` cleanup.
