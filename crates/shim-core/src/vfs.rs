@@ -364,7 +364,7 @@ impl VfsState {
         out: &mut [u8; PATH_MAX_LEN],
     ) -> Result<Option<(ResolvedKind, usize)>, isize> {
         // Direct device nodes required for POSIX & Adreno/Mali graphics
-        const DIRECT_DEVS: [&[u8]; 8] = [
+        const DIRECT_DEVS: [&[u8]; 9] = [
             b"/dev/null",
             b"/dev/zero",
             b"/dev/urandom",
@@ -373,6 +373,7 @@ impl VfsState {
             b"/dev/ptmx",
             b"/dev/kgsl-3d0",
             b"/dev/mali0",
+            b"/dev/dma_heap/system",
         ];
         for dev in DIRECT_DEVS {
             if eq_bytes(norm, dev) {

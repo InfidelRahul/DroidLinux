@@ -65,6 +65,7 @@ fn translate_path(raw: *const c_char, out: &mut [u8; PATH_MAX]) -> Option<*const
         b"/dev/ptmx",
         b"/dev/kgsl-3d0",
         b"/dev/mali0",
+        b"/dev/dma_heap/system",
         b"/proc",
         b"/sys",
     ];
