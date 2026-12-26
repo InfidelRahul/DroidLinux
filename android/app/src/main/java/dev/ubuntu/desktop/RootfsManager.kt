@@ -1244,7 +1244,7 @@ class RootfsManager(private val context: Context) {
                 echo "[systemd] starting gdm.service (Ubuntu GDM3)"
                 rm -f /run/android-bridge/gdm-debug.log /run/android-bridge/gdm-syslog.log
                 touch /run/android-bridge/gdm-debug.log && chmod 0666 /run/android-bridge/gdm-debug.log
-                if [ ! -e /run/systemd/journal/dev-log ] && command -v python3 >/dev/null 2>&1; then
+                if [ "$(systemctl is-active systemd-journald.service 2>/dev/null || true)" != "active" ] && command -v python3 >/dev/null 2>&1; then
                     mkdir -p /run/systemd/journal
                     python3 -u -c '
 import os, socket
