@@ -314,6 +314,43 @@ pub extern "C" fn main(
         init_guest_run_root(run_dir);
     }
 
+    // Seed virtual hostname from guest /etc/hostname so uname()/PS1 show the OS hostname.
+    if state.vfs.rootfs_host_len > 0 {
+        let mut hn_path = [0u8; PATH_MAX_LEN];
+        if let Some(p1) = copy_slice(&mut hn_path, 0, &state.vfs.rootfs_host[..state.vfs.rootfs_host_len]) {
+            if let Some(p2) = copy_slice(&mut hn_path, p1, b"/etc/hostname") {
+                if p2 < hn_path.len() {
+                    hn_path[p2] = 0;
+                    let fd = unsafe {
+                        shim_core::syscall::sc4(
+                            SYS_OPENAT,
+                            AT_FDCWD as usize,
+                            hn_path.as_ptr() as usize,
+                            O_RDONLY | O_CLOEXEC,
+                            0,
+                        )
+                    };
+                    if fd >= 0 {
+                        let mut buf = [0u8; 65];
+                        let n = unsafe {
+                            shim_core::syscall::sc3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, 64)
+                        };
+                        unsafe { let _ = sc1(SYS_CLOSE, fd as usize); }
+                        if n > 0 {
+                            let mut end = n as usize;
+                            while end > 0 && matches!(buf[end - 1], b'\n' | b'\r' | b' ' | b'\t') {
+                                end -= 1;
+                            }
+                            if end > 0 {
+                                let _ = state.hostname.set(buf.as_ptr(), end);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if do_dns_sync {
         sync_dns_resolv_conf(&state.vfs, b"");
     }

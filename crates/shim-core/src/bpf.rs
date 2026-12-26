@@ -90,6 +90,7 @@ pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
     SYS_GETGROUPS,
     SYS_CAPGET,
     SYS_CAPSET,
+    SYS_UNAME,
     // Network, mount & sandbox namespace tracing
     SYS_BIND,
     SYS_CONNECT,

@@ -2141,6 +2141,24 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             // reject epoll_ctl with -EPERM; accept silently in --pid1 mode for journald.
             if rc == -EPERM && state.pid_virt.enabled { 0 } else { rc }
         }
+        SYS_UNAME => {
+            let rc = sc1(SYS_UNAME, a[0]);
+            if rc == 0 && a[0] != 0 {
+                // struct utsname.nodename lives at offset 65..130 (65 bytes, NUL-terminated).
+                let node = (a[0] as *mut u8).add(65);
+                let mut i = 0usize;
+                let hlen = state.hostname.len.min(64);
+                while i < hlen {
+                    *node.add(i) = state.hostname.buf[i];
+                    i += 1;
+                }
+                while i < 65 {
+                    *node.add(i) = 0;
+                    i += 1;
+                }
+            }
+            rc
+        }
         SYS_CAPSET => 0,
 
         // Sockets: dummy uevent socket + Unix path rewrite + non-root bind port < 1024 remap
