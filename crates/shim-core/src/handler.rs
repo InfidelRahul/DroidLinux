@@ -2143,25 +2143,50 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             }
         }
         SYS_MKNODAT => {
-            // Unprivileged Android cannot create device nodes; record fakeroot metadata when available.
-            if let Ok((ResolvedKind::HostPath, _, _)) =
-                resolve_simple(state, a[0] as i32, a[1] as *const u8, false, true, &mut h1, &mut g1)
-            {
-                let fd = sc4(SYS_OPENAT, AT_FDCWD as usize, h1.as_ptr() as usize, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600);
-                if fd >= 0 {
-                    if let Some(set_hook) = state.set_hook {
-                        let mut st = Stat::default();
-                        if sc2(SYS_FSTAT, fd as usize, &mut st as *mut Stat as usize) == 0 {
-                            set_hook(st.st_dev, st.st_ino, state.creds.euid, state.creds.egid, a[2] as u32, a[3] as u64, 0b1111);
+            // Unprivileged Android cannot create device nodes, but real FIFOs (S_IFIFO)
+            // are permitted and required for blocking open/poll/EOF semantics (e.g.
+            // gnome-session-leader-fifo). Fall back to fakeroot metadata only on -EPERM.
+            match resolve_simple(state, a[0] as i32, a[1] as *const u8, false, true, &mut h1, &mut g1) {
+                Ok((ResolvedKind::HostPath, _, gl1)) => {
+                    if state.vfs.overlay_active {
+                        let (parent, _) = crate::vfs::split_parent_base(&g1[..gl1]);
+                        let _ = state.vfs.ensure_upper_dir(parent);
+                        state.vfs.clear_whiteout(&g1[..gl1]);
+                    }
+                    let ftype = (a[2] as u32) & S_IFMT;
+                    let fifo_rc = if ftype == S_IFIFO {
+                        sc4(SYS_MKNODAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2] & ((S_IFMT as usize) | 0o0777), 0)
+                    } else {
+                        -EPERM
+                    };
+                    if fifo_rc == 0 {
+                        if let Some(set_hook) = state.set_hook {
+                            let mut st = Stat::default();
+                            if sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, h1.as_ptr() as usize, &mut st as *mut Stat as usize, AT_SYMLINK_NOFOLLOW) == 0 {
+                                set_hook(st.st_dev, st.st_ino, state.creds.euid, state.creds.egid, (st.st_mode & S_IFMT) | (a[2] as u32 & 0o7777), 0, 0b0111);
+                            }
+                        }
+                        0
+                    } else if fifo_rc != -EPERM {
+                        fifo_rc
+                    } else {
+                        let fd = sc4(SYS_OPENAT, AT_FDCWD as usize, h1.as_ptr() as usize, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600);
+                        if fd >= 0 {
+                            if let Some(set_hook) = state.set_hook {
+                                let mut st = Stat::default();
+                                if sc2(SYS_FSTAT, fd as usize, &mut st as *mut Stat as usize) == 0 {
+                                    set_hook(st.st_dev, st.st_ino, state.creds.euid, state.creds.egid, a[2] as u32, a[3] as u64, 0b1111);
+                                }
+                            }
+                            let _ = sc1(SYS_CLOSE, fd as usize);
+                            0
+                        } else {
+                            fd
                         }
                     }
-                    let _ = sc1(SYS_CLOSE, fd as usize);
-                    0
-                } else {
-                    fd
                 }
-            } else {
-                -EPERM
+                Ok(_) => -EPERM,
+                Err(e) => e,
             }
         }
         SYS_FCHMOD => {
