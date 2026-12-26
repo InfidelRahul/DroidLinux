@@ -565,10 +565,11 @@ fn do_openat(
 
     let fd = match kind {
         ResolvedKind::ProcMounts => open_synthetic_proc_mounts(&state.vfs),
-        ResolvedKind::ProcOverflowId => open_synthetic_proc_overflow_id(),
-        ResolvedKind::ProcHostname => open_synthetic_proc_hostname(&state.hostname.buf[..state.hostname.len]),
-        ResolvedKind::ProcSysConst(id) => open_synthetic_proc_sys_const(id),
+        ResolvedKind::ProcOverflowId => open_synthetic_proc_overflow_id(&state.vfs),
+        ResolvedKind::ProcHostname => open_synthetic_proc_hostname(&state.vfs, &state.hostname.buf[..state.hostname.len]),
+        ResolvedKind::ProcSysConst(id) => open_synthetic_proc_sys_const(&state.vfs, id),
         ResolvedKind::ProcStatus(pid) => open_synthetic_proc_status(
+            &state.vfs,
             pid,
             &state.creds,
             state.guest_no_new_privs,
@@ -577,7 +578,7 @@ fn do_openat(
         ResolvedKind::ProcSelfCmdline => open_synthetic_proc_cmdline(&state.vfs),
         ResolvedKind::ProcSelfComm => open_synthetic_proc_comm(&state.vfs),
         ResolvedKind::ProcSelfMaps => open_synthetic_proc_maps(&state.vfs),
-        ResolvedKind::ProcSelfAuxv => open_synthetic_proc_auxv(state.loader.auxv_bytes()),
+        ResolvedKind::ProcSelfAuxv => open_synthetic_proc_auxv(&state.vfs, state.loader.auxv_bytes()),
         ResolvedKind::ProcSelfExe => {
             // Opening /proc/self/exe resolves to the virtual guest executable path on host.
             let exe_len = state.vfs.exe_len;
@@ -671,7 +672,7 @@ fn do_openat(
                     return if is_maps {
                         open_synthetic_proc_maps(&state.vfs)
                     } else {
-                        open_synthetic_proc_auxv(state.loader.auxv_bytes())
+                        open_synthetic_proc_auxv(&state.vfs, state.loader.auxv_bytes())
                     };
                 }
             }
@@ -1779,11 +1780,11 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                             Ok((ResolvedKind::ProcSelfCmdline, _, _)) => open_synthetic_proc_cmdline(&state.vfs),
                             Ok((ResolvedKind::ProcSelfComm, _, _)) => open_synthetic_proc_comm(&state.vfs),
                             Ok((ResolvedKind::ProcSelfMaps, _, _)) => open_synthetic_proc_maps(&state.vfs),
-                            Ok((ResolvedKind::ProcSelfAuxv, _, _)) => open_synthetic_proc_auxv(state.loader.auxv_bytes()),
-                            Ok((ResolvedKind::ProcOverflowId, _, _)) => open_synthetic_proc_overflow_id(),
-                            Ok((ResolvedKind::ProcHostname, _, _)) => open_synthetic_proc_hostname(&state.hostname.buf[..state.hostname.len]),
-                            Ok((ResolvedKind::ProcStatus(pid), _, _)) => open_synthetic_proc_status(pid, &state.creds, state.guest_no_new_privs, state.pid_virt.enabled),
-                            Ok((ResolvedKind::ProcSysConst(id), _, _)) => open_synthetic_proc_sys_const(id),
+                            Ok((ResolvedKind::ProcSelfAuxv, _, _)) => open_synthetic_proc_auxv(&state.vfs, state.loader.auxv_bytes()),
+                            Ok((ResolvedKind::ProcOverflowId, _, _)) => open_synthetic_proc_overflow_id(&state.vfs),
+                            Ok((ResolvedKind::ProcHostname, _, _)) => open_synthetic_proc_hostname(&state.vfs, &state.hostname.buf[..state.hostname.len]),
+                            Ok((ResolvedKind::ProcStatus(pid), _, _)) => open_synthetic_proc_status(&state.vfs, pid, &state.creds, state.guest_no_new_privs, state.pid_virt.enabled),
+                            Ok((ResolvedKind::ProcSysConst(id), _, _)) => open_synthetic_proc_sys_const(&state.vfs, id),
                             _ => open_synthetic_proc_mounts(&state.vfs),
                         };
                         if mfd < 0 { mfd } else {

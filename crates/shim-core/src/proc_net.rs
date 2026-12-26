@@ -4,6 +4,114 @@
 use crate::abi::*;
 use crate::syscall::*;
 use crate::vfs::VfsState;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static SYNTHETIC_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Unlinked read-only backing file pair for synthetic `/proc/*` files.
+/// Android 15 SELinux blocks reopening `memfd` via `/proc/self/fd/<fd>`, and `memfd_create()`
+/// always yields `O_RDWR`, causing Chromium to trap (`SIGTRAP`, Error code: 5) when asserting
+/// `(fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY` on `/proc/self/status`.
+/// Opening a unique `run_dir` file `O_RDONLY`, unlinking it immediately, writing via `wr_fd`,
+/// and returning `rd_fd` gives authentic kernel `O_RDONLY` + `pread`/`lseek` with zero leaks.
+struct SyntheticFile {
+    wr_fd: i32,
+    rd_fd: i32,
+    is_memfd: bool,
+}
+
+impl SyntheticFile {
+    fn open(run_dir: &[u8], name_nul: &[u8]) -> Result<Self, isize> {
+        if !run_dir.is_empty() && run_dir.len() + 48 < PATH_MAX_LEN {
+            let pid = unsafe { sc0(SYS_GETPID) } as u64;
+            let tid = unsafe { sc0(SYS_GETTID) } as u64;
+            let mut pbuf = [0u8; 20];
+            let mut tbuf = [0u8; 20];
+            let mut sbuf = [0u8; 20];
+            let mut path = [0u8; PATH_MAX_LEN];
+            let mut attempt = 0u32;
+            while attempt < 8 {
+                let seq = SYNTHETIC_SEQ.fetch_add(1, Ordering::Relaxed);
+                let Some(_end) = copy_slice(&mut path, 0, run_dir)
+                    .and_then(|p| copy_slice(&mut path, p, b"/.syn-"))
+                    .and_then(|p| copy_slice(&mut path, p, fmt_u64(pid, &mut pbuf)))
+                    .and_then(|p| copy_slice(&mut path, p, b"-"))
+                    .and_then(|p| copy_slice(&mut path, p, fmt_u64(tid, &mut tbuf)))
+                    .and_then(|p| copy_slice(&mut path, p, b"-"))
+                    .and_then(|p| copy_slice(&mut path, p, fmt_u64(seq, &mut sbuf)))
+                    .and_then(|p| copy_slice(&mut path, p, b"\0"))
+                else {
+                    break;
+                };
+                let wr = unsafe {
+                    sc4(
+                        SYS_OPENAT,
+                        AT_FDCWD as usize,
+                        path.as_ptr() as usize,
+                        O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC,
+                        0o600,
+                    )
+                };
+                if wr == -EEXIST {
+                    attempt += 1;
+                    continue;
+                }
+                if wr < 0 {
+                    break;
+                }
+                let rd = unsafe {
+                    sc4(
+                        SYS_OPENAT,
+                        AT_FDCWD as usize,
+                        path.as_ptr() as usize,
+                        O_RDONLY | O_CLOEXEC,
+                        0,
+                    )
+                };
+                unsafe {
+                    let _ = sc3(SYS_UNLINKAT, AT_FDCWD as usize, path.as_ptr() as usize, 0);
+                }
+                if rd >= 0 {
+                    return Ok(Self {
+                        wr_fd: wr as i32,
+                        rd_fd: rd as i32,
+                        is_memfd: false,
+                    });
+                }
+                unsafe { let _ = sc1(SYS_CLOSE, wr as usize); }
+                break;
+            }
+        }
+        let fd = unsafe {
+            sc2(
+                SYS_MEMFD_CREATE,
+                name_nul.as_ptr() as usize,
+                MFD_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(fd);
+        }
+        Ok(Self {
+            wr_fd: fd as i32,
+            rd_fd: fd as i32,
+            is_memfd: true,
+        })
+    }
+
+    fn write_all(&self, data: &[u8]) {
+        write_all_fd(self.wr_fd, data);
+    }
+
+    fn finish(self) -> isize {
+        if self.is_memfd {
+            let _ = unsafe { sc3(SYS_LSEEK, self.wr_fd as usize, 0, SEEK_SET) };
+        } else {
+            let _ = unsafe { sc1(SYS_CLOSE, self.wr_fd as usize) };
+        }
+        self.rd_fd as isize
+    }
+}
 
 pub const DEFAULT_UID: u32 = 1000;
 pub const DEFAULT_GID: u32 = 1000;
@@ -268,18 +376,8 @@ impl SysvFallback {
     }
 }
 
-/// Create a synthetic `/proc/mounts` `memfd` backed by real `statfs` check on rootfs.
+/// Create a synthetic `/proc/mounts` read-only fd backed by real `statfs` check on rootfs.
 pub fn open_synthetic_proc_mounts(vfs: &VfsState) -> isize {
-    let fd = unsafe {
-        sc2(
-            SYS_MEMFD_CREATE,
-            b"proc-mounts\0".as_ptr() as usize,
-            MFD_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return fd;
-    }
     let mut sfs = StatFs::default();
     let _ = unsafe {
         sc2(
@@ -323,51 +421,45 @@ tmpfs /run/android-bridge tmpfs rw,nosuid,nodev,mode=0700 0 0\n";
         push!(b"cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate 0 0\n");
     }
 
-    let _ = unsafe { sc3(SYS_WRITE, fd as usize, line.as_ptr() as usize, pos) };
-    let _ = unsafe { sc3(SYS_LSEEK, fd as usize, 0, SEEK_SET) };
-    fd
+    open_synthetic_bytes(&vfs.run_dir_host[..vfs.run_dir_len], b"proc-mounts\0", &line[..pos])
 }
 
-/// Create a synthetic `/proc/sys/kernel/overflowuid` or `overflowgid` `memfd` returning
+/// Create a synthetic `/proc/sys/kernel/overflowuid` or `overflowgid` read-only fd returning
 /// Linux's default `65534` (`nobody`/`nogroup`) so tools like `bwrap` do not fail with `-EACCES`.
-pub fn open_synthetic_proc_overflow_id() -> isize {
-    open_synthetic_bytes(b"proc-overflow-id\0", b"65534\n")
+pub fn open_synthetic_proc_overflow_id(vfs: &VfsState) -> isize {
+    open_synthetic_bytes(&vfs.run_dir_host[..vfs.run_dir_len], b"proc-overflow-id\0", b"65534\n")
 }
 
-/// Create a synthetic `memfd` backed by arbitrary bytes (rewound to offset 0).
-pub fn open_synthetic_bytes(name_nul: &[u8], content: &[u8]) -> isize {
-    let fd = unsafe {
-        sc2(
-            SYS_MEMFD_CREATE,
-            name_nul.as_ptr() as usize,
-            MFD_CLOEXEC,
-        )
+/// Create a synthetic read-only file backed by arbitrary bytes (positioned at offset 0).
+pub fn open_synthetic_bytes(run_dir: &[u8], name_nul: &[u8], content: &[u8]) -> isize {
+    let sf = match SyntheticFile::open(run_dir, name_nul) {
+        Ok(sf) => sf,
+        Err(e) => return e,
     };
-    if fd < 0 {
-        return fd;
+    if !content.is_empty() {
+        sf.write_all(content);
     }
-    let _ = unsafe { sc3(SYS_WRITE, fd as usize, content.as_ptr() as usize, content.len()) };
-    let _ = unsafe { sc3(SYS_LSEEK, fd as usize, 0, SEEK_SET) };
-    fd
+    sf.finish()
 }
 
-/// Create a synthetic `/proc/sys/kernel/hostname` `memfd`.
-pub fn open_synthetic_proc_hostname(hostname: &[u8]) -> isize {
+/// Create a synthetic `/proc/sys/kernel/hostname` read-only fd.
+pub fn open_synthetic_proc_hostname(vfs: &VfsState, hostname: &[u8]) -> isize {
     let mut buf = [0u8; 66];
     let n = hostname.len().min(64);
     buf[..n].copy_from_slice(&hostname[..n]);
     buf[n] = b'\n';
-    open_synthetic_bytes(b"proc-hostname\0", &buf[..n + 1])
+    open_synthetic_bytes(&vfs.run_dir_host[..vfs.run_dir_len], b"proc-hostname\0", &buf[..n + 1])
 }
 
-/// Create a synthetic `/proc/sys/*` constant `memfd` for values Android SELinux denies.
-pub fn open_synthetic_proc_sys_const(id: u8) -> isize {
+/// Create a synthetic `/proc/sys/*` constant read-only fd for values Android SELinux denies.
+pub fn open_synthetic_proc_sys_const(vfs: &VfsState, id: u8) -> isize {
+    let rd = &vfs.run_dir_host[..vfs.run_dir_len];
     match id {
-        0 => open_synthetic_bytes(b"proc-cap-last\0", b"40\n"),
-        1 => open_synthetic_bytes(b"proc-ngroups\0", b"65536\n"),
-        2 => open_synthetic_bytes(b"proc-pid-max\0", b"4194304\n"),
-        3 => open_synthetic_bytes(b"proc-threads-max\0", b"131072\n"),
-        4 => open_synthetic_bytes(b"proc-nr-open\0", b"1048576\n"),
+        0 => open_synthetic_bytes(rd, b"proc-cap-last\0", b"40\n"),
+        1 => open_synthetic_bytes(rd, b"proc-ngroups\0", b"65536\n"),
+        2 => open_synthetic_bytes(rd, b"proc-pid-max\0", b"4194304\n"),
+        3 => open_synthetic_bytes(rd, b"proc-threads-max\0", b"131072\n"),
+        4 => open_synthetic_bytes(rd, b"proc-nr-open\0", b"1048576\n"),
         5 => {
             // Read real kernel release string via SYS_uname (struct utsname release offset = 130).
             let mut uts = [0u8; 390];
@@ -377,31 +469,35 @@ pub fn open_synthetic_proc_sys_const(id: u8) -> isize {
                 let mut out = [0u8; 66];
                 out[..len].copy_from_slice(&rel[..len]);
                 out[len] = b'\n';
-                open_synthetic_bytes(b"proc-osrelease\0", &out[..len + 1])
+                open_synthetic_bytes(rd, b"proc-osrelease\0", &out[..len + 1])
             } else {
-                open_synthetic_bytes(b"proc-osrelease\0", b"6.6.0-droidlinux\n")
+                open_synthetic_bytes(rd, b"proc-osrelease\0", b"6.6.0-droidlinux\n")
             }
         }
-        6 => open_synthetic_proc_stat(),
-        7 => open_synthetic_proc_uptime(),
-        8 => open_synthetic_bytes(b"proc-loadavg\0", b"0.10 0.10 0.10 1/1 1\n"),
-        9 => open_synthetic_proc_version(),
+        6 => open_synthetic_proc_stat(rd),
+        7 => open_synthetic_proc_uptime(rd),
+        8 => open_synthetic_bytes(rd, b"proc-loadavg\0", b"0.10 0.10 0.10 1/1 1\n"),
+        9 => open_synthetic_proc_version(rd),
         10 => open_synthetic_bytes(
+            rd,
             b"proc-filesystems\0",
             b"nodev\ttmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tdevpts\n\text4\n\tf2fs\n",
         ),
         11 => open_synthetic_bytes(
+            rd,
             b"proc-swaps\0",
             b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n",
         ),
         12 => open_synthetic_bytes(
+            rd,
             b"proc-net-dev\0",
             b"Inter-|   Receive                                                |  Transmit\n \
 face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    \
 lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n",
         ),
-        13 => open_synthetic_bytes(b"proc-diskstats\0", b""),
+        13 => open_synthetic_bytes(rd, b"proc-diskstats\0", b""),
         14 => open_synthetic_bytes(
+            rd,
             b"proc-vmstat\0",
             b"nr_free_pages 0\npswpin 0\npswpout 0\npgfault 0\npgmajfault 0\n",
         ),
@@ -462,7 +558,7 @@ fn count_cpuinfo_cores() -> usize {
 
 /// Synthetic `/proc/stat` for `libgtop2` (GNOME Settings -> System -> About crashes with
 /// `SIGABRT` when Android 15 SELinux denies `/proc/stat` with `EACCES`).
-fn open_synthetic_proc_stat() -> isize {
+fn open_synthetic_proc_stat(run_dir: &[u8]) -> isize {
     let cores = count_cpuinfo_cores();
     let mut out = [0u8; 1024];
     let mut pos = 0usize;
@@ -482,11 +578,11 @@ fn open_synthetic_proc_stat() -> isize {
     }
     let footer = b"intr 0\nctxt 0\nbtime 1700000000\nprocesses 1\nprocs_running 1\nprocs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n";
     if let Some(p) = copy_slice(&mut out, pos, footer) { pos = p; }
-    open_synthetic_bytes(b"proc-stat\0", &out[..pos])
+    open_synthetic_bytes(run_dir, b"proc-stat\0", &out[..pos])
 }
 
 /// Synthetic `/proc/uptime` backed by `CLOCK_BOOTTIME` (readable unprivileged on Android).
-fn open_synthetic_proc_uptime() -> isize {
+fn open_synthetic_proc_uptime(run_dir: &[u8]) -> isize {
     #[repr(C)]
     struct Timespec { tv_sec: i64, tv_nsec: i64 }
     let mut ts = Timespec { tv_sec: 1, tv_nsec: 0 };
@@ -509,11 +605,11 @@ fn open_synthetic_proc_uptime() -> isize {
     {
         pos = p;
     }
-    open_synthetic_bytes(b"proc-uptime\0", &out[..pos])
+    open_synthetic_bytes(run_dir, b"proc-uptime\0", &out[..pos])
 }
 
 /// Synthetic `/proc/version` derived from `uname().release`.
-fn open_synthetic_proc_version() -> isize {
+fn open_synthetic_proc_version(run_dir: &[u8]) -> isize {
     let mut uts = [0u8; 390];
     let mut rel_buf = [0u8; 65];
     let rel_len = if unsafe { sc1(SYS_UNAME, uts.as_mut_ptr() as usize) } == 0 {
@@ -533,13 +629,14 @@ fn open_synthetic_proc_version() -> isize {
     {
         pos = p;
     }
-    open_synthetic_bytes(b"proc-version\0", &out[..pos])
+    open_synthetic_bytes(run_dir, b"proc-version\0", &out[..pos])
 }
 
-/// Create a synthetic `/proc/self/status` or `/proc/<pid>/status` `memfd` rewriting
+/// Create a synthetic `/proc/self/status` or `/proc/<pid>/status` read-only fd rewriting
 /// `Uid:`, `Gid:`, and `NoNewPrivs:` so `polkitd`, `accounts-daemon`, and `sudo` see
 /// authentic guest credentials instead of the Android app UID.
 pub fn open_synthetic_proc_status(
+    vfs: &VfsState,
     target_pid: u32,
     self_creds: &CredState,
     guest_no_new_privs: bool,
@@ -590,10 +687,10 @@ pub fn open_synthetic_proc_status(
         (vuid, vuid, vuid, vgid, vgid, vgid)
     };
 
-    let dst_fd = unsafe { sc2(SYS_MEMFD_CREATE, b"proc-status\0".as_ptr() as usize, MFD_CLOEXEC) };
-    if dst_fd < 0 {
-        return dst_fd;
-    }
+    let sf = match SyntheticFile::open(&vfs.run_dir_host[..vfs.run_dir_len], b"proc-status\0") {
+        Ok(sf) => sf,
+        Err(e) => return e,
+    };
     let mut out = [0u8; 4096];
     let mut opos = 0usize;
     let mut line_start = 0usize;
@@ -655,50 +752,27 @@ pub fn open_synthetic_proc_status(
         }
         line_start = if line_end < rlen { line_end + 1 } else { rlen };
     }
-    write_all_fd(dst_fd as i32, &out[..opos]);
-    let _ = unsafe { sc3(SYS_LSEEK, dst_fd as usize, 0, SEEK_SET) };
-    dst_fd
+    sf.write_all(&out[..opos]);
+    sf.finish()
 }
 
-/// Create a synthetic `/proc/self/cmdline` `memfd` containing the guest's NUL-separated `argv`.
+/// Create a synthetic `/proc/self/cmdline` read-only fd containing the guest's NUL-separated `argv`.
 pub fn open_synthetic_proc_cmdline(vfs: &VfsState) -> isize {
-    let fd = unsafe {
-        sc2(
-            SYS_MEMFD_CREATE,
-            b"proc-cmdline\0".as_ptr() as usize,
-            MFD_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return fd;
-    }
-    let body = vfs.cmdline();
-    if !body.is_empty() {
-        let _ = unsafe { sc3(SYS_WRITE, fd as usize, body.as_ptr() as usize, body.len()) };
-    }
-    let _ = unsafe { sc3(SYS_LSEEK, fd as usize, 0, SEEK_SET) };
-    fd
+    open_synthetic_bytes(&vfs.run_dir_host[..vfs.run_dir_len], b"proc-cmdline\0", vfs.cmdline())
 }
 
-/// Create a synthetic `/proc/self/comm` `memfd` containing the guest basename + newline.
+/// Create a synthetic `/proc/self/comm` read-only fd containing the guest basename + newline.
 pub fn open_synthetic_proc_comm(vfs: &VfsState) -> isize {
-    let fd = unsafe {
-        sc2(
-            SYS_MEMFD_CREATE,
-            b"proc-comm\0".as_ptr() as usize,
-            MFD_CLOEXEC,
-        )
+    let sf = match SyntheticFile::open(&vfs.run_dir_host[..vfs.run_dir_len], b"proc-comm\0") {
+        Ok(sf) => sf,
+        Err(e) => return e,
     };
-    if fd < 0 {
-        return fd;
-    }
     let body = vfs.comm();
     if !body.is_empty() {
-        let _ = unsafe { sc3(SYS_WRITE, fd as usize, body.as_ptr() as usize, body.len()) };
+        sf.write_all(body);
     }
-    let _ = unsafe { sc3(SYS_WRITE, fd as usize, b"\n".as_ptr() as usize, 1) };
-    let _ = unsafe { sc3(SYS_LSEEK, fd as usize, 0, SEEK_SET) };
-    fd
+    sf.write_all(b"\n");
+    sf.finish()
 }
 
 fn write_all_fd(fd: i32, data: &[u8]) {
@@ -772,17 +846,13 @@ pub fn open_synthetic_proc_maps(vfs: &VfsState) -> isize {
     if src < 0 {
         return src;
     }
-    let dst = unsafe {
-        sc2(
-            SYS_MEMFD_CREATE,
-            b"proc-maps\0".as_ptr() as usize,
-            MFD_CLOEXEC,
-        )
+    let sf = match SyntheticFile::open(&vfs.run_dir_host[..vfs.run_dir_len], b"proc-maps\0") {
+        Ok(sf) => sf,
+        Err(e) => {
+            unsafe { let _ = sc1(SYS_CLOSE, src as usize); }
+            return e;
+        }
     };
-    if dst < 0 {
-        unsafe { let _ = sc1(SYS_CLOSE, src as usize); }
-        return dst;
-    }
 
     let mut in_buf = [0u8; 4096];
     let mut line_buf = [0u8; 4096];
@@ -810,40 +880,25 @@ pub fn open_synthetic_proc_maps(vfs: &VfsState) -> isize {
             }
             if b == b'\n' || line_len == line_buf.len() {
                 let out_n = rewrite_maps_line(vfs, &line_buf[..line_len], &mut out_buf);
-                write_all_fd(dst as i32, &out_buf[..out_n]);
+                sf.write_all(&out_buf[..out_n]);
                 line_len = 0;
             }
         }
     }
     if line_len > 0 {
         let out_n = rewrite_maps_line(vfs, &line_buf[..line_len], &mut out_buf);
-        write_all_fd(dst as i32, &out_buf[..out_n]);
+        sf.write_all(&out_buf[..out_n]);
     }
     unsafe {
         let _ = sc1(SYS_CLOSE, src as usize);
-        let _ = sc3(SYS_LSEEK, dst as usize, 0, SEEK_SET);
     }
-    dst
+    sf.finish()
 }
 
-/// Create a synthetic `/proc/self/auxv` `memfd` containing the guest auxiliary vector
+/// Create a synthetic `/proc/self/auxv` read-only fd containing the guest auxiliary vector
 /// so `AT_EXECFN` and friends never leak the host `liblinuxshim.so` executable.
-pub fn open_synthetic_proc_auxv(auxv: &[u8]) -> isize {
-    let fd = unsafe {
-        sc2(
-            SYS_MEMFD_CREATE,
-            b"proc-auxv\0".as_ptr() as usize,
-            MFD_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return fd;
-    }
-    if !auxv.is_empty() {
-        write_all_fd(fd as i32, auxv);
-    }
-    let _ = unsafe { sc3(SYS_LSEEK, fd as usize, 0, SEEK_SET) };
-    fd
+pub fn open_synthetic_proc_auxv(vfs: &VfsState, auxv: &[u8]) -> isize {
+    open_synthetic_bytes(&vfs.run_dir_host[..vfs.run_dir_len], b"proc-auxv\0", auxv)
 }
 
 /// Sync Android DNS servers into `<rootfs>/etc/resolv.conf` if writable (best effort).
