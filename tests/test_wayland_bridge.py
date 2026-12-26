@@ -135,6 +135,90 @@ def main() -> int:
         s.close()
         print("==> wl_shm SCM_RIGHTS commit + xdg_toplevel configure OK")
 
+        # 3b. wl_data_device clipboard wire check (two simultaneous clients, set_selection, clear)
+        def bind_data_device(sock_path: str):
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.connect(sock_path)
+            c.sendall(wl_msg(1, 1, struct.pack("<I", 2)))
+            c.sendall(wl_msg(1, 0, struct.pack("<I", 3)))
+            g_map = {}
+            for oid, op, body in read_events(c, 0.3):
+                if oid == 2 and op == 0:
+                    nm = struct.unpack_from("<I", body, 0)[0]
+                    sl = struct.unpack_from("<I", body, 4)[0]
+                    g_map[body[8 : 8 + sl - 1].decode("utf-8")] = nm
+            c.sendall(wl_msg(2, 0, struct.pack("<I", g_map["wl_data_device_manager"]) + wl_pack_str("wl_data_device_manager") + struct.pack("<II", 3, 4)))
+            c.sendall(wl_msg(2, 0, struct.pack("<I", g_map["wl_seat"]) + wl_pack_str("wl_seat") + struct.pack("<II", 7, 5)))
+            c.sendall(wl_msg(4, 1, struct.pack("<II", 6, 5)))  # get_data_device(6, seat=5)
+            c.sendall(wl_msg(1, 0, struct.pack("<I", 7)))
+            read_events(c, 0.1)
+            return c
+
+        def read_events_fds(sock: socket.socket, timeout: float = 0.5):
+            sock.settimeout(timeout)
+            data = b""
+            rfds = []
+            evs = []
+            try:
+                while True:
+                    chunk, anc, _, _ = sock.recvmsg(8192, 128)
+                    if not chunk:
+                        break
+                    data += chunk
+                    for lvl, typ, cdata in anc:
+                        if lvl == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+                            arr = array.array("i")
+                            arr.frombytes(cdata[: len(cdata) - (len(cdata) % arr.itemsize)])
+                            rfds.extend(arr.tolist())
+                    while len(data) >= 8:
+                        oid, sop = struct.unpack_from("<II", data, 0)
+                        sz, op = sop >> 16, sop & 0xFFFF
+                        if len(data) < sz:
+                            break
+                        evs.append((oid, op, data[8:sz]))
+                        data = data[sz:]
+            except socket.timeout:
+                pass
+            return evs, rfds
+
+        c1 = bind_data_device(wl_sock_path)
+        c2 = bind_data_device(wl_sock_path)
+        c1.sendall(wl_msg(4, 0, struct.pack("<I", 10)))  # create_data_source(10)
+        c1.sendall(wl_msg(10, 0, wl_pack_str("text/plain;charset=utf-8")))
+        c1.sendall(wl_msg(6, 1, struct.pack("<II", 10, 1)))  # set_selection(10, 1)
+        evs_c1, rfds = read_events_fds(c1, 0.3)
+        assert any(oid == 10 and op == 1 for oid, op, _ in evs_c1) and rfds, "missing wl_data_source.send fd"
+        os.write(rfds[0], b"wire-clipboard-ok")
+        os.close(rfds[0])
+        for extra in rfds[1:]:
+            os.close(extra)
+        evs_c2 = read_events(c2, 0.4)
+        sel_c2 = [struct.unpack_from("<I", b, 0)[0] for o, op, b in evs_c2 if o == 6 and op == 5]
+        assert sel_c2 and sel_c2[-1] >= 0xFF000000, f"c2 missing clipboard offer: {sel_c2}"
+        rfd, wfd = os.pipe()
+        send_with_fd(c2, wl_msg(sel_c2[-1], 1, wl_pack_str("text/plain;charset=utf-8")), wfd)
+        os.close(wfd)
+        got = b""
+        deadline = time.time() + 2.0
+        os.set_blocking(rfd, False)
+        while time.time() < deadline:
+            try:
+                part = os.read(rfd, 4096)
+                if not part:
+                    break
+                got += part
+            except BlockingIOError:
+                time.sleep(0.02)
+        os.close(rfd)
+        assert got == b"wire-clipboard-ok", f"unexpected clipboard data: {got!r}"
+        # Clear selection propagates selection(0) to c2.
+        c1.sendall(wl_msg(6, 1, struct.pack("<II", 0, 2)))
+        clr_c2 = [struct.unpack_from("<I", b, 0)[0] for o, op, b in read_events(c2, 0.3) if o == 6 and op == 5]
+        assert clr_c2 and clr_c2[-1] == 0, f"expected selection(0) clear, got {clr_c2}"
+        c1.close()
+        c2.close()
+        print("==> wl_data_device clipboard multi-client + clear OK")
+
         # 4. aaudio.sock handshake (DLAA)
         a = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         a.connect(aa_sock_path)

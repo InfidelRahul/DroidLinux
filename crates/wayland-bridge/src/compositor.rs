@@ -13,6 +13,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -22,6 +23,59 @@ use crate::wire::{close_fd, recv_with_fds, send_with_fds, verify_peer_uid, WlEve
 const SYS_MEMFD_CREATE: usize = 279;
 const MFD_CLOEXEC: usize = 1;
 const POLLIN: i16 = 0x0001;
+const POLLOUT: i16 = 0x0004;
+const F_GETFL: i32 = 3;
+const F_SETFL: i32 = 4;
+const O_NONBLOCK: i32 = 0x800;
+const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+const MAX_ACTIVE_CLIPBOARD_TRANSFERS: usize = 4;
+const CLIPBOARD_IO_TIMEOUT_MS: i32 = 2000;
+
+static ACTIVE_CLIPBOARD_TRANSFERS: AtomicUsize = AtomicUsize::new(0);
+
+struct TransferGuard;
+
+impl Drop for TransferGuard {
+    fn drop(&mut self) {
+        ACTIVE_CLIPBOARD_TRANSFERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_transfer() -> Option<TransferGuard> {
+    let mut cur = ACTIVE_CLIPBOARD_TRANSFERS.load(Ordering::Acquire);
+    while cur < MAX_ACTIVE_CLIPBOARD_TRANSFERS {
+        match ACTIVE_CLIPBOARD_TRANSFERS.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(TransferGuard),
+            Err(actual) => cur = actual,
+        }
+    }
+    None
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn set_nonblocking(fd: RawFd) {
+    unsafe {
+        let flags = fcntl(fd, F_GETFL, 0);
+        if flags >= 0 {
+            let _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
+}
 
 #[repr(C)]
 struct PollFd {
@@ -209,6 +263,7 @@ extern "C" {
     fn read(fd: i32, buf: *mut core::ffi::c_void, count: usize) -> isize;
     fn write(fd: i32, buf: *const core::ffi::c_void, count: usize) -> isize;
     fn pipe(fds: *mut i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
 }
 
 #[derive(Clone, Debug)]
@@ -335,6 +390,7 @@ pub struct CompositorShared {
     pub on_clipboard: Option<ClipboardCallback>,
     pub pending_inputs: VecDeque<InputEvent>,
     pub last_clipboard: String,
+    pub clipboard_seq: u64,
     pub toplevels: Vec<ToplevelInfo>,
     pub frames_committed: u64,
     pub clients_connected: u64,
@@ -351,6 +407,7 @@ impl CompositorShared {
             on_clipboard: None,
             pending_inputs: VecDeque::new(),
             last_clipboard: String::new(),
+            clipboard_seq: 0,
             toplevels: Vec::new(),
             frames_committed: 0,
             clients_connected: 0,
@@ -422,7 +479,14 @@ impl WaylandCompositor {
     }
 
     pub fn push_input(&self, ev: InputEvent) {
-        self.shared.lock().unwrap().pending_inputs.push_back(ev);
+        let mut st = self.shared.lock().unwrap();
+        if let InputEvent::ClipboardSet { text } = ev {
+            let capped = truncate_utf8_bytes(&text, MAX_CLIPBOARD_BYTES).to_string();
+            st.last_clipboard = capped;
+            st.clipboard_seq = st.clipboard_seq.wrapping_add(1);
+        } else {
+            st.pending_inputs.push_back(ev);
+        }
     }
 
     pub fn frames_committed(&self) -> u64 {
@@ -618,6 +682,7 @@ struct InputDispatchState {
     cursor_surface_id: Option<u32>,
     data_device_id: Option<u32>,
     next_offer_id: u32,
+    last_clipboard_seq: u64,
     last_offered_clip: String,
     button_trace_count: u32,
     touch_trace_count: u32,
@@ -691,6 +756,16 @@ fn send_clipboard_offer(
     inp.last_offered_clip = text.to_string();
 }
 
+fn clear_clipboard_selection(stream: &mut UnixStream, inp: &mut InputDispatchState) {
+    let Some(dd_id) = inp.data_device_id else {
+        return;
+    };
+    let mut ev_sel = WlEvent::new(dd_id, 5); // wl_data_device.selection(NULL)
+    ev_sel.u32(0);
+    let _ = send_event(stream, ev_sel);
+    inp.last_offered_clip.clear();
+}
+
 fn flush_inputs(
     stream: &mut UnixStream,
     shared: &Arc<Mutex<CompositorShared>>,
@@ -699,10 +774,24 @@ fn flush_inputs(
     serial: &mut u32,
     trace_count: &mut u32,
 ) {
-    let (cfg, cfg_ver, events): (DisplayConfig, u64, Vec<InputEvent>) = {
+    let (cfg, cfg_ver, clip_text, clip_seq, events): (DisplayConfig, u64, String, u64, Vec<InputEvent>) = {
         let mut st = shared.lock().unwrap();
-        (st.config, st.config_version, st.pending_inputs.drain(..).collect())
+        (
+            st.config,
+            st.config_version,
+            st.last_clipboard.clone(),
+            st.clipboard_seq,
+            st.pending_inputs.drain(..).collect(),
+        )
     };
+    if clip_seq != inp.last_clipboard_seq && inp.data_device_id.is_some() {
+        inp.last_clipboard_seq = clip_seq;
+        if clip_text.is_empty() {
+            clear_clipboard_selection(stream, inp);
+        } else {
+            send_clipboard_offer(stream, inp, objects, &clip_text);
+        }
+    }
     if cfg_ver != inp.last_config_version {
         inp.last_config_version = cfg_ver;
         if let Some(oid) = inp.output_id {
@@ -970,13 +1059,9 @@ fn flush_inputs(
                     }
                 }
             }
-            InputEvent::ClipboardSet { text } => {
-                shared.lock().unwrap().last_clipboard = text.clone();
-                if !text.is_empty() && text != inp.last_offered_clip {
-                    send_clipboard_offer(stream, inp, objects, &text);
-                }
+            InputEvent::ClipboardSet { .. } => {
+                // Handled centrally in push_input() via clipboard_seq so all clients sync.
             }
-            _ => {}
         }
     }
 }
@@ -1043,6 +1128,7 @@ fn handle_client(
         cursor_surface_id: None,
         data_device_id: None,
         next_offer_id: 0xFF00_0000,
+        last_clipboard_seq: 0,
         last_offered_clip: String::new(),
         button_trace_count: 0,
         touch_trace_count: 0,
@@ -1570,7 +1656,11 @@ fn handle_client(
                     if let Some(id) = r.u32() {
                         objects.insert(id, ObjectKind::DataDevice);
                         inp.data_device_id = Some(id);
-                        let clip = shared.lock().unwrap().last_clipboard.clone();
+                        let (clip, clip_seq) = {
+                            let st = shared.lock().unwrap();
+                            (st.last_clipboard.clone(), st.clipboard_seq)
+                        };
+                        inp.last_clipboard_seq = clip_seq;
                         if !clip.is_empty() {
                             send_clipboard_offer(&mut stream, &mut inp, &mut objects, &clip);
                         }
@@ -1597,9 +1687,15 @@ fn handle_client(
                     // start_drag(source, origin, icon, serial)
                 }
                 (ObjectKind::DataDevice, 1) => {
-                    // set_selection(source_id, serial) -> pull guest clipboard to Android
+                    // set_selection(source_id, serial) -> pull guest clipboard to Android or clear
                     let src_id = r.u32().unwrap_or(0);
-                    if src_id != 0 {
+                    if src_id == 0 {
+                        let mut st = shared.lock().unwrap();
+                        st.last_clipboard.clear();
+                        st.clipboard_seq = st.clipboard_seq.wrapping_add(1);
+                        inp.last_clipboard_seq = st.clipboard_seq;
+                        inp.last_offered_clip.clear();
+                    } else {
                         let chosen = objects.get(&src_id).and_then(|o| match o {
                             ObjectKind::DataSource { mime_types } => {
                                 ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"]
@@ -1610,44 +1706,57 @@ fn handle_client(
                             _ => None,
                         });
                         if let Some(mime) = chosen {
-                            let mut fds = [0i32; 2];
-                            if unsafe { pipe(fds.as_mut_ptr()) } == 0 {
-                                let (rfd, wfd) = (fds[0], fds[1]);
-                                let mut ev = WlEvent::new(src_id, 1); // wl_data_source.send
-                                ev.str(&mime);
-                                let wire = ev.finish();
-                                let _ = send_with_fds(&stream, &wire, &[wfd]);
-                                let _ = stream.flush();
-                                close_fd(wfd);
-                                let sh = Arc::clone(&shared);
-                                thread::spawn(move || {
-                                    const MAX_CLIP: usize = 1024 * 1024;
-                                    let mut buf = Vec::new();
-                                    let mut chunk = [0u8; 4096];
-                                    while buf.len() < MAX_CLIP {
-                                        let n = unsafe {
-                                            read(rfd, chunk.as_mut_ptr() as *mut core::ffi::c_void, chunk.len())
-                                        };
-                                        if n <= 0 {
-                                            break;
-                                        }
-                                        let take = (n as usize).min(MAX_CLIP - buf.len());
-                                        buf.extend_from_slice(&chunk[..take]);
-                                    }
-                                    close_fd(rfd);
-                                    if let Ok(text) = String::from_utf8(buf) {
-                                        if !text.is_empty() {
-                                            let cb = {
-                                                let mut st = sh.lock().unwrap();
-                                                st.last_clipboard = text.clone();
-                                                st.on_clipboard.clone()
-                                            };
-                                            if let Some(cb) = cb {
-                                                cb(text);
+                            if let Some(_guard) = try_acquire_transfer() {
+                                let mut fds = [0i32; 2];
+                                if unsafe { pipe(fds.as_mut_ptr()) } == 0 {
+                                    let (rfd, wfd) = (fds[0], fds[1]);
+                                    set_nonblocking(rfd);
+                                    let mut ev = WlEvent::new(src_id, 1); // wl_data_source.send
+                                    ev.str(&mime);
+                                    let wire = ev.finish();
+                                    let sent = send_with_fds(&stream, &wire, &[wfd]);
+                                    let _ = stream.flush();
+                                    close_fd(wfd);
+                                    if sent.is_err() {
+                                        close_fd(rfd);
+                                    } else {
+                                        let sh = Arc::clone(&shared);
+                                        thread::spawn(move || {
+                                            let _transfer = _guard;
+                                            let mut buf = Vec::new();
+                                            let mut chunk = [0u8; 4096];
+                                            while buf.len() < MAX_CLIPBOARD_BYTES {
+                                                let mut pfd = PollFd { fd: rfd, events: POLLIN, revents: 0 };
+                                                let prc = unsafe { poll(&mut pfd, 1, CLIPBOARD_IO_TIMEOUT_MS) };
+                                                if prc <= 0 {
+                                                    break;
+                                                }
+                                                let n = unsafe {
+                                                    read(rfd, chunk.as_mut_ptr() as *mut core::ffi::c_void, chunk.len())
+                                                };
+                                                if n <= 0 {
+                                                    break;
+                                                }
+                                                let take = (n as usize).min(MAX_CLIPBOARD_BYTES - buf.len());
+                                                buf.extend_from_slice(&chunk[..take]);
                                             }
-                                        }
+                                            close_fd(rfd);
+                                            if let Ok(text) = String::from_utf8(buf) {
+                                                if !text.is_empty() {
+                                                    let cb = {
+                                                        let mut st = sh.lock().unwrap();
+                                                        st.last_clipboard = text.clone();
+                                                        st.clipboard_seq = st.clipboard_seq.wrapping_add(1);
+                                                        st.on_clipboard.clone()
+                                                    };
+                                                    if let Some(cb) = cb {
+                                                        cb(text);
+                                                    }
+                                                }
+                                            }
+                                        });
                                     }
-                                });
+                                }
                             }
                         }
                     }
@@ -1664,23 +1773,39 @@ fn handle_client(
                 }
                 // wl_data_offer
                 (ObjectKind::DataOffer { text }, 1) => {
-                    // receive(mime_type, fd) -> send Android clipboard to guest
+                    // receive(mime_type, fd) -> send Android clipboard to guest with timeout & cap
                     let _mime = r.str();
                     if let Some(fd) = fd_queue.pop_front() {
-                        let bytes = text.into_bytes();
-                        thread::spawn(move || {
-                            let mut off = 0usize;
-                            while off < bytes.len() {
-                                let n = unsafe {
-                                    write(fd, bytes[off..].as_ptr() as *const core::ffi::c_void, bytes.len() - off)
-                                };
-                                if n <= 0 {
-                                    break;
+                        if let Some(_guard) = try_acquire_transfer() {
+                            set_nonblocking(fd);
+                            let capped = truncate_utf8_bytes(&text, MAX_CLIPBOARD_BYTES);
+                            let bytes = capped.as_bytes().to_vec();
+                            thread::spawn(move || {
+                                let _transfer = _guard;
+                                let mut off = 0usize;
+                                while off < bytes.len() {
+                                    let mut pfd = PollFd { fd, events: POLLOUT, revents: 0 };
+                                    let prc = unsafe { poll(&mut pfd, 1, CLIPBOARD_IO_TIMEOUT_MS) };
+                                    if prc <= 0 {
+                                        break;
+                                    }
+                                    let n = unsafe {
+                                        write(
+                                            fd,
+                                            bytes[off..].as_ptr() as *const core::ffi::c_void,
+                                            bytes.len() - off,
+                                        )
+                                    };
+                                    if n <= 0 {
+                                        break;
+                                    }
+                                    off += n as usize;
                                 }
-                                off += n as usize;
-                            }
+                                close_fd(fd);
+                            });
+                        } else {
                             close_fd(fd);
-                        });
+                        }
                     }
                 }
                 (ObjectKind::DataOffer { .. }, 2) => {
@@ -1719,4 +1844,285 @@ fn handle_client(
         close_fd(fd);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn pack_str(s: &str) -> Vec<u8> {
+        let mut raw = s.as_bytes().to_vec();
+        raw.push(0);
+        let len = raw.len() as u32;
+        let mut out = len.to_le_bytes().to_vec();
+        out.extend_from_slice(&raw);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn wl_msg(oid: u32, op: u16, payload: &[u8]) -> Vec<u8> {
+        let sz = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(sz as usize);
+        out.extend_from_slice(&oid.to_le_bytes());
+        out.extend_from_slice(&((sz << 16) | op as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn read_events(stream: &mut UnixStream, timeout_ms: u64) -> Vec<(u32, u16, Vec<u8>, Vec<RawFd>)> {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
+        let mut raw = Vec::new();
+        let mut fds = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match recv_with_fds(stream, &mut tmp) {
+                Ok((0, _)) => break,
+                Ok((n, rfds)) => {
+                    raw.extend_from_slice(&tmp[..n]);
+                    fds.extend(rfds);
+                }
+                Err(_) => break,
+            }
+        }
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos + 8 <= raw.len() {
+            let oid = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+            let sop = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().unwrap());
+            let sz = (sop >> 16) as usize;
+            let op = (sop & 0xFFFF) as u16;
+            if sz < 8 || pos + sz > raw.len() {
+                break;
+            }
+            let body = raw[pos + 8..pos + sz].to_vec();
+            let attached = if oid >= 1 && op == 1 && !fds.is_empty() {
+                vec![fds.remove(0)]
+            } else {
+                Vec::new()
+            };
+            out.push((oid, op, body, attached));
+            pos += sz;
+        }
+        for fd in fds {
+            close_fd(fd);
+        }
+        out
+    }
+
+    fn start_test_comp(tag: &str) -> (String, Arc<WaylandCompositor>, mpsc::Receiver<String>) {
+        let dir = format!("/data/data/com.termux/files/home/.dl_cliptest_{}_{}", std::process::id(), tag);
+        let _ = fs::remove_dir_all(&dir);
+        let comp = Arc::new(WaylandCompositor::new(&dir, DisplayConfig::default()).unwrap());
+        let (tx, rx) = mpsc::channel();
+        comp.set_clipboard_callback(Arc::new(move |s| {
+            let _ = tx.send(s);
+        }));
+        let c2 = Arc::clone(&comp);
+        thread::spawn(move || {
+            let _ = c2.run();
+        });
+        for _ in 0..50 {
+            if fs::metadata(format!("{dir}/wayland-0")).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        (dir, comp, rx)
+    }
+
+    fn bind_data_device(sock: &str) -> (UnixStream, u32, Vec<(u32, u16, Vec<u8>, Vec<RawFd>)>) {
+        let mut s = UnixStream::connect(sock).unwrap();
+        s.write_all(&wl_msg(1, 1, &2u32.to_le_bytes())).unwrap(); // get_registry(2)
+        s.write_all(&wl_msg(1, 0, &3u32.to_le_bytes())).unwrap(); // sync(3)
+        let evs = read_events(&mut s, 120);
+        let mut ddm_name = 0u32;
+        let mut seat_name = 0u32;
+        for (oid, op, body, _) in evs {
+            if oid == 2 && op == 0 {
+                let name = u32::from_le_bytes(body[0..4].try_into().unwrap());
+                let slen = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
+                let iface = std::str::from_utf8(&body[8..8 + slen - 1]).unwrap();
+                if iface == "wl_data_device_manager" { ddm_name = name; }
+                if iface == "wl_seat" { seat_name = name; }
+            }
+        }
+        assert!(ddm_name != 0 && seat_name != 0);
+        let mut bind_ddm = ddm_name.to_le_bytes().to_vec();
+        bind_ddm.extend_from_slice(&pack_str("wl_data_device_manager"));
+        bind_ddm.extend_from_slice(&3u32.to_le_bytes());
+        bind_ddm.extend_from_slice(&4u32.to_le_bytes());
+        s.write_all(&wl_msg(2, 0, &bind_ddm)).unwrap();
+
+        let mut bind_seat = seat_name.to_le_bytes().to_vec();
+        bind_seat.extend_from_slice(&pack_str("wl_seat"));
+        bind_seat.extend_from_slice(&7u32.to_le_bytes());
+        bind_seat.extend_from_slice(&5u32.to_le_bytes());
+        s.write_all(&wl_msg(2, 0, &bind_seat)).unwrap();
+
+        let mut get_dd = 6u32.to_le_bytes().to_vec();
+        get_dd.extend_from_slice(&5u32.to_le_bytes());
+        s.write_all(&wl_msg(4, 1, &get_dd)).unwrap(); // get_data_device(6, seat=5)
+        s.write_all(&wl_msg(1, 0, &7u32.to_le_bytes())).unwrap(); // sync(7)
+        let bind_evs = read_events(&mut s, 80);
+        (s, 6, bind_evs)
+    }
+
+    fn receive_offer_text(s: &mut UnixStream, offer_id: u32) -> String {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+        let (rfd, wfd) = (fds[0], fds[1]);
+        let req = wl_msg(offer_id, 1, &pack_str("text/plain;charset=utf-8"));
+        send_with_fds(s, &req, &[wfd]).unwrap();
+        close_fd(wfd);
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let start = Instant::now();
+        set_nonblocking(rfd);
+        while start.elapsed() < Duration::from_secs(3) {
+            let mut pfd = PollFd { fd: rfd, events: POLLIN, revents: 0 };
+            let prc = unsafe { poll(&mut pfd, 1, 200) };
+            if prc <= 0 {
+                if !buf.is_empty() { break; }
+                continue;
+            }
+            let n = unsafe { read(rfd, chunk.as_mut_ptr() as *mut core::ffi::c_void, chunk.len()) };
+            if n <= 0 { break; }
+            buf.extend_from_slice(&chunk[..n as usize]);
+        }
+        close_fd(rfd);
+        String::from_utf8(buf).unwrap()
+    }
+
+    fn last_selection_offer(evs: &[(u32, u16, Vec<u8>, Vec<RawFd>)], dd_id: u32) -> Option<u32> {
+        evs.iter()
+            .rev()
+            .find(|(oid, op, _, _)| *oid == dd_id && *op == 5)
+            .map(|(_, _, body, _)| u32::from_le_bytes(body[0..4].try_into().unwrap()))
+    }
+
+    #[test]
+    fn android_to_guest_and_multi_client_and_clear() {
+        let (dir, comp, _rx) = start_test_comp("a2g");
+        let sock = format!("{dir}/wayland-0");
+        let (mut c1, dd1, _) = bind_data_device(&sock);
+        let (mut c2, dd2, _) = bind_data_device(&sock);
+
+        comp.push_input(InputEvent::ClipboardSet { text: "hello-android".into() });
+        let e1 = read_events(&mut c1, 150);
+        let e2 = read_events(&mut c2, 150);
+        let o1 = last_selection_offer(&e1, dd1).expect("c1 missing selection");
+        let o2 = last_selection_offer(&e2, dd2).expect("c2 missing selection");
+        assert_eq!(receive_offer_text(&mut c1, o1), "hello-android");
+        assert_eq!(receive_offer_text(&mut c2, o2), "hello-android");
+
+        // Repeated update delivers new offer to both clients.
+        comp.push_input(InputEvent::ClipboardSet { text: "second-value".into() });
+        let o1b = last_selection_offer(&read_events(&mut c1, 150), dd1).unwrap();
+        let o2b = last_selection_offer(&read_events(&mut c2, 150), dd2).unwrap();
+        assert_eq!(receive_offer_text(&mut c1, o1b), "second-value");
+        assert_eq!(receive_offer_text(&mut c2, o2b), "second-value");
+
+        // Clearing clipboard sends selection(0).
+        comp.push_input(InputEvent::ClipboardSet { text: String::new() });
+        assert_eq!(last_selection_offer(&read_events(&mut c1, 150), dd1), Some(0));
+        assert_eq!(last_selection_offer(&read_events(&mut c2, 150), dd2), Some(0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guest_to_android_clear_and_invalid_utf8_and_malformed_receive() {
+        let (dir, comp, rx) = start_test_comp("g2a");
+        let sock = format!("{dir}/wayland-0");
+        let (mut c1, dd1, _) = bind_data_device(&sock);
+        let (mut c2, dd2, _) = bind_data_device(&sock);
+
+        // Create DataSource(10), offer text/plain;charset=utf-8, set_selection(10, 1).
+        c1.write_all(&wl_msg(4, 0, &10u32.to_le_bytes())).unwrap();
+        c1.write_all(&wl_msg(10, 0, &pack_str("text/plain;charset=utf-8"))).unwrap();
+        let mut sel = 10u32.to_le_bytes().to_vec();
+        sel.extend_from_slice(&1u32.to_le_bytes());
+        c1.write_all(&wl_msg(dd1, 1, &sel)).unwrap();
+
+        let evs = read_events(&mut c1, 150);
+        let send_fd = evs.iter().find(|(oid, op, _, f)| *oid == 10 && *op == 1 && !f.is_empty()).unwrap().3[0];
+        let payload = b"from-guest-linux";
+        unsafe { write(send_fd, payload.as_ptr() as *const core::ffi::c_void, payload.len()); }
+        close_fd(send_fd);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "from-guest-linux");
+
+        // Second client receives the guest clipboard offer via clipboard_seq.
+        let o2 = last_selection_offer(&read_events(&mut c2, 150), dd2).expect("c2 missing guest selection");
+        assert_eq!(receive_offer_text(&mut c2, o2), "from-guest-linux");
+
+        // Malformed receive with NO fd attached must not crash compositor.
+        c2.write_all(&wl_msg(o2, 1, &pack_str("text/plain"))).unwrap();
+        c2.write_all(&wl_msg(1, 0, &99u32.to_le_bytes())).unwrap(); // sync(99)
+        assert!(read_events(&mut c2, 150).iter().any(|(oid, op, _, _)| *oid == 99 && *op == 0));
+
+        // Invalid UTF-8 from guest must not trigger callback.
+        c1.write_all(&wl_msg(4, 0, &11u32.to_le_bytes())).unwrap();
+        c1.write_all(&wl_msg(11, 0, &pack_str("text/plain"))).unwrap();
+        let mut sel2 = 11u32.to_le_bytes().to_vec();
+        sel2.extend_from_slice(&2u32.to_le_bytes());
+        c1.write_all(&wl_msg(dd1, 1, &sel2)).unwrap();
+        let evs2 = read_events(&mut c1, 150);
+        let bad_fd = evs2.iter().find(|(oid, op, _, f)| *oid == 11 && *op == 1 && !f.is_empty()).unwrap().3[0];
+        let bad = [0xFFu8, 0xFEu8, 0xFDu8];
+        unsafe { write(bad_fd, bad.as_ptr() as *const core::ffi::c_void, bad.len()); }
+        close_fd(bad_fd);
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+
+        // set_selection(0) clears clipboard and notifies other clients.
+        let mut clr = 0u32.to_le_bytes().to_vec();
+        clr.extend_from_slice(&3u32.to_le_bytes());
+        c1.write_all(&wl_msg(dd1, 1, &clr)).unwrap();
+        assert_eq!(last_selection_offer(&read_events(&mut c2, 150), dd2), Some(0));
+        assert!(comp.shared.lock().unwrap().last_clipboard.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_payload_capped_and_compositor_restart_resyncs() {
+        let (dir1, comp1, _rx1) = start_test_comp("large1");
+        let big = "a".repeat(MAX_CLIPBOARD_BYTES + 2048);
+        comp1.push_input(InputEvent::ClipboardSet { text: big });
+        assert_eq!(comp1.shared.lock().unwrap().last_clipboard.len(), MAX_CLIPBOARD_BYTES);
+
+        let sock1 = format!("{dir1}/wayland-0");
+        let (mut c1, dd1, bind_evs1) = bind_data_device(&sock1);
+        let o1 = last_selection_offer(&bind_evs1, dd1)
+            .or_else(|| last_selection_offer(&read_events(&mut c1, 150), dd1))
+            .expect("late-joining c1 missing capped clipboard selection");
+        assert_eq!(receive_offer_text(&mut c1, o1).len(), MAX_CLIPBOARD_BYTES);
+        drop(c1);
+        drop(comp1);
+        let _ = fs::remove_dir_all(&dir1);
+
+        // Fresh compositor starts with empty clipboard; re-seeding delivers to new client.
+        let (dir2, comp2, _rx2) = start_test_comp("large2");
+        assert!(comp2.shared.lock().unwrap().last_clipboard.is_empty());
+        comp2.push_input(InputEvent::ClipboardSet { text: "reseeded-after-restart".into() });
+        let sock2 = format!("{dir2}/wayland-0");
+        let (mut c2, dd2, bind_evs2) = bind_data_device(&sock2);
+        let o2 = last_selection_offer(&bind_evs2, dd2)
+            .or_else(|| last_selection_offer(&read_events(&mut c2, 150), dd2))
+            .expect("restarted c2 missing re-seeded clipboard selection");
+        assert_eq!(receive_offer_text(&mut c2, o2), "reseeded-after-restart");
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn bounded_clipboard_transfer_slots() {
+        let mut guards = Vec::new();
+        for _ in 0..MAX_ACTIVE_CLIPBOARD_TRANSFERS {
+            guards.push(try_acquire_transfer().expect("should acquire slot"));
+        }
+        assert!(try_acquire_transfer().is_none(), "must reject past cap");
+        guards.pop();
+        assert!(try_acquire_transfer().is_some(), "slot must release on drop");
+    }
 }
