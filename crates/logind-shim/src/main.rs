@@ -194,6 +194,7 @@ struct LoginState {
     next_serial: AtomicU32,
     next_session_num: AtomicU32,
     shutdown_file: Option<String>,
+    fallback_locked: AtomicBool,
     sessions: Mutex<Vec<SessionInfo>>,
     scope_uids: Mutex<Vec<u32>>,
 }
@@ -222,7 +223,7 @@ impl LoginState {
             seat: "seat0".into(),
             vtnr: 0,
             remote: false,
-            locked: false,
+            locked: self.fallback_locked.load(Ordering::Acquire),
             active: true,
             runtime_path: format!("/run/user/{}", self.default_uid),
             fifo_write_fd: None,
@@ -762,6 +763,12 @@ fn handle_release_session(state: &LoginState, req: &DBusMessage) -> DispatchResu
 
 fn set_session_locked(state: &LoginState, id: Option<&str>, locked: bool) {
     let mut list = state.sessions.lock().unwrap();
+    if list.is_empty() {
+        if id.is_none() || id == Some("c1") {
+            state.fallback_locked.store(locked, Ordering::Release);
+        }
+        return;
+    }
     for s in list.iter_mut() {
         if id.is_none() || id == Some(s.id.as_str()) {
             s.locked = locked;
@@ -1133,6 +1140,7 @@ fn main() {
         next_serial: AtomicU32::new(1),
         next_session_num: AtomicU32::new(1),
         shutdown_file,
+        fallback_locked: AtomicBool::new(false),
         sessions: Mutex::new(Vec::new()),
         scope_uids: Mutex::new(Vec::new()),
     });
@@ -1180,6 +1188,7 @@ mod tests {
             next_serial: AtomicU32::new(1),
             next_session_num: AtomicU32::new(1),
             shutdown_file: None,
+            fallback_locked: AtomicBool::new(false),
             sessions: Mutex::new(Vec::new()),
             scope_uids: Mutex::new(Vec::new()),
         }
