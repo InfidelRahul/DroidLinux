@@ -454,6 +454,8 @@ class RootfsManager(private val context: Context) {
         val preferredShell = shell.takeIf { overlayPathExists(it) }
             ?: if (overlayPathExists("/bin/bash") || overlayPathExists("/usr/bin/bash")) "/bin/bash" else "/bin/sh"
         return when {
+            overlayPathExists("/usr/bin/dl-session") ->
+                listOf("/usr/bin/dl-session", "--no-shell")
             overlayPathExists("/usr/local/bin/dl-session") ->
                 listOf(preferredShell, "/usr/local/bin/dl-session")
             overlayPathExists("/usr/local/bin/droidlinux-session") ->
