@@ -331,20 +331,59 @@ tmpfs /run/android-bridge tmpfs rw,nosuid,nodev,mode=0700 0 0\n";
 /// Create a synthetic `/proc/sys/kernel/overflowuid` or `overflowgid` `memfd` returning
 /// Linux's default `65534` (`nobody`/`nogroup`) so tools like `bwrap` do not fail with `-EACCES`.
 pub fn open_synthetic_proc_overflow_id() -> isize {
+    open_synthetic_bytes(b"proc-overflow-id\0", b"65534\n")
+}
+
+/// Create a synthetic `memfd` backed by arbitrary bytes (rewound to offset 0).
+pub fn open_synthetic_bytes(name_nul: &[u8], content: &[u8]) -> isize {
     let fd = unsafe {
         sc2(
             SYS_MEMFD_CREATE,
-            b"proc-overflow-id\0".as_ptr() as usize,
+            name_nul.as_ptr() as usize,
             MFD_CLOEXEC,
         )
     };
     if fd < 0 {
         return fd;
     }
-    const CONTENT: &[u8] = b"65534\n";
-    let _ = unsafe { sc3(SYS_WRITE, fd as usize, CONTENT.as_ptr() as usize, CONTENT.len()) };
+    let _ = unsafe { sc3(SYS_WRITE, fd as usize, content.as_ptr() as usize, content.len()) };
     let _ = unsafe { sc3(SYS_LSEEK, fd as usize, 0, SEEK_SET) };
     fd
+}
+
+/// Create a synthetic `/proc/sys/kernel/hostname` `memfd`.
+pub fn open_synthetic_proc_hostname(hostname: &[u8]) -> isize {
+    let mut buf = [0u8; 66];
+    let n = hostname.len().min(64);
+    buf[..n].copy_from_slice(&hostname[..n]);
+    buf[n] = b'\n';
+    open_synthetic_bytes(b"proc-hostname\0", &buf[..n + 1])
+}
+
+/// Create a synthetic `/proc/sys/*` constant `memfd` for values Android SELinux denies.
+pub fn open_synthetic_proc_sys_const(id: u8) -> isize {
+    match id {
+        0 => open_synthetic_bytes(b"proc-cap-last\0", b"40\n"),
+        1 => open_synthetic_bytes(b"proc-ngroups\0", b"65536\n"),
+        2 => open_synthetic_bytes(b"proc-pid-max\0", b"4194304\n"),
+        3 => open_synthetic_bytes(b"proc-threads-max\0", b"131072\n"),
+        4 => open_synthetic_bytes(b"proc-nr-open\0", b"1048576\n"),
+        5 => {
+            // Read real kernel release string via SYS_uname (struct utsname release offset = 130).
+            let mut uts = [0u8; 390];
+            if unsafe { sc1(SYS_UNAME, uts.as_mut_ptr() as usize) } == 0 {
+                let rel = &uts[130..195];
+                let len = rel.iter().position(|&b| b == 0).unwrap_or(rel.len());
+                let mut out = [0u8; 66];
+                out[..len].copy_from_slice(&rel[..len]);
+                out[len] = b'\n';
+                open_synthetic_bytes(b"proc-osrelease\0", &out[..len + 1])
+            } else {
+                open_synthetic_bytes(b"proc-osrelease\0", b"6.6.0-droidlinux\n")
+            }
+        }
+        _ => -ENOENT,
+    }
 }
 
 /// Create a synthetic `/proc/self/cmdline` `memfd` containing the guest's NUL-separated `argv`.

@@ -11,7 +11,7 @@ use core::panic::PanicInfo;
 use shim_core::abi::*;
 use shim_core::cgroup_vfs::{init_cgroup_root, init_guest_run_root};
 use shim_core::elf_loader::{load_guest_exec, CredValues, MAX_EXEC_ARGS, MAX_EXEC_ENVS};
-use shim_core::fakeroot_bridge::{init_arena, set_shared_pid1_host_pid};
+use shim_core::fakeroot_bridge::{init_arena, set_shared_pid1_host_pid, set_shared_pid_cred};
 use shim_core::handler::{activate_runtime, state_mut};
 use shim_core::proc_net::sync_dns_resolv_conf;
 use shim_core::syscall::{copy_cstr, copy_slice, cstr_len, eq_bytes, fmt_hex64, fmt_u64, log_stderr, sc0, sc1, sc4};
@@ -292,17 +292,19 @@ pub extern "C" fn main(
     if let Some(b64) = box64_arg {
         state.loader.set_box64(b64);
     }
-    if fakeroot_fd.is_some() || fakeroot_file.is_some() {
+    if fakeroot_fd.is_some() || fakeroot_file.is_some() || pid1_mode {
         if init_arena(state, fakeroot_fd, fakeroot_file).is_err() {
             log_stderr(b"linuxshim: failed to initialize fakeroot-shm arena\n");
             return 3;
         }
     }
+    let self_host_pid = unsafe { sc0(SYS_GETPID) } as u32;
+    set_shared_pid_cred(self_host_pid, state.creds.euid, state.creds.egid);
 
     if pid1_mode {
         // Become a real child subreaper so orphaned descendants reparent to virtual PID 1.
         let _ = unsafe { sc4(SYS_PRCTL, PR_SET_CHILD_SUBREAPER, 1, 0, 0) };
-        let host_pid = unsafe { sc0(SYS_GETPID) } as u32;
+        let host_pid = self_host_pid;
         state.pid_virt.enable(host_pid);
         state.vfs.pid1_mode = true;
         state.vfs.pid1_host_pid = host_pid;

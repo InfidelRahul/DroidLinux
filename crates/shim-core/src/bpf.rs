@@ -138,6 +138,7 @@ pub const TRAPPED_SYSCALLS_PID1: &[usize] = &[
     SYS_PIDFD_OPEN,
     SYS_WAIT4,
     SYS_WAITID,
+    SYS_EPOLL_CTL,
 ];
 
 /// SysV IPC syscalls trapped when `CONFIG_SYSVIPC` is absent or blocked by Android Zygote seccomp.
@@ -278,10 +279,10 @@ pub fn build_filter(
         jf: 0,
         k: NETLINK_AUDIT,
     };
-    // [18] If protocol == NETLINK_KOBJECT_UEVENT -> EPROTONOSUPPORT, else ALLOW.
+    // [18] If protocol == NETLINK_KOBJECT_UEVENT -> TRAP (handler returns idle dgram fd for logind).
     out[socket_check_idx + 5] = SockFilter {
         code: BPF_JMP_JEQ_K,
-        jt: (eprotonosupport_idx - (socket_check_idx + 6)) as u8,
+        jt: (trap_idx - (socket_check_idx + 6)) as u8,
         jf: (allow_idx - (socket_check_idx + 6)) as u8,
         k: NETLINK_KOBJECT_UEVENT,
     };

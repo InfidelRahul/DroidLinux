@@ -14,8 +14,9 @@ use crate::elf_loader::{
 use crate::pid_virt::{dispatch_pid_syscall, PidVirtState};
 use crate::proc_net::{
     maybe_remap_bind_port, maybe_rewrite_unix_sockaddr, open_synthetic_proc_auxv,
-    open_synthetic_proc_cmdline, open_synthetic_proc_comm, open_synthetic_proc_maps,
-    open_synthetic_proc_mounts, open_synthetic_proc_overflow_id, CredState, SysvFallback,
+    open_synthetic_proc_cmdline, open_synthetic_proc_comm, open_synthetic_proc_hostname,
+    open_synthetic_proc_maps, open_synthetic_proc_mounts, open_synthetic_proc_overflow_id,
+    open_synthetic_proc_sys_const, CredState, SysvFallback,
 };
 use crate::sandbox_stubs::{dispatch_stub_syscall, HostnameState};
 use crate::syscall::*;
@@ -401,6 +402,8 @@ fn do_openat(
     let fd = match kind {
         ResolvedKind::ProcMounts => open_synthetic_proc_mounts(&state.vfs),
         ResolvedKind::ProcOverflowId => open_synthetic_proc_overflow_id(),
+        ResolvedKind::ProcHostname => open_synthetic_proc_hostname(&state.hostname.buf[..state.hostname.len]),
+        ResolvedKind::ProcSysConst(id) => open_synthetic_proc_sys_const(id),
         ResolvedKind::ProcSelfCmdline => open_synthetic_proc_cmdline(&state.vfs),
         ResolvedKind::ProcSelfComm => open_synthetic_proc_comm(&state.vfs),
         ResolvedKind::ProcSelfMaps => open_synthetic_proc_maps(&state.vfs),
@@ -879,6 +882,7 @@ fn do_execve(
                 // Emulate Linux execve close-on-exec and signal-reset semantics after load succeeds.
                 close_cloexec_fds(state);
                 reset_signals_for_exec();
+                publish_self_cred(state);
                 // Give each newly exec'd guest image a fresh sandbox trace budget.
                 state.sandbox_trace_count = 0;
                 if state.sandbox_child {
@@ -1018,16 +1022,39 @@ unsafe fn link_copy_fallback(
 /// to the guest's virtual uid/gid so D-Bus EXTERNAL auth and SO_PEERCRED match.
 #[inline]
 unsafe fn patch_ucred_recv(ucred: *mut u8, state: &ShimState) {
+    let peer_pid = core::ptr::read_unaligned(ucred as *const u32);
+    if state.pid_virt.enabled && peer_pid > 0 {
+        let virt_pid = state.pid_virt.real_to_virt(peer_pid as isize) as u32;
+        if virt_pid != peer_pid {
+            core::ptr::write_unaligned(ucred as *mut u32, virt_pid);
+        }
+    }
     let real_euid = sc0(SYS_GETEUID) as u32;
     let real_egid = sc0(SYS_GETEGID) as u32;
     let uid = core::ptr::read_unaligned(ucred.add(4) as *const u32);
     let gid = core::ptr::read_unaligned(ucred.add(8) as *const u32);
-    if uid == real_euid {
-        core::ptr::write_unaligned(ucred.add(4) as *mut u32, state.creds.euid);
+    if uid == real_euid || gid == real_egid {
+        let shared = crate::fakeroot_bridge::get_shared_pid_cred(peer_pid);
+        // In --pid1 mode every guest process publishes its virtual uid/gid on clone/exec/set*id;
+        // an unlisted same-app-UID peer is an Android host helper (e.g. gdm-shim), treated as root.
+        let (vuid, vgid) = shared.unwrap_or(if state.pid_virt.enabled {
+            (0, 0)
+        } else {
+            (state.creds.euid, state.creds.egid)
+        });
+        if uid == real_euid {
+            core::ptr::write_unaligned(ucred.add(4) as *mut u32, vuid);
+        }
+        if gid == real_egid {
+            core::ptr::write_unaligned(ucred.add(8) as *mut u32, vgid);
+        }
     }
-    if gid == real_egid {
-        core::ptr::write_unaligned(ucred.add(8) as *mut u32, state.creds.egid);
-    }
+}
+
+#[inline]
+unsafe fn publish_self_cred(state: &ShimState) {
+    let pid = sc0(SYS_GETPID) as u32;
+    crate::fakeroot_bridge::set_shared_pid_cred(pid, state.creds.euid, state.creds.egid);
 }
 
 /// Rewrite outbound `SCM_CREDENTIALS` uid/gid to real host uid/gid so the kernel accepts
@@ -1541,7 +1568,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                             sc3(SYS_FACCESSAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2])
                         }
                     }
-                    Ok((ResolvedKind::ProcSelfExe | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv | ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId, _, _)) => 0,
+                    Ok((ResolvedKind::ProcSelfExe | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv | ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId | ResolvedKind::ProcHostname | ResolvedKind::ProcSysConst(_), _, _)) => 0,
                     Err(e) => e,
                 }
             }
@@ -1567,13 +1594,15 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                         if rc == 0 && a[2] != 0 { patch_stat(&mut *(a[2] as *mut Stat), state); }
                         rc
                     }
-                    Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv, _, _)) => {
+                    Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId | ResolvedKind::ProcHostname | ResolvedKind::ProcSysConst(_) | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv, _, _)) => {
                         let mfd = match resolve_simple(state, a[0] as i32, a[1] as *const u8, follow, false, &mut h1, &mut g1) {
                             Ok((ResolvedKind::ProcSelfCmdline, _, _)) => open_synthetic_proc_cmdline(&state.vfs),
                             Ok((ResolvedKind::ProcSelfComm, _, _)) => open_synthetic_proc_comm(&state.vfs),
                             Ok((ResolvedKind::ProcSelfMaps, _, _)) => open_synthetic_proc_maps(&state.vfs),
                             Ok((ResolvedKind::ProcSelfAuxv, _, _)) => open_synthetic_proc_auxv(state.loader.auxv_bytes()),
                             Ok((ResolvedKind::ProcOverflowId, _, _)) => open_synthetic_proc_overflow_id(),
+                            Ok((ResolvedKind::ProcHostname, _, _)) => open_synthetic_proc_hostname(&state.hostname.buf[..state.hostname.len]),
+                            Ok((ResolvedKind::ProcSysConst(id), _, _)) => open_synthetic_proc_sys_const(id),
                             _ => open_synthetic_proc_mounts(&state.vfs),
                         };
                         if mfd < 0 { mfd } else {
@@ -1609,7 +1638,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                     Ok((ResolvedKind::RelativeDirFd, _, _)) => sc5(SYS_STATX, a[0], h1.as_ptr() as usize, flags, a[3], a[4]),
                     Ok((ResolvedKind::HostPath, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, h1.as_ptr() as usize, flags, a[3], a[4]),
                     Ok((ResolvedKind::ProcSelfExe, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/self/exe\0".as_ptr() as usize, flags, a[3], a[4]),
-                    Ok((ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv | ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/mounts\0".as_ptr() as usize, flags, a[3], a[4]),
+                    Ok((ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv | ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId | ResolvedKind::ProcHostname | ResolvedKind::ProcSysConst(_), _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/mounts\0".as_ptr() as usize, flags, a[3], a[4]),
                     Err(e) => e,
                 }
             };
@@ -1683,7 +1712,7 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                         out_n as isize
                     }
                 }
-                Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv, _, _)) => -EINVAL,
+                Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId | ResolvedKind::ProcHostname | ResolvedKind::ProcSysConst(_) | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv, _, _)) => -EINVAL,
                 Err(e) => e,
             }
         }
@@ -2032,12 +2061,36 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             if a[2] != 0 { *(a[2] as *mut u32) = state.creds.sgid; }
             0
         }
-        SYS_SETUID => state.creds.setresuid(a[0] as u32, a[0] as u32, a[0] as u32),
-        SYS_SETGID => state.creds.setresgid(a[0] as u32, a[0] as u32, a[0] as u32),
-        SYS_SETREUID => state.creds.setresuid(a[0] as u32, a[1] as u32, u32::MAX),
-        SYS_SETREGID => state.creds.setresgid(a[0] as u32, a[1] as u32, u32::MAX),
-        SYS_SETRESUID => state.creds.setresuid(a[0] as u32, a[1] as u32, a[2] as u32),
-        SYS_SETRESGID => state.creds.setresgid(a[0] as u32, a[1] as u32, a[2] as u32),
+        SYS_SETUID => {
+            let rc = state.creds.setresuid(a[0] as u32, a[0] as u32, a[0] as u32);
+            if rc == 0 { publish_self_cred(state); }
+            rc
+        }
+        SYS_SETGID => {
+            let rc = state.creds.setresgid(a[0] as u32, a[0] as u32, a[0] as u32);
+            if rc == 0 { publish_self_cred(state); }
+            rc
+        }
+        SYS_SETREUID => {
+            let rc = state.creds.setresuid(a[0] as u32, a[1] as u32, u32::MAX);
+            if rc == 0 { publish_self_cred(state); }
+            rc
+        }
+        SYS_SETREGID => {
+            let rc = state.creds.setresgid(a[0] as u32, a[1] as u32, u32::MAX);
+            if rc == 0 { publish_self_cred(state); }
+            rc
+        }
+        SYS_SETRESUID => {
+            let rc = state.creds.setresuid(a[0] as u32, a[1] as u32, a[2] as u32);
+            if rc == 0 { publish_self_cred(state); }
+            rc
+        }
+        SYS_SETRESGID => {
+            let rc = state.creds.setresgid(a[0] as u32, a[1] as u32, a[2] as u32);
+            if rc == 0 { publish_self_cred(state); }
+            rc
+        }
         SYS_GETGROUPS => {
             let size = a[0];
             if size == 0 {
@@ -2082,9 +2135,28 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             }
             0
         }
+        SYS_EPOLL_CTL => {
+            let rc = sc4(SYS_EPOLL_CTL, a[0], a[1], a[2], a[3]);
+            // Synthetic procfs files (e.g. /proc/sys/kernel/hostname) are memfds, which
+            // reject epoll_ctl with -EPERM; accept silently in --pid1 mode for journald.
+            if rc == -EPERM && state.pid_virt.enabled { 0 } else { rc }
+        }
         SYS_CAPSET => 0,
 
-        // Sockets: Unix path rewrite + non-root bind port < 1024 remap
+        // Sockets: dummy uevent socket + Unix path rewrite + non-root bind port < 1024 remap
+        SYS_SOCKET => {
+            if a[0] == AF_NETLINK as usize && a[2] == NETLINK_KOBJECT_UEVENT as usize {
+                // Android SELinux denies NETLINK_KOBJECT_UEVENT with EACCES, which aborts
+                // systemd-logind; return an idle AF_UNIX SOCK_DGRAM socket (no hotplug events).
+                const SOCK_DGRAM: usize = 2;
+                const SOCK_NONBLOCK: usize = 0x800;
+                const SOCK_CLOEXEC: usize = 0x80000;
+                let extra = a[1] & (SOCK_NONBLOCK | SOCK_CLOEXEC);
+                sc3(SYS_SOCKET, AF_UNIX as usize, SOCK_DGRAM | extra, 0)
+            } else {
+                sc3(SYS_SOCKET, a[0], a[1], a[2])
+            }
+        }
         SYS_BIND => {
             let mut sbuf = [0u8; 128];
             if let Some(slen) = maybe_rewrite_unix_sockaddr(&state.vfs, a[1] as *const u8, a[2], &mut sbuf) {
@@ -2092,7 +2164,17 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             } else if maybe_remap_bind_port(a[1] as *const u8, a[2], &mut sbuf) {
                 sc3(SYS_BIND, a[0], sbuf.as_ptr() as usize, a[2])
             } else {
-                sc3(SYS_BIND, a[0], a[1], a[2])
+                let rc = sc3(SYS_BIND, a[0], a[1], a[2]);
+                if rc < 0 && state.pid_virt.enabled && a[1] != 0 && a[2] >= 2 {
+                    let fam = core::ptr::read_unaligned(a[1] as *const u16);
+                    if fam == AF_NETLINK && (rc == -EINVAL || rc == -97) {
+                        0
+                    } else {
+                        rc
+                    }
+                } else {
+                    rc
+                }
             }
         }
         SYS_CONNECT => {
@@ -2271,15 +2353,35 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                 if is_newns && rc != 0 {
                     log_sandbox_call(state, b"clone_new", flags, child_stack, rc);
                 }
-                if rc == 0 && child_stack != 0 {
-                    core::ptr::write_unaligned(
-                        uctx.add(UCONTEXT_OFF_SP) as *mut u64,
-                        child_stack as u64,
+                if rc == 0 {
+                    publish_self_cred(state);
+                    if child_stack != 0 {
+                        core::ptr::write_unaligned(
+                            uctx.add(UCONTEXT_OFF_SP) as *mut u64,
+                            child_stack as u64,
+                        );
+                    }
+                } else if rc > 0 {
+                    crate::fakeroot_bridge::set_shared_pid_cred(
+                        rc as u32,
+                        state.creds.euid,
+                        state.creds.egid,
                     );
                 }
                 rc
             } else {
                 let rc = sc5(SYS_CLONE, flags, child_stack, a[2], a[3], a[4]);
+                if (flags & CLONE_THREAD) == 0 {
+                    if rc == 0 {
+                        publish_self_cred(state);
+                    } else if rc > 0 {
+                        crate::fakeroot_bridge::set_shared_pid_cred(
+                            rc as u32,
+                            state.creds.euid,
+                            state.creds.egid,
+                        );
+                    }
+                }
                 if is_newns && rc != 0 {
                     log_sandbox_call(state, b"clone_new", flags, child_stack, rc);
                 }

@@ -51,6 +51,10 @@ pub enum ResolvedKind {
     ProcMounts,
     /// Virtual `/proc/sys/kernel/overflowuid` and `overflowgid` (Android SELinux denies reads).
     ProcOverflowId,
+    /// Virtual `/proc/sys/kernel/hostname` (reads `HostnameState`).
+    ProcHostname,
+    /// Virtual `/proc/sys/*` kernel limits denied by Android SELinux (`cap_last_cap`, etc.).
+    ProcSysConst(u8),
     /// Pass-through relative path anchored at non-`AT_FDCWD` `dirfd`.
     RelativeDirFd,
 }
@@ -491,6 +495,27 @@ impl VfsState {
             || eq_bytes(norm, b"/proc/sys/kernel/overflowgid")
         {
             return Ok(Some((ResolvedKind::ProcOverflowId, 0)));
+        }
+        if eq_bytes(norm, b"/proc/sys/kernel/hostname") {
+            return Ok(Some((ResolvedKind::ProcHostname, 0)));
+        }
+        if eq_bytes(norm, b"/proc/sys/kernel/cap_last_cap") {
+            return Ok(Some((ResolvedKind::ProcSysConst(0), 0)));
+        }
+        if eq_bytes(norm, b"/proc/sys/kernel/ngroups_max") {
+            return Ok(Some((ResolvedKind::ProcSysConst(1), 0)));
+        }
+        if eq_bytes(norm, b"/proc/sys/kernel/pid_max") {
+            return Ok(Some((ResolvedKind::ProcSysConst(2), 0)));
+        }
+        if eq_bytes(norm, b"/proc/sys/kernel/threads-max") {
+            return Ok(Some((ResolvedKind::ProcSysConst(3), 0)));
+        }
+        if eq_bytes(norm, b"/proc/sys/fs/nr_open") {
+            return Ok(Some((ResolvedKind::ProcSysConst(4), 0)));
+        }
+        if eq_bytes(norm, b"/proc/sys/kernel/osrelease") {
+            return Ok(Some((ResolvedKind::ProcSysConst(5), 0)));
         }
         // In `--pid1` (`systemd`) mode, redirect `/sys/fs/cgroup` -> `<run_dir>/cgroup`,
         // `/dev/console` -> `<run_dir>/console.log`, and non-bridge/non-user `/run` -> `<run_dir>/guest-run`.
