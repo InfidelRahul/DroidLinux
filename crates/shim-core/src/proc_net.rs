@@ -382,8 +382,282 @@ pub fn open_synthetic_proc_sys_const(id: u8) -> isize {
                 open_synthetic_bytes(b"proc-osrelease\0", b"6.6.0-droidlinux\n")
             }
         }
+        6 => open_synthetic_proc_stat(),
+        7 => open_synthetic_proc_uptime(),
+        8 => open_synthetic_bytes(b"proc-loadavg\0", b"0.10 0.10 0.10 1/1 1\n"),
+        9 => open_synthetic_proc_version(),
+        10 => open_synthetic_bytes(
+            b"proc-filesystems\0",
+            b"nodev\ttmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tdevpts\n\text4\n\tf2fs\n",
+        ),
+        11 => open_synthetic_bytes(
+            b"proc-swaps\0",
+            b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n",
+        ),
+        12 => open_synthetic_bytes(
+            b"proc-net-dev\0",
+            b"Inter-|   Receive                                                |  Transmit\n \
+face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    \
+lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n",
+        ),
+        13 => open_synthetic_bytes(b"proc-diskstats\0", b""),
+        14 => open_synthetic_bytes(
+            b"proc-vmstat\0",
+            b"nr_free_pages 0\npswpin 0\npswpout 0\npgfault 0\npgmajfault 0\n",
+        ),
         _ => -ENOENT,
     }
+}
+
+/// Count CPUs from `/proc/cpuinfo` (readable on Android) without heap allocation.
+fn count_cpuinfo_cores() -> usize {
+    let fd = unsafe {
+        sc4(
+            SYS_OPENAT,
+            AT_FDCWD as usize,
+            b"/proc/cpuinfo\0".as_ptr() as usize,
+            O_RDONLY | O_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return 1;
+    }
+    let mut count = 0usize;
+    let mut buf = [0u8; 512];
+    let mut line_start = true;
+    let mut matched = 0usize;
+    const NEEDLE: &[u8] = b"processor";
+    loop {
+        let n = unsafe { sc3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len()) };
+        if n <= 0 {
+            break;
+        }
+        for &b in &buf[..n as usize] {
+            if b == b'\n' {
+                line_start = true;
+                matched = 0;
+            } else if line_start {
+                if matched < NEEDLE.len() {
+                    if b == NEEDLE[matched] {
+                        matched += 1;
+                    } else {
+                        line_start = false;
+                        matched = 0;
+                    }
+                } else if b == b':' || b == b'\t' || b == b' ' {
+                    count += 1;
+                    line_start = false;
+                    matched = 0;
+                } else {
+                    line_start = false;
+                    matched = 0;
+                }
+            }
+        }
+    }
+    unsafe { let _ = sc1(SYS_CLOSE, fd as usize); }
+    count.clamp(1, 16)
+}
+
+/// Synthetic `/proc/stat` for `libgtop2` (GNOME Settings -> System -> About crashes with
+/// `SIGABRT` when Android 15 SELinux denies `/proc/stat` with `EACCES`).
+fn open_synthetic_proc_stat() -> isize {
+    let cores = count_cpuinfo_cores();
+    let mut out = [0u8; 1024];
+    let mut pos = 0usize;
+    let header = b"cpu  0 0 0 0 0 0 0 0 0 0\n";
+    if let Some(p) = copy_slice(&mut out, pos, header) { pos = p; }
+    let mut nbuf = [0u8; 20];
+    let mut i = 0usize;
+    while i < cores {
+        let idx = fmt_u64(i as u64, &mut nbuf);
+        if let Some(p) = copy_slice(&mut out, pos, b"cpu")
+            .and_then(|p| copy_slice(&mut out, p, idx))
+            .and_then(|p| copy_slice(&mut out, p, b" 0 0 0 0 0 0 0 0 0 0\n"))
+        {
+            pos = p;
+        }
+        i += 1;
+    }
+    let footer = b"intr 0\nctxt 0\nbtime 1700000000\nprocesses 1\nprocs_running 1\nprocs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n";
+    if let Some(p) = copy_slice(&mut out, pos, footer) { pos = p; }
+    open_synthetic_bytes(b"proc-stat\0", &out[..pos])
+}
+
+/// Synthetic `/proc/uptime` backed by `CLOCK_BOOTTIME` (readable unprivileged on Android).
+fn open_synthetic_proc_uptime() -> isize {
+    #[repr(C)]
+    struct Timespec { tv_sec: i64, tv_nsec: i64 }
+    let mut ts = Timespec { tv_sec: 1, tv_nsec: 0 };
+    let _ = unsafe { sc2(SYS_CLOCK_GETTIME, CLOCK_BOOTTIME, &mut ts as *mut Timespec as usize) };
+    let secs = if ts.tv_sec >= 0 { ts.tv_sec as u64 } else { 1 };
+    let centis = ((ts.tv_nsec.clamp(0, 999_999_999)) / 10_000_000) as u64;
+    let mut sbuf = [0u8; 20];
+    let mut cbuf = [0u8; 20];
+    let ss = fmt_u64(secs, &mut sbuf);
+    let cs = fmt_u64(centis, &mut cbuf);
+    let mut out = [0u8; 64];
+    let mut pos = 0usize;
+    if let Some(p) = copy_slice(&mut out, pos, ss)
+        .and_then(|p| copy_slice(&mut out, p, b"."))
+        .and_then(|p| if centis < 10 { copy_slice(&mut out, p, b"0") } else { Some(p) })
+        .and_then(|p| copy_slice(&mut out, p, cs))
+        .and_then(|p| copy_slice(&mut out, p, b" "))
+        .and_then(|p| copy_slice(&mut out, p, ss))
+        .and_then(|p| copy_slice(&mut out, p, b".00\n"))
+    {
+        pos = p;
+    }
+    open_synthetic_bytes(b"proc-uptime\0", &out[..pos])
+}
+
+/// Synthetic `/proc/version` derived from `uname().release`.
+fn open_synthetic_proc_version() -> isize {
+    let mut uts = [0u8; 390];
+    let mut rel_buf = [0u8; 65];
+    let rel_len = if unsafe { sc1(SYS_UNAME, uts.as_mut_ptr() as usize) } == 0 {
+        let rel = &uts[130..195];
+        let len = rel.iter().position(|&b| b == 0).unwrap_or(rel.len());
+        rel_buf[..len].copy_from_slice(&rel[..len]);
+        len
+    } else {
+        rel_buf[..16].copy_from_slice(b"6.6.0-droidlinux");
+        16
+    };
+    let mut out = [0u8; 160];
+    let mut pos = 0usize;
+    if let Some(p) = copy_slice(&mut out, pos, b"Linux version ")
+        .and_then(|p| copy_slice(&mut out, p, &rel_buf[..rel_len]))
+        .and_then(|p| copy_slice(&mut out, p, b" (droidlinux@android) #1 SMP PREEMPT\n"))
+    {
+        pos = p;
+    }
+    open_synthetic_bytes(b"proc-version\0", &out[..pos])
+}
+
+/// Create a synthetic `/proc/self/status` or `/proc/<pid>/status` `memfd` rewriting
+/// `Uid:`, `Gid:`, and `NoNewPrivs:` so `polkitd`, `accounts-daemon`, and `sudo` see
+/// authentic guest credentials instead of the Android app UID.
+pub fn open_synthetic_proc_status(
+    target_pid: u32,
+    self_creds: &CredState,
+    guest_no_new_privs: bool,
+    pid1_mode: bool,
+) -> isize {
+    let self_pid = unsafe { sc0(SYS_GETPID) } as u32;
+    let is_self = target_pid == 0 || target_pid == self_pid;
+    let mut path = [0u8; 48];
+    let mut pnb = [0u8; 20];
+    let plen = if target_pid == 0 {
+        copy_slice(&mut path, 0, b"/proc/self/status\0").unwrap_or(0)
+    } else {
+        copy_slice(&mut path, 0, b"/proc/")
+            .and_then(|p| copy_slice(&mut path, p, fmt_u64(target_pid as u64, &mut pnb)))
+            .and_then(|p| copy_slice(&mut path, p, b"/status\0"))
+            .unwrap_or(0)
+    };
+    if plen == 0 {
+        return -ENOENT;
+    }
+    let src_fd = unsafe { sc4(SYS_OPENAT, AT_FDCWD as usize, path.as_ptr() as usize, O_RDONLY | O_CLOEXEC, 0) };
+    if src_fd < 0 {
+        return src_fd;
+    }
+    let mut raw = [0u8; 4096];
+    let mut rlen = 0usize;
+    while rlen < raw.len() {
+        let n = unsafe { sc3(SYS_READ, src_fd as usize, raw.as_mut_ptr().add(rlen) as usize, raw.len() - rlen) };
+        if n <= 0 {
+            break;
+        }
+        rlen += n as usize;
+    }
+    unsafe { let _ = sc1(SYS_CLOSE, src_fd as usize); }
+
+    let (ruid, euid, suid, rgid, egid, sgid) = if is_self {
+        (
+            self_creds.ruid,
+            self_creds.euid,
+            self_creds.suid,
+            self_creds.rgid,
+            self_creds.egid,
+            self_creds.sgid,
+        )
+    } else {
+        let (vuid, vgid) = crate::fakeroot_bridge::get_shared_pid_cred(target_pid)
+            .unwrap_or(if pid1_mode { (0, 0) } else { (self_creds.euid, self_creds.egid) });
+        (vuid, vuid, vuid, vgid, vgid, vgid)
+    };
+
+    let dst_fd = unsafe { sc2(SYS_MEMFD_CREATE, b"proc-status\0".as_ptr() as usize, MFD_CLOEXEC) };
+    if dst_fd < 0 {
+        return dst_fd;
+    }
+    let mut out = [0u8; 4096];
+    let mut opos = 0usize;
+    let mut line_start = 0usize;
+    let mut b1 = [0u8; 20];
+    let mut b2 = [0u8; 20];
+    let mut b3 = [0u8; 20];
+    let mut b4 = [0u8; 20];
+    while line_start < rlen {
+        let mut line_end = line_start;
+        while line_end < rlen && raw[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let line = &raw[line_start..line_end];
+        if line.starts_with(b"Uid:\t") {
+            let mut lbuf = [0u8; 96];
+            if let Some(n) = copy_slice(&mut lbuf, 0, b"Uid:\t")
+                .and_then(|p| copy_slice(&mut lbuf, p, fmt_u64(ruid as u64, &mut b1)))
+                .and_then(|p| copy_slice(&mut lbuf, p, b"\t"))
+                .and_then(|p| copy_slice(&mut lbuf, p, fmt_u64(euid as u64, &mut b2)))
+                .and_then(|p| copy_slice(&mut lbuf, p, b"\t"))
+                .and_then(|p| copy_slice(&mut lbuf, p, fmt_u64(suid as u64, &mut b3)))
+                .and_then(|p| copy_slice(&mut lbuf, p, b"\t"))
+                .and_then(|p| copy_slice(&mut lbuf, p, fmt_u64(euid as u64, &mut b4)))
+                .and_then(|p| copy_slice(&mut lbuf, p, b"\n"))
+            {
+                if opos + n <= out.len() { out[opos..opos + n].copy_from_slice(&lbuf[..n]); opos += n; }
+            }
+        } else if line.starts_with(b"Gid:\t") {
+            let mut lbuf = [0u8; 96];
+            if let Some(n) = copy_slice(&mut lbuf, 0, b"Gid:\t")
+                .and_then(|p| copy_slice(&mut lbuf, p, fmt_u64(rgid as u64, &mut b1)))
+                .and_then(|p| copy_slice(&mut lbuf, p, b"\t"))
+                .and_then(|p| copy_slice(&mut lbuf, p, fmt_u64(egid as u64, &mut b2)))
+                .and_then(|p| copy_slice(&mut lbuf, p, b"\t"))
+                .and_then(|p| copy_slice(&mut lbuf, p, fmt_u64(sgid as u64, &mut b3)))
+                .and_then(|p| copy_slice(&mut lbuf, p, b"\t"))
+                .and_then(|p| copy_slice(&mut lbuf, p, fmt_u64(egid as u64, &mut b4)))
+                .and_then(|p| copy_slice(&mut lbuf, p, b"\n"))
+            {
+                if opos + n <= out.len() { out[opos..opos + n].copy_from_slice(&lbuf[..n]); opos += n; }
+            }
+        } else if line.starts_with(b"NoNewPrivs:\t") {
+            let nnp: &[u8] = if is_self && guest_no_new_privs {
+                b"NoNewPrivs:\t1\n"
+            } else {
+                b"NoNewPrivs:\t0\n"
+            };
+            if opos + nnp.len() <= out.len() { out[opos..opos + nnp.len()].copy_from_slice(nnp); opos += nnp.len(); }
+        } else {
+            let copy_len = line.len();
+            if opos + copy_len + 1 <= out.len() {
+                out[opos..opos + copy_len].copy_from_slice(line);
+                opos += copy_len;
+                if line_end < rlen {
+                    out[opos] = b'\n';
+                    opos += 1;
+                }
+            }
+        }
+        line_start = if line_end < rlen { line_end + 1 } else { rlen };
+    }
+    write_all_fd(dst_fd as i32, &out[..opos]);
+    let _ = unsafe { sc3(SYS_LSEEK, dst_fd as usize, 0, SEEK_SET) };
+    dst_fd
 }
 
 /// Create a synthetic `/proc/self/cmdline` `memfd` containing the guest's NUL-separated `argv`.
