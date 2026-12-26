@@ -96,13 +96,14 @@ pub fn init_guest_run_root(run_dir: &[u8]) {
     if run_dir.is_empty() {
         return;
     }
-    let subdirs: [&[u8]; 6] = [
+    let subdirs: [&[u8]; 7] = [
         b"/guest-run",
         b"/guest-run/systemd",
         b"/guest-run/systemd/system",
         b"/guest-run/dbus",
         b"/guest-run/lock",
         b"/guest-run/log",
+        b"/guest-run/user",
     ];
     let mut path = [0u8; PATH_MAX_LEN];
     for sub in subdirs {

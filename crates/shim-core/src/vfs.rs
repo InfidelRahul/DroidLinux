@@ -548,7 +548,6 @@ impl VfsState {
             if starts_with_component(norm, b"/run")
                 && !starts_with_component(norm, b"/run/android-bridge")
                 && !eq_bytes(norm, b"/run")
-                && !eq_bytes(norm, b"/run/user")
             {
                 let suffix = &norm[b"/run".len()..];
                 let n = join_host_path(
