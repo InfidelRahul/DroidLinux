@@ -126,7 +126,7 @@ fn extract_tar_stream<R: Read>(
         }
         let target = safe_target_path(dest, &rel);
         let etype = entry.header().entry_type();
-        let mode = entry.header().mode().unwrap_or(0o644) & 0o0777;
+        let mode = entry.header().mode().unwrap_or(0o644) & 0o7777;
 
         match etype {
             EntryType::Directory => {
@@ -320,6 +320,36 @@ mod tests {
         let dst = tmp.join("dst");
         extract_rootfs_archive(&tar_path, &dst, None).unwrap();
         assert_eq!(fs::read_to_string(dst.join("usr/bin/copy")).unwrap(), "hardlink-data");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn preserves_setuid_and_sticky_bits() {
+        let tmp = make_temp_dir("modes");
+        let tar_path = tmp.join("modes.tar");
+        let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+
+        let mut h_dir = tar::Header::new_gnu();
+        h_dir.set_entry_type(EntryType::Directory);
+        h_dir.set_size(0);
+        h_dir.set_mode(0o1777);
+        h_dir.set_cksum();
+        builder.append_data(&mut h_dir, "tmp", io::empty()).unwrap();
+
+        let payload = b"#!/bin/sh\n";
+        let mut h_suid = tar::Header::new_gnu();
+        h_suid.set_size(payload.len() as u64);
+        h_suid.set_mode(0o4755);
+        h_suid.set_cksum();
+        builder.append_data(&mut h_suid, "usr/bin/sudo.ws", &payload[..]).unwrap();
+        builder.finish().unwrap();
+
+        let dst = tmp.join("dst");
+        extract_rootfs_archive(&tar_path, &dst, None).unwrap();
+        let tmp_mode = fs::symlink_metadata(dst.join("tmp")).unwrap().permissions().mode() & 0o7777;
+        let suid_mode = fs::symlink_metadata(dst.join("usr/bin/sudo.ws")).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(tmp_mode, 0o1777);
+        assert_eq!(suid_mode, 0o4755);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
