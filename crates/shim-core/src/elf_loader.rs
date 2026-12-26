@@ -289,7 +289,9 @@ fn map_elf_segments(
         return Err(-ENOEXEC);
     };
 
-    // Map each PT_LOAD segment as RW, populate from file, flush icache if executable, then mprotect.
+    // Map each PT_LOAD segment file-backed MAP_PRIVATE when aligned (zero-copy, authentic
+    // /proc/self/maps, and preserves Linux mremap(MREMAP_DONTUNMAP) semantics needed by
+    // Chromium V8 RemapPages), falling back to anonymous + read_exact_at if unavailable.
     i = 0;
     while i < ehdr.e_phnum as usize {
         let ph = &phdrs[i];
@@ -302,35 +304,92 @@ fn map_elf_segments(
                 page_size,
             );
             let seg_len = seg_end - seg_start;
-            let flags = if ehdr.e_type == ET_DYN {
-                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
-            } else {
-                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
-            };
-            let mapped = unsafe {
-                sc6(
-                    SYS_MMAP,
-                    seg_start,
-                    seg_len,
-                    PROT_READ | PROT_WRITE,
-                    flags,
-                    usize::MAX,
-                    0,
-                )
-            };
-            if mapped < 0 {
-                return Err(mapped);
-            }
-            if ehdr.e_type == ET_EXEC {
-                loader.record_next(seg_start, seg_len);
+            let dst_addr = load_bias.wrapping_add(ph.p_vaddr as usize);
+            let final_prot = prot_from_pflags(ph.p_flags);
+
+            let aligned_for_file = ph.p_filesz > 0
+                && ((ph.p_vaddr as usize) & (page_size - 1))
+                    == ((ph.p_offset as usize) & (page_size - 1));
+            let mut file_backed_ok = false;
+            if aligned_for_file {
+                let file_off = align_down(ph.p_offset as usize, page_size);
+                let file_end = align_up(
+                    (ph.p_offset as usize).saturating_add(ph.p_filesz as usize),
+                    page_size,
+                );
+                let file_len = (file_end - file_off).min(seg_len);
+                let mapped = unsafe {
+                    sc6(
+                        SYS_MMAP,
+                        seg_start,
+                        file_len,
+                        final_prot,
+                        MAP_PRIVATE | MAP_FIXED,
+                        fd as usize,
+                        file_off,
+                    )
+                };
+                if mapped >= 0 {
+                    // Zero partial .bss tail inside the final file-backed writable page.
+                    let data_end = dst_addr.saturating_add(ph.p_filesz as usize);
+                    let mapped_end = seg_start.saturating_add(file_len);
+                    if (final_prot & PROT_WRITE) != 0 && data_end < mapped_end {
+                        unsafe {
+                            core::ptr::write_bytes(data_end as *mut u8, 0, mapped_end - data_end);
+                        }
+                    }
+                    if seg_len > file_len {
+                        let bss = unsafe {
+                            sc6(
+                                SYS_MMAP,
+                                mapped_end,
+                                seg_len - file_len,
+                                final_prot,
+                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                                usize::MAX,
+                                0,
+                            )
+                        };
+                        if bss < 0 {
+                            return Err(bss);
+                        }
+                    }
+                    file_backed_ok = true;
+                }
             }
 
-            let dst_addr = load_bias.wrapping_add(ph.p_vaddr as usize);
-            if ph.p_filesz > 0 {
-                let dst = unsafe {
-                    core::slice::from_raw_parts_mut(dst_addr as *mut u8, ph.p_filesz as usize)
+            if !file_backed_ok {
+                let mapped = unsafe {
+                    sc6(
+                        SYS_MMAP,
+                        seg_start,
+                        seg_len,
+                        PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                        usize::MAX,
+                        0,
+                    )
                 };
-                read_exact_at(fd, ph.p_offset, dst)?;
+                if mapped < 0 {
+                    return Err(mapped);
+                }
+                if ph.p_filesz > 0 {
+                    let dst = unsafe {
+                        core::slice::from_raw_parts_mut(dst_addr as *mut u8, ph.p_filesz as usize)
+                    };
+                    read_exact_at(fd, ph.p_offset, dst)?;
+                }
+                if (final_prot & PROT_EXEC) != 0 {
+                    unsafe { flush_icache(seg_start, seg_len); }
+                }
+                let mp = unsafe { sc3(SYS_MPROTECT, seg_start, seg_len, final_prot) };
+                if mp < 0 {
+                    return Err(mp);
+                }
+            }
+
+            if ehdr.e_type == ET_EXEC {
+                loader.record_next(seg_start, seg_len);
             }
 
             // Track runtime PHDR address if e_phoff lies inside this load segment.
@@ -338,15 +397,6 @@ fn map_elf_segments(
                 && ehdr.e_phoff < ph.p_offset.saturating_add(ph.p_filesz)
             {
                 phdr_vaddr = dst_addr as u64 + (ehdr.e_phoff - ph.p_offset);
-            }
-
-            let final_prot = prot_from_pflags(ph.p_flags);
-            if (final_prot & PROT_EXEC) != 0 {
-                unsafe { flush_icache(seg_start, seg_len); }
-            }
-            let mp = unsafe { sc3(SYS_MPROTECT, seg_start, seg_len, final_prot) };
-            if mp < 0 {
-                return Err(mp);
             }
         }
         i += 1;
@@ -518,14 +568,33 @@ pub fn load_guest_exec(
         }
 
         let mut host_path = [0u8; PATH_MAX_LEN];
-        let (kind, _hlen, glen) = vfs.resolve(
-            dirfd,
-            &target_buf[..target_len],
-            true,
-            false,
-            &mut host_path,
-            &mut guest_canon,
-        )?;
+        let (kind, _hlen, glen) = {
+            let r = vfs.resolve(
+                dirfd,
+                &target_buf[..target_len],
+                true,
+                false,
+                &mut host_path,
+                &mut guest_canon,
+            )?;
+            // Support execve("/proc/self/exe", ...) used by Chromium, Electron, VS Code, etc.
+            if r.0 == ResolvedKind::ProcSelfExe && vfs.exe_len > 0 {
+                let exe_len = vfs.exe_len;
+                let mut exe_copy = [0u8; PATH_MAX_LEN];
+                exe_copy[..exe_len].copy_from_slice(&vfs.exe_guest[..exe_len]);
+                target_len = copy_into_nul(&mut target_buf, &exe_copy[..exe_len])?;
+                vfs.resolve(
+                    AT_FDCWD,
+                    &exe_copy[..exe_len],
+                    true,
+                    false,
+                    &mut host_path,
+                    &mut guest_canon,
+                )?
+            } else {
+                r
+            }
+        };
         if kind != ResolvedKind::HostPath && kind != ResolvedKind::RelativeDirFd {
             return Err(-ENOEXEC);
         }
