@@ -963,6 +963,8 @@ class RootfsManager(private val context: Context) {
                 ExecStartPre=-/bin/sh -c 'mkdir -p /var/lib/gdm3 /run/gdm3 /run/systemd/userdb && chmod 0711 /var/lib/gdm3 && if [ -x /usr/bin/dconf ] && [ -d /usr/share/gdm/dconf ]; then /usr/bin/dconf compile /var/lib/gdm3/greeter-dconf-defaults /usr/share/gdm/dconf && chmod 0644 /var/lib/gdm3/greeter-dconf-defaults || true; fi'
                 ExecReload=
                 EnvironmentFile=-/run/android-bridge/gpu/gpu.env
+                StandardOutput=append:/run/android-bridge/gdm-debug.log
+                StandardError=append:/run/android-bridge/gdm-debug.log
                 """.trimIndent() + "\n",
             )
 
@@ -1021,6 +1023,15 @@ class RootfsManager(private val context: Context) {
                 EnvironmentFile=-/run/android-bridge/gpu/gpu.env
                 ExecStart=
                 ExecStart=/usr/bin/gnome-shell --mode=%i --headless --no-x11 --wayland-display wayland-1
+                StandardOutput=append:/run/android-bridge/gdm-debug.log
+                StandardError=append:/run/android-bridge/gdm-debug.log
+                """.trimIndent() + "\n",
+            )
+            File(File(userDir, "gnome-session-manager@.service.d").apply { mkdirs() }, "20-droidlinux.conf").writeText(
+                """
+                [Service]
+                StandardOutput=append:/run/android-bridge/gdm-debug.log
+                StandardError=append:/run/android-bridge/gdm-debug.log
                 """.trimIndent() + "\n",
             )
             File(userDir, "dl-mutter-devkit@.service").writeText(
@@ -1040,6 +1051,7 @@ class RootfsManager(private val context: Context) {
         } else {
             File(sysDir, "gdm.service.d").deleteRecursively()
             File(userDir, "org.gnome.Shell@.service.d").deleteRecursively()
+            File(userDir, "gnome-session-manager@.service.d").deleteRecursively()
             File(userDir, "dl-mutter-devkit@.service").delete()
         }
 
@@ -1257,12 +1269,13 @@ class RootfsManager(private val context: Context) {
                     echo "[systemd] gdm-seat0: $(loginctl show-seat seat0 -p CanGraphical -p CanTTY -p ActiveSession 2>&1 | tr '\n' ' ')"
                     echo "[systemd] gdm-sessions: $(loginctl list-sessions --no-legend 2>&1 | tr '\n' ';')"
                     echo "[systemd] gdm-units: gdm=$(systemctl is-active gdm.service 2>&1) u60578=$(systemctl is-active user@60578.service 2>&1) u1000=$(systemctl is-active user@1000.service 2>&1)"
-                    if [ -f /run/android-bridge/gdm-debug.log ]; then
-                        tail -n 10 /run/android-bridge/gdm-debug.log | sed 's/^/[systemd] /'
+                    systemctl status --no-pager -l user@60578.service user-runtime-dir@60578.service gdm.service 2>&1 | head -n 45 | sed 's/^/[systemd] st: /' || true
+                    echo "[systemd] gdm-run-user: $(ls -ld /run/user /run/user/* /run/gdm3/home/* /var/lib/gdm3/* 2>&1 | tr '\n' ';')"
+                    if [ -s /run/android-bridge/gdm-debug.log ]; then
+                        tail -n 35 /run/android-bridge/gdm-debug.log | sed 's/^/[systemd] gd: /'
                     fi
-                    journalctl -u gdm.service -u 'user@*' -n 20 --no-pager -o cat 2>&1 | sed 's/^/[systemd] gdm-j: /' || true
                     if [ -s /var/log/gdm3/greeter.log ]; then
-                        tail -n 15 /var/log/gdm3/greeter.log | sed 's/^/[systemd] gdm-gl: /'
+                        tail -n 20 /var/log/gdm3/greeter.log | sed 's/^/[systemd] gdm-gl: /'
                     fi
                 fi
                 """.trimIndent()
