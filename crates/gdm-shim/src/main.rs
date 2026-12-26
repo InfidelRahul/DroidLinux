@@ -123,6 +123,7 @@ struct Config {
     ready_file: Option<String>,
     gpu_name: Option<String>,
     auth_uid: u32,
+    switcheroo_only: bool,
 }
 
 struct AuthState {
@@ -941,38 +942,41 @@ fn run_bus_client(shared: Arc<Shared>) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::Other, "DBus Hello failed"));
     }
 
-    let req_serial = shared.next_serial();
-    let mut bw = Writer::default();
-    bw.write_string(BUS_NAME);
-    bw.write_u32(3); // ALLOW_REPLACEMENT | REPLACE_EXISTING
-    let req_name = DBusMessage {
-        msg_type: MSG_METHOD_CALL,
-        serial: req_serial,
-        path: Some("/org/freedesktop/DBus".into()),
-        interface: Some("org.freedesktop.DBus".into()),
-        member: Some("RequestName".into()),
-        destination: Some("org.freedesktop.DBus".into()),
-        signature: "su".into(),
-        body: bw.buf,
-        ..Default::default()
-    };
-    send_message(&mut stream, &req_name)?;
-    let name_reply = wait_for_reply(&mut stream, req_serial)?;
-    if name_reply.msg_type == MSG_ERROR {
-        return Err(io::Error::new(io::ErrorKind::AddrInUse, "RequestName GDM failed"));
-    }
-    let rc = Reader::new(&name_reply.body).read_u32().unwrap_or(0);
-    if rc != 1 && rc != 4 {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            format!("{BUS_NAME} already owned (code={rc})"),
-        ));
-    }
-    eprintln!("gdm-shim: claimed {BUS_NAME} (peer={})", shared.cfg.peer_address);
-
     let switcheroo_env = load_switcheroo_gpu_env(shared.cfg.run_dir.as_deref());
     let switcheroo_name = shared.cfg.gpu_name.clone().unwrap_or_else(|| "Hardware GPU".into());
     let mut serve_switcheroo = false;
+
+    if !shared.cfg.switcheroo_only {
+        let req_serial = shared.next_serial();
+        let mut bw = Writer::default();
+        bw.write_string(BUS_NAME);
+        bw.write_u32(3); // ALLOW_REPLACEMENT | REPLACE_EXISTING
+        let req_name = DBusMessage {
+            msg_type: MSG_METHOD_CALL,
+            serial: req_serial,
+            path: Some("/org/freedesktop/DBus".into()),
+            interface: Some("org.freedesktop.DBus".into()),
+            member: Some("RequestName".into()),
+            destination: Some("org.freedesktop.DBus".into()),
+            signature: "su".into(),
+            body: bw.buf,
+            ..Default::default()
+        };
+        send_message(&mut stream, &req_name)?;
+        let name_reply = wait_for_reply(&mut stream, req_serial)?;
+        if name_reply.msg_type == MSG_ERROR {
+            return Err(io::Error::new(io::ErrorKind::AddrInUse, "RequestName GDM failed"));
+        }
+        let rc = Reader::new(&name_reply.body).read_u32().unwrap_or(0);
+        if rc != 1 && rc != 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("{BUS_NAME} already owned (code={rc})"),
+            ));
+        }
+        eprintln!("gdm-shim: claimed {BUS_NAME} (peer={})", shared.cfg.peer_address);
+    }
+
     if !switcheroo_env.is_empty() {
         let sw_serial = shared.next_serial();
         let mut sw = Writer::default();
@@ -1000,6 +1004,11 @@ fn run_bus_client(shared: Arc<Shared>) -> io::Result<()> {
                 }
             }
         }
+    }
+
+    if shared.cfg.switcheroo_only && !serve_switcheroo {
+        eprintln!("gdm-shim: switcheroo-only exiting (Path B or bus name unavailable)");
+        return Ok(());
     }
 
     loop {
@@ -1059,12 +1068,12 @@ fn run_bus_client(shared: Arc<Shared>) -> io::Result<()> {
                     )
                 }
             }
-            (PATH_MANAGER, IFACE_INTROSPECT, "Introspect") => {
+            (PATH_MANAGER, IFACE_INTROSPECT, "Introspect") if !shared.cfg.switcheroo_only => {
                 let mut w = Writer::default();
                 w.write_string(XML_MANAGER);
                 make_reply(shared.next_serial(), msg.serial, dest, "s", w.buf)
             }
-            (PATH_MANAGER, IFACE_PROPS, "Get") => {
+            (PATH_MANAGER, IFACE_PROPS, "Get") if !shared.cfg.switcheroo_only => {
                 let mut r = Reader::new(&msg.body);
                 let _pi = r.read_string().unwrap_or_default();
                 let prop = r.read_string().unwrap_or_default();
@@ -1082,20 +1091,20 @@ fn run_bus_client(shared: Arc<Shared>) -> io::Result<()> {
                     )
                 }
             }
-            (PATH_MANAGER, IFACE_PROPS, "GetAll") => {
+            (PATH_MANAGER, IFACE_PROPS, "GetAll") if !shared.cfg.switcheroo_only => {
                 let mut w = Writer::default();
                 w.write_array(8, |aw| {
                     aw.write_dict_entry("Version", |dw| dw.write_variant_string("50.3"));
                 });
                 make_reply(shared.next_serial(), msg.serial, dest, "a{sv}", w.buf)
             }
-            (PATH_MANAGER, IFACE_MANAGER, "OpenSession") => {
+            (PATH_MANAGER, IFACE_MANAGER, "OpenSession") if !shared.cfg.switcheroo_only => {
                 eprintln!("gdm-shim: OpenSession -> {}", shared.cfg.peer_address);
                 let mut w = Writer::default();
                 w.write_string(&shared.cfg.peer_address);
                 make_reply(shared.next_serial(), msg.serial, dest, "s", w.buf)
             }
-            (PATH_MANAGER, IFACE_MANAGER, "OpenReauthenticationChannel") => {
+            (PATH_MANAGER, IFACE_MANAGER, "OpenReauthenticationChannel") if !shared.cfg.switcheroo_only => {
                 let u = Reader::new(&msg.body).read_string().unwrap_or_default();
                 eprintln!("gdm-shim: OpenReauthenticationChannel user={u} -> {}", shared.cfg.peer_address);
                 let mut w = Writer::default();
@@ -1103,7 +1112,7 @@ fn run_bus_client(shared: Arc<Shared>) -> io::Result<()> {
                 make_reply(shared.next_serial(), msg.serial, dest, "s", w.buf)
             }
             (PATH_MANAGER, IFACE_MANAGER, "RegisterDisplay")
-            | (PATH_MANAGER, IFACE_MANAGER, "RegisterSession") => {
+            | (PATH_MANAGER, IFACE_MANAGER, "RegisterSession") if !shared.cfg.switcheroo_only => {
                 make_reply(shared.next_serial(), msg.serial, dest, "", vec![])
             }
             _ => make_error(
@@ -1127,6 +1136,7 @@ fn parse_args() -> Result<Config, String> {
     let mut ready_file = None;
     let mut gpu_name = None;
     let mut auth_uid = unsafe { geteuid() };
+    let mut switcheroo_only = false;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -1137,12 +1147,13 @@ fn parse_args() -> Result<Config, String> {
             "--rootfs" if i + 1 < args.len() => { rootfs_dir = Some(args[i + 1].clone()); i += 2; }
             "--ready-file" if i + 1 < args.len() => { ready_file = Some(args[i + 1].clone()); i += 2; }
             "--gpu-name" if i + 1 < args.len() => { gpu_name = Some(args[i + 1].clone()); i += 2; }
+            "--switcheroo-only" => { switcheroo_only = true; i += 1; }
             "--auth-uid" if i + 1 < args.len() => {
                 auth_uid = args[i + 1].parse::<u32>().map_err(|_| "invalid --auth-uid".to_string())?;
                 i += 2;
             }
             "-h" | "--help" => {
-                return Err("Usage: gdm-shim --bus-socket PATH [--greetd-socket PATH] [--run-dir DIR] [--rootfs DIR] [--ready-file PATH] [--gpu-name NAME] [--auth-uid N]".into());
+                return Err("Usage: gdm-shim --bus-socket PATH [--greetd-socket PATH] [--run-dir DIR] [--rootfs DIR] [--ready-file PATH] [--gpu-name NAME] [--switcheroo-only] [--auth-uid N]".into());
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -1175,6 +1186,7 @@ fn parse_args() -> Result<Config, String> {
         ready_file,
         gpu_name,
         auth_uid,
+        switcheroo_only,
     })
 }
 
@@ -1187,21 +1199,31 @@ fn main() {
         }
     };
 
-    let _ = fs::remove_file(&cfg.peer_socket);
-    if let Some(rf) = &cfg.ready_file {
-        let _ = fs::remove_file(rf);
-    }
-    let listener = match UnixListener::bind(&cfg.peer_socket) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("gdm-shim: failed to bind {}: {e}", cfg.peer_socket);
-            std::process::exit(1);
+    let switcheroo_only = cfg.switcheroo_only;
+    let listener = if switcheroo_only {
+        None
+    } else {
+        let _ = fs::remove_file(&cfg.peer_socket);
+        if let Some(rf) = &cfg.ready_file {
+            let _ = fs::remove_file(rf);
         }
+        let l = match UnixListener::bind(&cfg.peer_socket) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("gdm-shim: failed to bind {}: {e}", cfg.peer_socket);
+                std::process::exit(1);
+            }
+        };
+        let _ = fs::set_permissions(&cfg.peer_socket, fs::Permissions::from_mode(0o666));
+        eprintln!("gdm-shim: peer D-Bus listening at {} (guest={})", cfg.peer_socket, cfg.peer_address);
+        Some(l)
     };
-    let _ = fs::set_permissions(&cfg.peer_socket, fs::Permissions::from_mode(0o666));
-    eprintln!("gdm-shim: peer D-Bus listening at {} (guest={})", cfg.peer_socket, cfg.peer_address);
 
-    let default_sess = default_session_name(cfg.rootfs_dir.as_deref());
+    let default_sess = if switcheroo_only {
+        String::new()
+    } else {
+        default_session_name(cfg.rootfs_dir.as_deref())
+    };
     let shared = Arc::new(Shared {
         cfg,
         next_serial: AtomicU32::new(1),
@@ -1217,21 +1239,23 @@ fn main() {
         peers: Mutex::new(Vec::new()),
     });
 
-    let peer_shared = Arc::clone(&shared);
-    thread::spawn(move || {
-        for conn in listener.incoming() {
-            match conn {
-                Ok(stream) => {
-                    let s = Arc::clone(&peer_shared);
-                    thread::spawn(move || handle_peer_connection(stream, s));
-                }
-                Err(e) => {
-                    eprintln!("gdm-shim: peer accept error: {e}");
-                    thread::sleep(Duration::from_millis(50));
+    if let Some(listener) = listener {
+        let peer_shared = Arc::clone(&shared);
+        thread::spawn(move || {
+            for conn in listener.incoming() {
+                match conn {
+                    Ok(stream) => {
+                        let s = Arc::clone(&peer_shared);
+                        thread::spawn(move || handle_peer_connection(stream, s));
+                    }
+                    Err(e) => {
+                        eprintln!("gdm-shim: peer accept error: {e}");
+                        thread::sleep(Duration::from_millis(50));
+                    }
                 }
             }
-        }
-    });
+        });
+    }
 
     if let Err(e) = run_bus_client(shared) {
         eprintln!("gdm-shim: bus client exited: {e}");
