@@ -2,6 +2,7 @@
 //! allowing Linux display managers (`greetd`, etc.) and Wayland desktops to run without `systemd`.
 
 mod dbus_wire;
+mod systemd_scope;
 
 use std::fs;
 use std::io;
@@ -194,6 +195,7 @@ struct LoginState {
     next_session_num: AtomicU32,
     shutdown_file: Option<String>,
     sessions: Mutex<Vec<SessionInfo>>,
+    scope_uids: Mutex<Vec<u32>>,
 }
 
 impl LoginState {
@@ -320,6 +322,11 @@ impl LoginState {
             let p = format!("{rd}/user-{uid}");
             let _ = fs::create_dir_all(&p);
             let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
+            let mut started = self.scope_uids.lock().unwrap();
+            if !started.contains(&uid) {
+                started.push(uid);
+                systemd_scope::spawn_user_scope_listener(rd, uid);
+            }
         }
     }
 
@@ -1127,7 +1134,12 @@ fn main() {
         next_session_num: AtomicU32::new(1),
         shutdown_file,
         sessions: Mutex::new(Vec::new()),
+        scope_uids: Mutex::new(Vec::new()),
     });
+
+    if state.default_uid > 0 {
+        state.ensure_runtime_dir(state.default_uid);
+    }
 
     if let Some(listen_path) = listen_socket {
         let _ = fs::remove_file(&listen_path);
@@ -1169,6 +1181,7 @@ mod tests {
             next_session_num: AtomicU32::new(1),
             shutdown_file: None,
             sessions: Mutex::new(Vec::new()),
+            scope_uids: Mutex::new(Vec::new()),
         }
     }
 
