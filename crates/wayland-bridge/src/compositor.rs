@@ -346,6 +346,20 @@ pub type FrameCallback = Arc<dyn Fn(FramePayload) + Send + Sync>;
 pub type WindowCallback = Arc<dyn Fn(ToplevelInfo) + Send + Sync>;
 pub type ClipboardCallback = Arc<dyn Fn(String) + Send + Sync>;
 
+#[derive(Debug)]
+struct ShmPoolData {
+    fd: RawFd,
+    size: AtomicUsize,
+}
+
+impl Drop for ShmPoolData {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            close_fd(self.fd);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ObjectKind {
     Display,
@@ -353,8 +367,8 @@ enum ObjectKind {
     Compositor,
     Subcompositor,
     Shm,
-    ShmPool { fd: RawFd, size: usize },
-    BufferShm { pool_id: u32, offset: usize, width: u32, height: u32, stride: u32, format: u32 },
+    ShmPool(Arc<ShmPoolData>),
+    BufferShm { pool: Arc<ShmPoolData>, offset: usize, width: u32, height: u32, stride: u32, format: u32 },
     BufferDma { fd: RawFd, width: u32, height: u32, stride: u32, format: u32, modifier: u64 },
     Surface { attached_buffer: u32, acquire_fence: RawFd },
     Subsurface { parent: u32 },
@@ -1296,11 +1310,17 @@ fn handle_client(
                             shm_trace_count += 1;
                             wl_trace(&shared, trace_count, &format!("shm.create_pool id={pid} fd={fd} size={size}"));
                         }
-                        objects.insert(pid, ObjectKind::ShmPool { fd, size: size.max(0) as usize });
+                        objects.insert(
+                            pid,
+                            ObjectKind::ShmPool(Arc::new(ShmPoolData {
+                                fd,
+                                size: AtomicUsize::new(size.max(0) as usize),
+                            })),
+                        );
                     }
                 }
                 // wl_shm_pool.create_buffer(id, offset, width, height, stride, format)
-                (ObjectKind::ShmPool { .. }, 0) => {
+                (ObjectKind::ShmPool(pool), 0) => {
                     if let (Some(bid), Some(off), Some(w), Some(h), Some(stride), Some(fmt)) =
                         (r.u32(), r.i32(), r.i32(), r.i32(), r.i32(), r.u32())
                     {
@@ -1311,7 +1331,7 @@ fn handle_client(
                         objects.insert(
                             bid,
                             ObjectKind::BufferShm {
-                                pool_id: obj_id,
+                                pool,
                                 offset: off.max(0) as usize,
                                 width: w.max(0) as u32,
                                 height: h.max(0) as u32,
@@ -1321,8 +1341,8 @@ fn handle_client(
                         );
                     }
                 }
-                (ObjectKind::ShmPool { fd, .. }, 1) => {
-                    close_fd(fd);
+                // wl_shm_pool.destroy(): per Wayland spec, existing wl_buffers retain the backing fd.
+                (ObjectKind::ShmPool(_), 1) => {
                     objects.remove(&obj_id);
                     let mut del = WlEvent::new(WL_DISPLAY_ID, 1); // delete_id
                     del.u32(obj_id);
@@ -1351,11 +1371,9 @@ fn handle_client(
                 }
                 (ObjectKind::Region, 1 | 2) => {}
                 // wl_shm_pool.resize(size) — required by GTK, Mutter, and GNOME Shell
-                (ObjectKind::ShmPool { .. }, 2) => {
+                (ObjectKind::ShmPool(pool), 2) => {
                     if let Some(new_size) = r.i32() {
-                        if let Some(ObjectKind::ShmPool { size, .. }) = objects.get_mut(&obj_id) {
-                            *size = (*size).max(new_size.max(0) as usize);
-                        }
+                        pool.size.fetch_max(new_size.max(0) as usize, Ordering::Relaxed);
                     }
                 }
                 // wl_surface
@@ -1381,15 +1399,11 @@ fn handle_client(
                     // commit()
                     let buf_obj = objects.get(&attached_buffer).cloned();
                     let payload = match buf_obj {
-                        Some(ObjectKind::BufferShm { pool_id, offset, width, height, stride, format }) => {
-                            match objects.get(&pool_id) {
-                                Some(ObjectKind::ShmPool { fd, size }) => {
-                                    read_shm_buffer(*fd, *size, offset, height, stride).map(|pixels| {
-                                        FramePayload::Shm { surface_id: obj_id, width, height, stride, format, pixels }
-                                    })
-                                }
-                                _ => None,
-                            }
+                        Some(ObjectKind::BufferShm { pool, offset, width, height, stride, format }) => {
+                            let size = pool.size.load(Ordering::Relaxed);
+                            read_shm_buffer(pool.fd, size, offset, height, stride).map(|pixels| {
+                                FramePayload::Shm { surface_id: obj_id, width, height, stride, format, pixels }
+                            })
                         }
                         Some(ObjectKind::BufferDma { fd, width, height, stride, format, modifier }) => {
                             Some(FramePayload::DmaBuf {
@@ -1830,11 +1844,10 @@ fn handle_client(
         flush_inputs(&mut stream, &shared, &mut inp, &mut objects, &mut serial, trace_count);
     }
 
-    // Release any remaining open pool/dmabuf/timeline FDs.
+    // Release any remaining open dmabuf/timeline FDs (ShmPoolData closes on Drop).
     for (_, obj) in objects {
         match obj {
-            ObjectKind::ShmPool { fd, .. }
-            | ObjectKind::BufferDma { fd, .. }
+            ObjectKind::BufferDma { fd, .. }
             | ObjectKind::DmabufParams { fd, .. }
             | ObjectKind::SyncobjTimeline { fd } => close_fd(fd),
             _ => {}
@@ -2124,5 +2137,76 @@ mod tests {
         assert!(try_acquire_transfer().is_none(), "must reject past cap");
         guards.pop();
         assert!(try_acquire_transfer().is_some(), "slot must release on drop");
+    }
+
+    #[test]
+    fn shm_pool_destroy_before_commit_keeps_buffer_valid() {
+        let (dir, comp, _rx) = start_test_comp("shm_after_destroy");
+        let (ftx, frx) = mpsc::channel();
+        comp.set_frame_callback(Arc::new(move |frame| {
+            if let FramePayload::Shm { width, height, pixels, .. } = frame {
+                let _ = ftx.send((width, height, pixels));
+            }
+        }));
+
+        let sock = format!("{dir}/wayland-0");
+        let mut c = UnixStream::connect(&sock).unwrap();
+        c.write_all(&wl_msg(1, 1, &2u32.to_le_bytes())).unwrap(); // get_registry(2)
+        c.write_all(&wl_msg(1, 0, &3u32.to_le_bytes())).unwrap(); // sync(3)
+        let _ = read_events(&mut c, 150);
+
+        let mut bind_comp = 1u32.to_le_bytes().to_vec();
+        bind_comp.extend_from_slice(&pack_str("wl_compositor"));
+        bind_comp.extend_from_slice(&5u32.to_le_bytes());
+        bind_comp.extend_from_slice(&4u32.to_le_bytes());
+        c.write_all(&wl_msg(2, 0, &bind_comp)).unwrap();
+
+        let mut bind_shm = 3u32.to_le_bytes().to_vec();
+        bind_shm.extend_from_slice(&pack_str("wl_shm"));
+        bind_shm.extend_from_slice(&1u32.to_le_bytes());
+        bind_shm.extend_from_slice(&5u32.to_le_bytes());
+        c.write_all(&wl_msg(2, 0, &bind_shm)).unwrap();
+
+        c.write_all(&wl_msg(4, 0, &6u32.to_le_bytes())).unwrap(); // create_surface(6)
+
+        // Create a 2x2 ARGB8888 memfd with a recognizable pixel pattern.
+        let fd = unsafe { syscall(SYS_MEMFD_CREATE, b"dl-shm-test\0".as_ptr(), MFD_CLOEXEC) as RawFd };
+        assert!(fd >= 0, "memfd_create failed");
+        let pixels_in: [u8; 16] = [
+            0x44, 0x22, 0xFF, 0xFF, 0x44, 0x22, 0xFF, 0xFF,
+            0x44, 0x22, 0xFF, 0xFF, 0x44, 0x22, 0xFF, 0xFF,
+        ];
+        unsafe {
+            assert_eq!(write(fd, pixels_in.as_ptr() as *const core::ffi::c_void, pixels_in.len()), 16);
+        }
+
+        let mut create_pool = 7u32.to_le_bytes().to_vec();
+        create_pool.extend_from_slice(&16i32.to_le_bytes());
+        send_with_fds(&c, &wl_msg(5, 0, &create_pool), &[fd]).unwrap();
+        close_fd(fd);
+
+        let mut create_buf = Vec::new();
+        for v in [8u32, 0, 2, 2, 8, 0] {
+            create_buf.extend_from_slice(&v.to_le_bytes());
+        }
+        c.write_all(&wl_msg(7, 0, &create_buf)).unwrap(); // create_buffer(8)
+        c.write_all(&wl_msg(7, 1, &[])).unwrap(); // wl_shm_pool.destroy() BEFORE commit
+
+        let mut attach = Vec::new();
+        for v in [8u32, 0, 0] {
+            attach.extend_from_slice(&v.to_le_bytes());
+        }
+        c.write_all(&wl_msg(6, 1, &attach)).unwrap();
+        c.write_all(&wl_msg(6, 6, &[])).unwrap(); // wl_surface.commit()
+        c.flush().unwrap();
+
+        let (w, h, px) = frx.recv_timeout(Duration::from_secs(2)).expect("frame lost after pool.destroy");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(px, pixels_in);
+        let evs = read_events(&mut c, 150);
+        assert!(evs.iter().any(|(oid, op, _, _)| *oid == 8 && *op == 0), "missing wl_buffer.release");
+        drop(c);
+        drop(comp);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
