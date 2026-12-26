@@ -876,6 +876,38 @@ class RootfsManager(private val context: Context) {
         File(File(userDir, "socket.d").apply { mkdirs() }, "10-droidlinux.conf").writeText("[Socket]\nExecStartPost=\nExecStopPre=\n")
         File(File(userDir, "dbus.service.d").apply { mkdirs() }, "20-droidlinux.conf").writeText("[Service]\nType=simple\n")
 
+        val userBusWaitScript = File(runDir, "user-bus-wait.sh")
+        userBusWaitScript.writeText(
+            """
+            #!/bin/bash
+            UID_NUM="${'$'}{1:-$(id -u)}"
+            BUS="/run/user/${'$'}UID_NUM/bus"
+            i=0
+            ok=0
+            ERR=""
+            while [ "${'$'}i" -lt 100 ]; do
+                if [ -S "${'$'}BUS" ]; then
+                    ERR="$(/usr/bin/gdbus call --address="unix:path=${'$'}BUS" \
+                        --dest org.freedesktop.DBus \
+                        --object-path /org/freedesktop/DBus \
+                        --method org.freedesktop.DBus.NameHasOwner \
+                        org.freedesktop.systemd1 2>&1 || true)"
+                    if echo "${'$'}ERR" | grep -q true; then
+                        ok=1
+                        break
+                    fi
+                fi
+                sleep 0.05
+                i=$((i + 1))
+            done
+            if [ -w /run/android-bridge/gdm-debug.log ]; then
+                echo "[user@${'$'}UID_NUM] bus_ready=${'$'}ok iter=${'$'}i sock=$([ -S "${'$'}BUS" ] && echo yes || echo no) reply=${'$'}ERR" >> /run/android-bridge/gdm-debug.log 2>&1 || true
+            fi
+            exit 0
+            """.trimIndent() + "\n",
+        )
+        runCatching { Os.chmod(userBusWaitScript.absolutePath, 0x1ed) } // 0755
+
         val unitDropIns = mapOf(
             "systemd-journald.service.d" to "[Service]\nNice=0\nType=simple\n",
             "dbus.service.d" to "[Service]\nType=simple\n",
@@ -883,8 +915,12 @@ class RootfsManager(private val context: Context) {
             "accounts-daemon.service.d" to "[Service]\nType=dbus\n",
             "user-runtime-dir@.service.d" to "[Service]\nExecStart=\nExecStart=/bin/sh -c 'mkdir -p /run/user/%i && chmod 0755 /run/user && chmod 0700 /run/user/%i && (chown %i /run/user/%i 2>/dev/null || true)'\nExecStop=\n",
             // Clear DelegateSubgroup=init.scope (which exits 219/CGROUP without real kernel cgroup
-            // delegation) and set XDG_RUNTIME_DIR because PAMName= is cleared.
-            "user@.service.d" to "[Service]\nType=simple\nPAMName=\nDelegate=\nDelegateSubgroup=\nEnvironment=XDG_RUNTIME_DIR=/run/user/%i\nStandardOutput=append:/run/android-bridge/gdm-debug.log\nStandardError=append:/run/android-bridge/gdm-debug.log\n",
+            // delegation), export XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS (since PAMName= and
+            // dbus.socket ExecStartPost= are cleared), and wait for /run/user/%i/bus +
+            // org.freedesktop.systemd1 before marking user@%i.service active so pam_systemd exports
+            // DBUS_SESSION_BUS_ADDRESS and gdm-wayland-session reuses systemd's user bus instead of
+            // spawning a private bus without org.freedesktop.systemd1.
+            "user@.service.d" to "[Service]\nType=simple\nPAMName=\nDelegate=\nDelegateSubgroup=\nEnvironment=XDG_RUNTIME_DIR=/run/user/%i\nEnvironment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%i/bus\nExecStartPost=-/bin/bash /run/android-bridge/user-bus-wait.sh %i\nStandardOutput=append:/run/android-bridge/gdm-debug.log\nStandardError=append:/run/android-bridge/gdm-debug.log\n",
         )
         for ((dirName, body) in unitDropIns) {
             val d = File(sysDir, dirName).apply { mkdirs() }
