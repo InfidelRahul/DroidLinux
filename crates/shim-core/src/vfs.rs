@@ -55,6 +55,8 @@ pub enum ResolvedKind {
     ProcHostname,
     /// Virtual `/proc/self/status` or `/proc/<pid>/status` rewriting `Uid:`, `Gid:`, and `NoNewPrivs:`.
     ProcStatus(u32),
+    /// Virtual `/proc/self/cgroup` or `/proc/<pid>/cgroup` resolved from `<run_dir>/cgroup` in `--pid1` mode.
+    ProcCgroup(u32),
     /// Virtual `/proc/sys/*` kernel limits denied by Android SELinux (`cap_last_cap`, etc.).
     ProcSysConst(u8),
     /// Pass-through relative path anchored at non-`AT_FDCWD` `dirfd`.
@@ -500,6 +502,11 @@ impl VfsState {
         if eq_bytes(norm, b"/proc/self/status") || eq_bytes(norm, b"/proc/thread-self/status") {
             return Ok(Some((ResolvedKind::ProcStatus(0), 0)));
         }
+        if self.pid1_mode
+            && (eq_bytes(norm, b"/proc/self/cgroup") || eq_bytes(norm, b"/proc/thread-self/cgroup"))
+        {
+            return Ok(Some((ResolvedKind::ProcCgroup(0), 0)));
+        }
         if let Some(rest) = norm.strip_prefix(b"/proc/") {
             if let Some(pid_s) = rest.strip_suffix(b"/status") {
                 if !pid_s.is_empty() && pid_s.iter().all(|b| b.is_ascii_digit()) {
@@ -515,6 +522,25 @@ impl VfsState {
                             vpid
                         };
                         return Ok(Some((ResolvedKind::ProcStatus(real_pid), 0)));
+                    }
+                }
+            }
+            if self.pid1_mode {
+                if let Some(pid_s) = rest.strip_suffix(b"/cgroup") {
+                    if !pid_s.is_empty() && pid_s.iter().all(|b| b.is_ascii_digit()) {
+                        let mut vpid = 0u32;
+                        for &b in pid_s {
+                            vpid = vpid.saturating_mul(10).saturating_add((b - b'0') as u32);
+                        }
+                        if vpid > 0 {
+                            let real_pid = if vpid == 1 {
+                                let shared = crate::fakeroot_bridge::get_shared_pid1_host_pid();
+                                if shared > 0 { shared } else { self.pid1_host_pid }
+                            } else {
+                                vpid
+                            };
+                            return Ok(Some((ResolvedKind::ProcCgroup(real_pid), 0)));
+                        }
                     }
                 }
             }
