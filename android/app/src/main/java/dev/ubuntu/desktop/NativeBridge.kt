@@ -49,6 +49,8 @@ object NativeBridge {
 
     external fun nativeSetClipboard(text: String)
 
+    external fun nativeTakeGuestClipboard(): String
+
     external fun nativeCommitText(text: String)
 
     external fun nativeResetOverlay(upperDir: String): Boolean

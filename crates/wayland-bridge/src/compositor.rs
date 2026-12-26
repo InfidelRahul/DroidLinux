@@ -206,7 +206,9 @@ extern "C" {
     fn geteuid() -> u32;
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
     fn syscall(nr: usize, ...) -> isize;
+    fn read(fd: i32, buf: *mut core::ffi::c_void, count: usize) -> isize;
     fn write(fd: i32, buf: *const core::ffi::c_void, count: usize) -> isize;
+    fn pipe(fds: *mut i32) -> i32;
 }
 
 #[derive(Clone, Debug)]
@@ -287,6 +289,7 @@ impl Default for DisplayConfig {
 
 pub type FrameCallback = Arc<dyn Fn(FramePayload) + Send + Sync>;
 pub type WindowCallback = Arc<dyn Fn(ToplevelInfo) + Send + Sync>;
+pub type ClipboardCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 #[derive(Clone, Debug)]
 enum ObjectKind {
@@ -317,7 +320,8 @@ enum ObjectKind {
     Output,
     DataDeviceManager,
     DataDevice,
-    DataSource,
+    DataSource { mime_types: Vec<String> },
+    DataOffer { text: String },
     TextInputManager,
     TextInput,
     Callback,
@@ -328,6 +332,7 @@ pub struct CompositorShared {
     pub config_version: u64,
     pub on_frame: Option<FrameCallback>,
     pub on_window: Option<WindowCallback>,
+    pub on_clipboard: Option<ClipboardCallback>,
     pub pending_inputs: VecDeque<InputEvent>,
     pub last_clipboard: String,
     pub toplevels: Vec<ToplevelInfo>,
@@ -343,6 +348,7 @@ impl CompositorShared {
             config_version: 0,
             on_frame: None,
             on_window: None,
+            on_clipboard: None,
             pending_inputs: VecDeque::new(),
             last_clipboard: String::new(),
             toplevels: Vec::new(),
@@ -396,6 +402,10 @@ impl WaylandCompositor {
 
     pub fn set_window_callback(&self, cb: WindowCallback) {
         self.shared.lock().unwrap().on_window = Some(cb);
+    }
+
+    pub fn set_clipboard_callback(&self, cb: ClipboardCallback) {
+        self.shared.lock().unwrap().on_clipboard = Some(cb);
     }
 
     pub fn update_output_mode(&self, width: u32, height: u32, refresh_mhz: u32) {
@@ -606,6 +616,9 @@ struct InputDispatchState {
     last_y: f64,
     active_touch_id: Option<i32>,
     cursor_surface_id: Option<u32>,
+    data_device_id: Option<u32>,
+    next_offer_id: u32,
+    last_offered_clip: String,
     button_trace_count: u32,
     touch_trace_count: u32,
     mods_depressed: u32,
@@ -652,10 +665,37 @@ fn ensure_keyboard_enter(
     }
 }
 
+fn send_clipboard_offer(
+    stream: &mut UnixStream,
+    inp: &mut InputDispatchState,
+    objects: &mut HashMap<u32, ObjectKind>,
+    text: &str,
+) {
+    let Some(dd_id) = inp.data_device_id else {
+        return;
+    };
+    let offer_id = inp.next_offer_id;
+    inp.next_offer_id = if offer_id >= 0xFFFF_FFFE { 0xFF00_0000 } else { offer_id + 1 };
+    objects.insert(offer_id, ObjectKind::DataOffer { text: text.to_string() });
+    let mut ev_new = WlEvent::new(dd_id, 0); // wl_data_device.data_offer
+    ev_new.u32(offer_id);
+    let _ = send_event(stream, ev_new);
+    for mime in ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"] {
+        let mut ev_mime = WlEvent::new(offer_id, 0); // wl_data_offer.offer
+        ev_mime.str(mime);
+        let _ = send_event(stream, ev_mime);
+    }
+    let mut ev_sel = WlEvent::new(dd_id, 5); // wl_data_device.selection
+    ev_sel.u32(offer_id);
+    let _ = send_event(stream, ev_sel);
+    inp.last_offered_clip = text.to_string();
+}
+
 fn flush_inputs(
     stream: &mut UnixStream,
     shared: &Arc<Mutex<CompositorShared>>,
     inp: &mut InputDispatchState,
+    objects: &mut HashMap<u32, ObjectKind>,
     serial: &mut u32,
     trace_count: &mut u32,
 ) {
@@ -931,7 +971,10 @@ fn flush_inputs(
                 }
             }
             InputEvent::ClipboardSet { text } => {
-                shared.lock().unwrap().last_clipboard = text;
+                shared.lock().unwrap().last_clipboard = text.clone();
+                if !text.is_empty() && text != inp.last_offered_clip {
+                    send_clipboard_offer(stream, inp, objects, &text);
+                }
             }
             _ => {}
         }
@@ -998,6 +1041,9 @@ fn handle_client(
         last_y: 0.0,
         active_touch_id: None,
         cursor_surface_id: None,
+        data_device_id: None,
+        next_offer_id: 0xFF00_0000,
+        last_offered_clip: String::new(),
         button_trace_count: 0,
         touch_trace_count: 0,
         mods_depressed: 0,
@@ -1030,7 +1076,7 @@ fn handle_client(
         }
         flush_frame_callbacks(&mut stream, &shared, &mut inp, &mut objects, false);
         if prc == 0 {
-            flush_inputs(&mut stream, &shared, &mut inp, &mut serial, trace_count);
+            flush_inputs(&mut stream, &shared, &mut inp, &mut objects, &mut serial, trace_count);
             continue;
         }
         let (n, fds) = recv_with_fds(&stream, &mut tmp)?;
@@ -1517,13 +1563,132 @@ fn handle_client(
                 // wl_data_device_manager
                 (ObjectKind::DataDeviceManager, 0) => {
                     if let Some(id) = r.u32() {
-                        objects.insert(id, ObjectKind::DataSource);
+                        objects.insert(id, ObjectKind::DataSource { mime_types: Vec::new() });
                     }
                 }
                 (ObjectKind::DataDeviceManager, 1) => {
                     if let Some(id) = r.u32() {
                         objects.insert(id, ObjectKind::DataDevice);
+                        inp.data_device_id = Some(id);
+                        let clip = shared.lock().unwrap().last_clipboard.clone();
+                        if !clip.is_empty() {
+                            send_clipboard_offer(&mut stream, &mut inp, &mut objects, &clip);
+                        }
                     }
+                }
+                // wl_data_source
+                (ObjectKind::DataSource { .. }, 0) => {
+                    // offer(mime_type)
+                    if let Some(mime) = r.str() {
+                        if let Some(ObjectKind::DataSource { mime_types }) = objects.get_mut(&obj_id) {
+                            mime_types.push(mime);
+                        }
+                    }
+                }
+                (ObjectKind::DataSource { .. }, 1) => {
+                    // destroy()
+                    objects.remove(&obj_id);
+                    let mut del = WlEvent::new(WL_DISPLAY_ID, 1);
+                    del.u32(obj_id);
+                    let _ = send_event(&mut stream, del);
+                }
+                // wl_data_device
+                (ObjectKind::DataDevice, 0) => {
+                    // start_drag(source, origin, icon, serial)
+                }
+                (ObjectKind::DataDevice, 1) => {
+                    // set_selection(source_id, serial) -> pull guest clipboard to Android
+                    let src_id = r.u32().unwrap_or(0);
+                    if src_id != 0 {
+                        let chosen = objects.get(&src_id).and_then(|o| match o {
+                            ObjectKind::DataSource { mime_types } => {
+                                ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"]
+                                    .into_iter()
+                                    .find(|m| mime_types.iter().any(|x| x == m))
+                                    .map(String::from)
+                            }
+                            _ => None,
+                        });
+                        if let Some(mime) = chosen {
+                            let mut fds = [0i32; 2];
+                            if unsafe { pipe(fds.as_mut_ptr()) } == 0 {
+                                let (rfd, wfd) = (fds[0], fds[1]);
+                                let mut ev = WlEvent::new(src_id, 1); // wl_data_source.send
+                                ev.str(&mime);
+                                let wire = ev.finish();
+                                let _ = send_with_fds(&stream, &wire, &[wfd]);
+                                let _ = stream.flush();
+                                close_fd(wfd);
+                                let sh = Arc::clone(&shared);
+                                thread::spawn(move || {
+                                    const MAX_CLIP: usize = 1024 * 1024;
+                                    let mut buf = Vec::new();
+                                    let mut chunk = [0u8; 4096];
+                                    while buf.len() < MAX_CLIP {
+                                        let n = unsafe {
+                                            read(rfd, chunk.as_mut_ptr() as *mut core::ffi::c_void, chunk.len())
+                                        };
+                                        if n <= 0 {
+                                            break;
+                                        }
+                                        let take = (n as usize).min(MAX_CLIP - buf.len());
+                                        buf.extend_from_slice(&chunk[..take]);
+                                    }
+                                    close_fd(rfd);
+                                    if let Ok(text) = String::from_utf8(buf) {
+                                        if !text.is_empty() {
+                                            let cb = {
+                                                let mut st = sh.lock().unwrap();
+                                                st.last_clipboard = text.clone();
+                                                st.on_clipboard.clone()
+                                            };
+                                            if let Some(cb) = cb {
+                                                cb(text);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                (ObjectKind::DataDevice, 2) => {
+                    // release()
+                    if inp.data_device_id == Some(obj_id) {
+                        inp.data_device_id = None;
+                    }
+                    objects.remove(&obj_id);
+                    let mut del = WlEvent::new(WL_DISPLAY_ID, 1);
+                    del.u32(obj_id);
+                    let _ = send_event(&mut stream, del);
+                }
+                // wl_data_offer
+                (ObjectKind::DataOffer { text }, 1) => {
+                    // receive(mime_type, fd) -> send Android clipboard to guest
+                    let _mime = r.str();
+                    if let Some(fd) = fd_queue.pop_front() {
+                        let bytes = text.into_bytes();
+                        thread::spawn(move || {
+                            let mut off = 0usize;
+                            while off < bytes.len() {
+                                let n = unsafe {
+                                    write(fd, bytes[off..].as_ptr() as *const core::ffi::c_void, bytes.len() - off)
+                                };
+                                if n <= 0 {
+                                    break;
+                                }
+                                off += n as usize;
+                            }
+                            close_fd(fd);
+                        });
+                    }
+                }
+                (ObjectKind::DataOffer { .. }, 2) => {
+                    // destroy()
+                    objects.remove(&obj_id);
+                }
+                (ObjectKind::DataOffer { .. }, 0 | 3 | 4) => {
+                    // accept, finish, set_actions
                 }
                 // zwp_text_input_manager_v3
                 (ObjectKind::TextInputManager, 1) => {
@@ -1537,7 +1702,7 @@ fn handle_client(
             }
         }
 
-        flush_inputs(&mut stream, &shared, &mut inp, &mut serial, trace_count);
+        flush_inputs(&mut stream, &shared, &mut inp, &mut objects, &mut serial, trace_count);
     }
 
     // Release any remaining open pool/dmabuf/timeline FDs.

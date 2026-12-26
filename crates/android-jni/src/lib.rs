@@ -284,6 +284,7 @@ struct HostState {
     compositor: Option<Arc<WaylandCompositor>>,
     target: Arc<Mutex<Option<SurfaceTarget>>>,
     last_frame: Arc<Mutex<Option<LastShmFrame>>>,
+    guest_clipboard: Arc<Mutex<Option<String>>>,
     log_path: String,
 }
 
@@ -372,6 +373,13 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStartHost(
     let had_surface = initial_target.is_some();
     let target = Arc::new(Mutex::new(initial_target));
     let last_frame = Arc::new(Mutex::new(None));
+    let guest_clipboard = Arc::new(Mutex::new(None));
+    let cb_clip = Arc::clone(&guest_clipboard);
+    comp.set_clipboard_callback(Arc::new(move |text| {
+        if let Ok(mut slot) = cb_clip.lock() {
+            *slot = Some(text);
+        }
+    }));
     let cb_target = Arc::clone(&target);
     let cb_last_frame = Arc::clone(&last_frame);
     let log_path = format!("{run_dir}/wayland.log");
@@ -410,7 +418,13 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStartHost(
         let _ = run_vaapi_bridge(&v_dir);
     });
 
-    *host_guard = Some(HostState { compositor: Some(comp), target, last_frame, log_path });
+    *host_guard = Some(HostState {
+        compositor: Some(comp),
+        target,
+        last_frame,
+        guest_clipboard,
+        log_path,
+    });
     drop(host_guard);
     1
 }
@@ -601,6 +615,20 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeSetClipboard
     text_j: JString,
 ) {
     push_input(InputEvent::ClipboardSet { text: jstring_to_string(env, text_j) });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeTakeGuestClipboard(
+    env: JNIEnv,
+    _cls: JObject,
+) -> JString {
+    let text = HOST.lock().ok().and_then(|guard| {
+        guard.as_ref().and_then(|st| st.guest_clipboard.lock().ok().and_then(|mut c| c.take()))
+    });
+    match text {
+        Some(s) => string_to_jstring(env, &s),
+        None => string_to_jstring(env, ""),
+    }
 }
 
 #[no_mangle]
