@@ -361,9 +361,7 @@ class RootfsManager(private val context: Context) {
         )
 
         // Global runtime drop-in clears sandboxing directives unsupported on unrooted Android.
-        val serviceDropIn = File(sysDir, "service.d").apply { mkdirs() }
-        File(serviceDropIn, "10-droidlinux.conf").writeText(
-            """
+        val noSandboxConf = """
             [Service]
             ProtectSystem=no
             ProtectHome=no
@@ -395,8 +393,17 @@ class RootfsManager(private val context: Context) {
             DevicePolicy=auto
             RemoveIPC=no
             NoNewPrivileges=no
-            """.trimIndent() + "\n",
-        )
+            """.trimIndent() + "\n"
+        val serviceDropIn = File(sysDir, "service.d").apply { mkdirs() }
+        File(serviceDropIn, "10-droidlinux.conf").writeText(noSandboxConf)
+
+        // Mirror no-sandbox and Type=simple dbus drop-ins into /run/systemd/user/, and clear
+        // `systemctl --user set-environment` socket hooks that deadlock sockets.target -> dbus.service
+        // (which hung ptyxis-agent and PipeWire). Applies OS-agnostically to all user sockets.
+        val userDir = File(sdRoot, "user").apply { mkdirs() }
+        File(File(userDir, "service.d").apply { mkdirs() }, "10-droidlinux.conf").writeText(noSandboxConf)
+        File(File(userDir, "socket.d").apply { mkdirs() }, "10-droidlinux.conf").writeText("[Socket]\nExecStartPost=\nExecStopPre=\n")
+        File(File(userDir, "dbus.service.d").apply { mkdirs() }, "20-droidlinux.conf").writeText("[Service]\nType=simple\n")
 
         val unitDropIns = mapOf(
             "systemd-journald.service.d" to "[Service]\nNice=0\nType=simple\n",
