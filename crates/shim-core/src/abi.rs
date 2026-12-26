@@ -283,6 +283,7 @@ pub const SIGINFO_OFF_SI_CODE: usize = 8;
 pub const SIGINFO_OFF_CALL_ADDR: usize = 16;
 pub const SIGINFO_OFF_SYSCALL: usize = 24;
 pub const SIGINFO_OFF_ARCH: usize = 28;
+pub const UCONTEXT_OFF_SIGMASK: usize = 40;
 pub const UCONTEXT_OFF_REGS: usize = 184;
 pub const UCONTEXT_OFF_SP: usize = 432;
 pub const UCONTEXT_OFF_PC: usize = 440;

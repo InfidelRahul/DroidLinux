@@ -2439,17 +2439,38 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             }
         }
         SYS_RT_SIGPROCMASK => {
-            // Clear SIGSYS (bit 30) from guest SIG_BLOCK (0) / SIG_SETMASK (2) masks so
-            // glibc/bionic signal masking (e.g. fork/posix_spawn) never turns SIGSYS fatal.
+            // Must update uctx->uc_sigmask (offset 40 on aarch64) instead of only calling the
+            // kernel syscall, because rt_sigreturn overwrites current->blocked from uc_sigmask.
+            // Also keep SIGKILL, SIGSTOP, and SIGSYS unblocked so shim-core never turns fatal.
             const SIG_BLOCK: usize = 0;
+            const SIG_UNBLOCK: usize = 1;
             const SIG_SETMASK: usize = 2;
-            const SIGSYS_MASK: u64 = 1u64 << (SIGSYS - 1);
-            if a[1] != 0 && (a[0] == SIG_BLOCK || a[0] == SIG_SETMASK) && a[3] == 8 {
-                let mut set = core::ptr::read_unaligned(a[1] as *const u64);
-                set &= !SIGSYS_MASK;
-                sc4(SYS_RT_SIGPROCMASK, a[0], &set as *const u64 as usize, a[2], a[3])
+            const UNBLOCKABLE_MASK: u64 =
+                (1u64 << (9 - 1)) | (1u64 << (19 - 1)) | (1u64 << (SIGSYS - 1));
+            if a[3] != 8 {
+                -EINVAL
             } else {
-                sc4(SYS_RT_SIGPROCMASK, a[0], a[1], a[2], a[3])
+                let sigmask_ptr = uctx.add(UCONTEXT_OFF_SIGMASK) as *mut u64;
+                let cur = core::ptr::read_unaligned(sigmask_ptr);
+                let next = if a[1] != 0 {
+                    let req = core::ptr::read_unaligned(a[1] as *const u64);
+                    let raw_next = match a[0] {
+                        SIG_BLOCK => cur | req,
+                        SIG_UNBLOCK => cur & !req,
+                        SIG_SETMASK => req,
+                        _ => return (-EINVAL, false),
+                    };
+                    Some(raw_next & !UNBLOCKABLE_MASK)
+                } else {
+                    None
+                };
+                if a[2] != 0 {
+                    core::ptr::write_unaligned(a[2] as *mut u64, cur);
+                }
+                if let Some(m) = next {
+                    core::ptr::write_unaligned(sigmask_ptr, m);
+                }
+                0
             }
         }
 

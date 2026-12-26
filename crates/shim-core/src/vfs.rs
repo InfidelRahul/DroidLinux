@@ -360,11 +360,12 @@ impl VfsState {
         out: &mut [u8; PATH_MAX_LEN],
     ) -> Result<Option<(ResolvedKind, usize)>, isize> {
         // Direct device nodes required for POSIX & Adreno/Mali graphics
-        const DIRECT_DEVS: [&[u8]; 7] = [
+        const DIRECT_DEVS: [&[u8]; 8] = [
             b"/dev/null",
             b"/dev/zero",
             b"/dev/urandom",
             b"/dev/random",
+            b"/dev/tty",
             b"/dev/ptmx",
             b"/dev/kgsl-3d0",
             b"/dev/mali0",
