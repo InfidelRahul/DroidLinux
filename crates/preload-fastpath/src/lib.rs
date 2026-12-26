@@ -40,19 +40,29 @@ fn env_bytes(key: &[u8]) -> Option<&'static [u8]> {
     }
 }
 
-/// Normalize a guest path, clamping `..` at `/` and mapping pass-through prefixes.
-fn translate_path(raw: *const c_char, out: &mut [u8; PATH_MAX]) -> Option<*const c_char> {
-    if raw.is_null() {
-        return None;
-    }
-    let rootfs = env_bytes(b"DROIDLINUX_ROOTFS\0")?;
-    let bytes = unsafe { CStr::from_ptr(raw).to_bytes() };
+fn has_path_prefix(bytes: &[u8], prefix: &[u8]) -> bool {
+    let trimmed = if prefix.len() > 1 && prefix.ends_with(b"/") {
+        &prefix[..prefix.len() - 1]
+    } else {
+        prefix
+    };
+    bytes == trimmed || (bytes.starts_with(trimmed) && bytes.get(trimmed.len()) == Some(&b'/'))
+}
+
+fn translate_path_with_env(
+    bytes: &[u8],
+    rootfs: &[u8],
+    run_dir: Option<&[u8]>,
+    uid_bytes: &[u8],
+    out: &mut [u8; PATH_MAX],
+) -> Option<usize> {
     if bytes.is_empty() || bytes[0] != b'/' {
         return None;
     }
 
-    // Already translated host path? Leave untouched.
-    if bytes.starts_with(rootfs) {
+    // Already translated host path? Check strict component boundary so
+    // `/data/rootfs2/foo` is NOT mistaken for `/data/rootfs/foo`.
+    if has_path_prefix(bytes, rootfs) {
         return None;
     }
 
@@ -70,30 +80,41 @@ fn translate_path(raw: *const c_char, out: &mut [u8; PATH_MAX]) -> Option<*const
         b"/sys",
     ];
     for p in PASS {
-        if bytes == *p || (bytes.starts_with(p) && bytes.get(p.len()) == Some(&b'/')) {
+        if has_path_prefix(bytes, p) {
             return None;
         }
     }
 
-    // Virtual /dev/shm, /run/android-bridge, /run/user/1000 when DROIDLINUX_RUN_DIR is set.
-    let (base, suffix) = if let Some(run_dir) = env_bytes(b"DROIDLINUX_RUN_DIR\0") {
-        if bytes == b"/dev/shm" || bytes.starts_with(b"/dev/shm/") {
+    // Virtual /dev/shm, /run/android-bridge, /run/user/<uid> when DROIDLINUX_RUN_DIR is set.
+    let (base, suffix) = if let Some(run_dir) = run_dir {
+        if has_path_prefix(bytes, b"/dev/shm") {
             let mut b = [0u8; PATH_MAX];
             let s = &bytes[b"/dev/shm".len()..];
             let n = join3(&mut b, run_dir, b"/shm", s)?;
             out[..n].copy_from_slice(&b[..n]);
             out[n] = 0;
-            return Some(out.as_ptr() as *const c_char);
-        } else if bytes == b"/run/android-bridge" || bytes.starts_with(b"/run/android-bridge/") {
+            return Some(n);
+        } else if has_path_prefix(bytes, b"/run/android-bridge") {
             let s = &bytes[b"/run/android-bridge".len()..];
             let n = join3(out, run_dir, b"", s)?;
             out[n] = 0;
-            return Some(out.as_ptr() as *const c_char);
-        } else if bytes == b"/run/user/1000" || bytes.starts_with(b"/run/user/1000/") {
-            let s = &bytes[b"/run/user/1000".len()..];
-            let n = join3(out, run_dir, b"/user-1000", s)?;
-            out[n] = 0;
-            return Some(out.as_ptr() as *const c_char);
+            return Some(n);
+        } else if bytes.starts_with(b"/run/user/") {
+            let after_user = &bytes[b"/run/user/".len()..];
+            if has_path_prefix(after_user, uid_bytes) {
+                let s = &after_user[uid_bytes.len()..];
+                let mut prefix = [0u8; 32];
+                let plen = b"/user-".len();
+                if plen + uid_bytes.len() > prefix.len() {
+                    return None;
+                }
+                prefix[..plen].copy_from_slice(b"/user-");
+                prefix[plen..plen + uid_bytes.len()].copy_from_slice(uid_bytes);
+                let n = join3(out, run_dir, &prefix[..plen + uid_bytes.len()], s)?;
+                out[n] = 0;
+                return Some(n);
+            }
+            (rootfs, bytes)
         } else {
             (rootfs, bytes)
         }
@@ -128,6 +149,19 @@ fn translate_path(raw: *const c_char, out: &mut [u8; PATH_MAX]) -> Option<*const
 
     let n = join3(out, base, b"", &norm[..nlen])?;
     out[n] = 0;
+    Some(n)
+}
+
+/// Normalize a guest path, clamping `..` at `/` and mapping pass-through prefixes.
+fn translate_path(raw: *const c_char, out: &mut [u8; PATH_MAX]) -> Option<*const c_char> {
+    if raw.is_null() {
+        return None;
+    }
+    let rootfs = env_bytes(b"DROIDLINUX_ROOTFS\0")?;
+    let run_dir = env_bytes(b"DROIDLINUX_RUN_DIR\0");
+    let uid_bytes = env_bytes(b"DROIDLINUX_UID\0").unwrap_or(b"1000");
+    let bytes = unsafe { CStr::from_ptr(raw).to_bytes() };
+    let _ = translate_path_with_env(bytes, rootfs, run_dir, uid_bytes, out)?;
     Some(out.as_ptr() as *const c_char)
 }
 
@@ -225,4 +259,32 @@ pub unsafe extern "C" fn readlink(pathname: *const c_char, out_buf: *mut c_char,
     let mut buf = [0u8; PATH_MAX];
     let target = translate_path(pathname, &mut buf).unwrap_or(pathname);
     real(target, out_buf, bufsiz)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_rootfs_component_boundary_and_dynamic_uid() {
+        let mut out = [0u8; PATH_MAX];
+        // Exact rootfs or child path stays untranslated.
+        assert!(translate_path_with_env(b"/data/rootfs", b"/data/rootfs", None, b"1000", &mut out).is_none());
+        assert!(translate_path_with_env(b"/data/rootfs/etc/passwd", b"/data/rootfs/", None, b"1000", &mut out).is_none());
+
+        // Sibling prefix collision MUST be translated into rootfs, not skipped!
+        let n = translate_path_with_env(b"/data/rootfs2/etc/passwd", b"/data/rootfs", None, b"1000", &mut out).unwrap();
+        assert_eq!(&out[..n], b"/data/rootfs/data/rootfs2/etc/passwd");
+
+        // Dynamic UID runtime dir mapping.
+        let n2 = translate_path_with_env(b"/run/user/1001/bus", b"/data/rootfs", Some(b"/data/run"), b"1001", &mut out).unwrap();
+        assert_eq!(&out[..n2], b"/data/run/user-1001/bus");
+
+        // Non-matching user path translates inside guest rootfs.
+        let n3 = translate_path_with_env(b"/run/user/1002/bus", b"/data/rootfs", Some(b"/data/run"), b"1001", &mut out).unwrap();
+        assert_eq!(&out[..n3], b"/data/rootfs/run/user/1002/bus");
+
+        // Pass-through kernel pseudo-filesystems stay untouched.
+        assert!(translate_path_with_env(b"/proc/self/maps", b"/data/rootfs", None, b"1000", &mut out).is_none());
+    }
 }
