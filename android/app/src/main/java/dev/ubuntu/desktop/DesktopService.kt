@@ -217,7 +217,10 @@ class DesktopService : Service() {
             // (e.g. gnome-shell-disable-extensions or old sockets) do not persist across sessions
             // for any guest user (greeter or logged-in account).
             rootfs.runDir.listFiles { f -> f.isDirectory && f.name.startsWith("user-") }
-                ?.forEach { it.listFiles()?.forEach { child -> child.deleteRecursively() } }
+                ?.forEach { udir ->
+                    runCatching { Os.chmod(File(udir, "systemd/inaccessible/dir").absolutePath, 0x1c0) }
+                    udir.listFiles()?.forEach { child -> child.deleteRecursively() }
+                }
             File(rootfs.runDir, "cgroup").deleteRecursively()
             File(rootfs.runDir, "guest-run").let { gr ->
                 if (gr.exists()) {
@@ -233,9 +236,20 @@ class DesktopService : Service() {
                 boot.runAsRoot && !seamless -> "os-managed"
                 else -> "user=${boot.user}:${boot.uid}"
             }
+            val osManaged = (boot.runAsRoot || useSystemdPid1) && !seamless
+            val autoLogin = if (osManaged) rootfs.resolveAutoLoginConfig() else null
             appendLog("[service] Booting ${boot.name} (${width}x${height} @ ${refreshHz}Hz, $bootMode, disk=rw, seamless=$seamless)")
+            val systemBusSock = File(rootfs.runDir, "system_bus_socket").apply { delete() }
+            val systemdBusSock = File(rootfs.runDir, "guest-run/dbus/system_bus_socket")
+            val systemdBootstrapLog = File(rootfs.runDir, "systemd-bootstrap.log").apply { delete() }
             if (useSystemdPid1) {
-                rootfs.prepareSystemdRuntimeOverrides()
+                val targetUser = rootfs.resolveDefaultSessionUser()
+                rootfs.prepareSystemdRuntimeOverrides(
+                    defaultUser = targetUser.first,
+                    defaultUid = targetUser.second,
+                    defaultGid = targetUser.third,
+                    autoLogin = autoLogin,
+                )
             }
             rootfs.applyMinimalGuestPrep(if (boot.runAsRoot && !seamless) 0 else boot.uid, if (boot.runAsRoot && !seamless) "" else boot.home)
             syncAndroidDns(null)
@@ -244,7 +258,6 @@ class DesktopService : Service() {
             val nativeDir = File(applicationInfo.nativeLibraryDir)
             val runDir = rootfs.runDir.absolutePath
             val powerMarker = File(rootfs.runDir, "power_action").apply { delete() }
-            val systemBusSock = File(rootfs.runDir, "system_bus_socket").apply { delete() }
             val gdmReadyMarker = File(rootfs.runDir, "gdm-session-ready").apply { delete() }
             File(rootfs.runDir, "gdm-dbus.sock").delete()
             val waylandTrace = File(rootfs.runDir, "wayland.log").apply { delete() }
@@ -278,16 +291,17 @@ class DesktopService : Service() {
                 boot.initCmd
             }
 
-            val osManaged = (boot.runAsRoot || useSystemdPid1) && !seamless
             val launchUid = if (osManaged) 0 else boot.uid
             val launchGid = if (osManaged) 0 else boot.gid
             val launchUser = if (osManaged) "root" else boot.user
 
-            val autoLogin = if (osManaged && !useSystemdPid1) rootfs.resolveAutoLoginConfig() else null
             val greetdRuntimeConf = File(rootfs.runDir, "greetd-runtime.toml").apply { delete() }
             val bootAutoLoginScript = File(rootfs.runDir, "boot-autologin.sh").apply { delete() }
             val effectiveGuestCmd = if (useSystemdPid1) {
                 appendLog("[service] Experimental systemd PID 1 mode (container=droidlinux, multi-user.target)")
+                if (autoLogin != null && autoLogin.pamService == "gdm-autologin") {
+                    appendLog("[service] OS auto-login enabled for ${autoLogin.user} (from GDM custom.conf)")
+                }
                 listOf(
                     "/usr/lib/systemd/systemd",
                     "--system",
@@ -417,26 +431,29 @@ class DesktopService : Service() {
                 appendLog("[service] ERROR: missing liblinuxshim.so (${shimBin.exists()}) or rootfs (${rootfs.isRootfsReady()})")
             }
 
-            // 4. Attach logind-shim (and opt-in gdm-shim if guest has GNOME Shell)
-            //    only if the guest OS brings up a system D-Bus socket.
+            // 4. Attach logind-shim (Hybrid mode only; systemd mode runs real systemd-logind)
+            //    and opt-in gdm-shim when the guest has GNOME Shell.
             val logindBin = File(nativeDir, "liblogindshim.so")
             val gdmBin = File(nativeDir, "libgdmshim.so")
-            val guestHasGnome = osManaged && !useSystemdPid1 &&
+            val guestHasGnome = osManaged &&
                 (rootfs.guestPathExists("/usr/bin/gnome-shell") || rootfs.guestPathExists("/usr/sbin/gdm3"))
-            if (!useSystemdPid1 && (logindBin.exists() || (guestHasGnome && gdmBin.exists()))) {
+            val watchBusSock = if (useSystemdPid1) systemdBusSock else systemBusSock
+            val needLogind = !useSystemdPid1 && logindBin.exists()
+            val needGdm = guestHasGnome && gdmBin.exists()
+            if (needLogind || needGdm) {
                 Thread({
                     var attempts = 0
                     while (running && attempts < 200) {
-                        if (systemBusSock.exists()) {
+                        if (watchBusSock.exists()) {
                             runCatching { Thread.sleep(100) }
                             if (!running) return@Thread
-                            if (logindBin.exists()) {
+                            if (needLogind) {
                                 appendLog("[service] Attaching logind-shim (auth_uid=$launchUid, mode=${if (osManaged) "dynamic" else "static"})")
                                 spawn(
                                     "logind-shim",
                                     buildList {
                                         add(logindBin.absolutePath)
-                                        add("--bus-socket"); add(systemBusSock.absolutePath)
+                                        add("--bus-socket"); add(watchBusSock.absolutePath)
                                         add("--uid"); add(launchUid.toString())
                                         add("--auth-uid"); add(launchUid.toString())
                                         add("--user"); add(launchUser)
@@ -448,13 +465,16 @@ class DesktopService : Service() {
                                     launchGid,
                                 )
                             }
-                            if (guestHasGnome && gdmBin.exists()) {
+                            if (needGdm) {
                                 appendLog("[service] Attaching opt-in gdm-shim (guest has gnome-shell)")
                                 spawn(
                                     "gdm-shim",
                                     buildList {
                                         add(gdmBin.absolutePath)
-                                        add("--bus-socket"); add(systemBusSock.absolutePath)
+                                        add("--bus-socket"); add(watchBusSock.absolutePath)
+                                        if (useSystemdPid1) {
+                                            add("--greetd-socket"); add("$runDir/guest-run/greetd.sock")
+                                        }
                                         add("--run-dir"); add(runDir)
                                         add("--rootfs"); add(rootfs.rootfsDir.absolutePath)
                                         add("--auth-uid"); add(launchUid.toString())
@@ -470,9 +490,9 @@ class DesktopService : Service() {
                         runCatching { Thread.sleep(100) }
                     }
                     if (running) {
-                        appendLog("[service] No system_bus_socket detected; skipping logind-shim")
+                        appendLog("[service] No system_bus_socket detected; skipping bus shims")
                     }
-                }, "logind-watcher").start()
+                }, "bus-shim-watcher").start()
             }
 
             val nm = getSystemService(NotificationManager::class.java)
@@ -485,6 +505,7 @@ class DesktopService : Service() {
             var loggedFrame = false
             var waylandLinesSeen = 0
             var sandboxLinesSeen = 0
+            var systemdLinesSeen = 0
             fun flushTraces() {
                 if (waylandTrace.exists()) {
                     val wlLines = runCatching { waylandTrace.readLines() }.getOrDefault(emptyList())
@@ -498,6 +519,13 @@ class DesktopService : Service() {
                     if (sbLines.size > sandboxLinesSeen) {
                         sbLines.drop(sandboxLinesSeen).forEach { appendLog("[linuxshim] sandbox $it") }
                         sandboxLinesSeen = sbLines.size
+                    }
+                }
+                if (systemdBootstrapLog.exists()) {
+                    val sdLines = runCatching { systemdBootstrapLog.readLines() }.getOrDefault(emptyList())
+                    if (sdLines.size > systemdLinesSeen) {
+                        sdLines.drop(systemdLinesSeen).forEach { appendLog("[linuxshim] $it") }
+                        systemdLinesSeen = sdLines.size
                     }
                 }
             }

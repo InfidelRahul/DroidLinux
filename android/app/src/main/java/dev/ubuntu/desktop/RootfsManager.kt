@@ -163,6 +163,12 @@ class RootfsManager(private val context: Context) {
         )
     }
 
+    /** Returns `(username, uid, gid)` of the primary non-system guest account, or `root:0:0`. */
+    fun resolveDefaultSessionUser(): Triple<String, Int, Int> {
+        val u = detectDefaultUser()
+        return Triple(u.user, u.uid, u.gid)
+    }
+
     private data class DetectedUser(
         val user: String,
         val uid: Int,
@@ -267,6 +273,23 @@ class RootfsManager(private val context: Context) {
             ?: "/bin/bash -l"
 
         // Read existing greetd [default_session] so Log Out returns to the OS greeter.
+        val (greeterCmd, greeterUser) = readGreetdDefaultSession()
+        val pamService = when {
+            guestPathExists("/etc/pam.d/gdm-autologin") -> "gdm-autologin"
+            guestPathExists("/etc/pam.d/greetd") -> "greetd"
+            else -> return null
+        }
+        return AutoLoginConfig(
+            user = user,
+            sessionCmd = sessionCmd,
+            greeterCmd = greeterCmd,
+            greeterUser = greeterUser,
+            pamService = pamService,
+        )
+    }
+
+    /** Reads `[default_session]` command and user from `/etc/greetd/config.toml`. */
+    fun readGreetdDefaultSession(): Pair<String, String> {
         var greeterCmd = "/bin/bash -l"
         var greeterUser = "_greetd"
         overlayFile("/etc/greetd/config.toml")?.let { cfg ->
@@ -291,31 +314,41 @@ class RootfsManager(private val context: Context) {
                 }
             }
         }
-        val pamService = when {
-            guestPathExists("/etc/pam.d/gdm-autologin") -> "gdm-autologin"
-            guestPathExists("/etc/pam.d/greetd") -> "greetd"
-            else -> return null
-        }
-        return AutoLoginConfig(
-            user = user,
-            sessionCmd = sessionCmd,
-            greeterCmd = greeterCmd,
-            greeterUser = greeterUser,
-            pamService = pamService,
-        )
+        return greeterCmd to greeterUser
     }
+
+    /** Reads the first non-comment session command from `/etc/greetd/environments`. */
+    fun readGreetdDefaultEnvironment(): String =
+        overlayFile("/etc/greetd/environments")?.let { file ->
+            runCatching {
+                file.useLines { lines ->
+                    lines.map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                }
+            }.getOrNull()
+        } ?: "/bin/bash -l"
 
     fun hasSystemdInit(): Boolean =
         guestPathExists("/usr/lib/systemd/systemd") || guestPathExists("/lib/systemd/systemd")
 
     /**
      * Prepare runtime-only `systemd` container overrides inside `files/run/guest-run/systemd/`
-     * (never modifying the deployed rootfs tarball): volatile bounded journald and `/dev/null`
-     * masks for hardware-only or Android-managed units.
+     * and bootstrap helpers inside `files/run/` (never modifying the deployed rootfs tarball):
+     *  - volatile bounded journald (`Storage=volatile`, `RuntimeMaxUse=16M`)
+     *  - global `service.d/10-droidlinux.conf` disabling Android-impossible mount/seccomp sandboxing
+     *  - per-service compatibility drop-ins (`dbus`, `journald`, `polkit`, `accounts-daemon`, `user@`)
+     *  - `/dev/null` masks for hardware-only or Android-managed units
+     *  - `dl-bootstrap.service` bringing up `systemd-logind` (if masked in image),
+     *    `accounts-daemon`, `systemd --user`, and the OS display manager (`greetd` / session)
      */
-    fun prepareSystemdRuntimeOverrides() {
+    fun prepareSystemdRuntimeOverrides(
+        defaultUser: String = "root",
+        defaultUid: Int = 0,
+        defaultGid: Int = 0,
+        autoLogin: AutoLoginConfig? = null,
+    ) {
         val sdRoot = File(runDir, "guest-run/systemd")
         val sysDir = File(sdRoot, "system").apply { mkdirs() }
+        val wantsDir = File(sysDir, "multi-user.target.wants").apply { mkdirs() }
         val jConfDir = File(sdRoot, "journald.conf.d").apply { mkdirs() }
         File(jConfDir, "droidlinux.conf").writeText(
             """
@@ -326,6 +359,58 @@ class RootfsManager(private val context: Context) {
             ForwardToConsole=no
             """.trimIndent() + "\n",
         )
+
+        // Global runtime drop-in clears sandboxing directives unsupported on unrooted Android.
+        val serviceDropIn = File(sysDir, "service.d").apply { mkdirs() }
+        File(serviceDropIn, "10-droidlinux.conf").writeText(
+            """
+            [Service]
+            ProtectSystem=no
+            ProtectHome=no
+            PrivateTmp=no
+            PrivateDevices=no
+            PrivateNetwork=no
+            PrivateUsers=no
+            ProtectKernelTunables=no
+            ProtectKernelModules=no
+            ProtectKernelLogs=no
+            ProtectControlGroups=no
+            ProtectClock=no
+            ProtectHostname=no
+            ProtectProc=default
+            ProcSubset=all
+            MemoryDenyWriteExecute=no
+            RestrictAddressFamilies=
+            RestrictNamespaces=no
+            RestrictRealtime=no
+            RestrictSUIDSGID=no
+            LockPersonality=no
+            SystemCallFilter=
+            IPAddressDeny=
+            IPAddressAllow=
+            DeviceAllow=
+            AmbientCapabilities=
+            CapabilityBoundingSet=
+            SecureBits=
+            DevicePolicy=auto
+            RemoveIPC=no
+            NoNewPrivileges=no
+            """.trimIndent() + "\n",
+        )
+
+        val unitDropIns = mapOf(
+            "systemd-journald.service.d" to "[Service]\nNice=0\nType=simple\n",
+            "dbus.service.d" to "[Service]\nType=simple\n",
+            "polkit.service.d" to "[Service]\nType=dbus\n",
+            "accounts-daemon.service.d" to "[Service]\nType=dbus\n",
+            "user-runtime-dir@.service.d" to "[Service]\nExecStart=\nExecStart=/bin/mkdir -p /run/user/%i\nExecStop=\n",
+            "user@.service.d" to "[Service]\nType=simple\nPAMName=\nDelegate=\n",
+        )
+        for ((dirName, body) in unitDropIns) {
+            val d = File(sysDir, dirName).apply { mkdirs() }
+            File(d, "20-droidlinux.conf").writeText(body)
+        }
+
         val maskedUnits = listOf(
             "kdump-tools.service", "plymouth-read-write.service", "systemd-sysusers.service",
             "netplan-configure.service", "systemd-tmpfiles-setup.service", "dracut-shutdown.service",
@@ -348,13 +433,13 @@ class RootfsManager(private val context: Context) {
             "systemd-binfmt.service", "systemd-pstore.service", "systemd-random-seed.service",
             "systemd-journal-flush.service", "systemd-hwdb-update.service", "systemd-firstboot.service",
             "systemd-hostnamed.service", "systemd-timedated.service", "systemd-localed.service",
-            "systemd-user-sessions.service", "systemd-journald.service",
+            "systemd-user-sessions.service",
             "openvpn.service", "cron.service", "anacron.service", "gdm.service", "gdm3.service",
             "getty@.service", "serial-getty@.service", "console-getty.service",
             "plymouth-start.service", "plymouth-quit.service", "plymouth-quit-wait.service",
             "apport.service", "rsyslog.service", "ufw.service",
             "modprobe@.service", "kmod-static-nodes.service", "ldconfig.service",
-            "polkit.service", "colord.service", "switcheroo-control.service", "power-profiles-daemon.service",
+            "colord.service", "switcheroo-control.service", "power-profiles-daemon.service",
             "udisks2.service", "upower.service", "thermald.service", "bluetooth.service",
         )
         for (unit in maskedUnits) {
@@ -363,6 +448,273 @@ class RootfsManager(private val context: Context) {
                 link.delete()
                 Os.symlink("/dev/null", link.absolutePath)
             }
+        }
+
+        // Relative symlink so both kernel connect() inside the guest (/run/android-bridge/system_bus_socket)
+        // and host tools reach systemd's real dbus.service socket without modifying the rootfs.
+        val busBridgeLink = File(runDir, "system_bus_socket")
+        runCatching {
+            busBridgeLink.delete()
+            Os.symlink("guest-run/dbus/system_bus_socket", busBridgeLink.absolutePath)
+        }
+
+        val hasGreetd = guestPathExists("/usr/sbin/greetd")
+        val hasGnomeHeadless = guestPathExists("/usr/bin/gnome-shell") &&
+            guestPathExists("/usr/libexec/mutter-devkit")
+        val (osGreeterCmd, osGreeterUser) = readGreetdDefaultSession()
+        val sessionCmd = readGreetdDefaultEnvironment()
+        val esc = { s: String -> s.replace("\\", "\\\\").replace("\"", "\\\"") }
+
+        val greeterScript = File(runDir, "systemd-greeter.sh").apply { delete() }
+        val effectiveGreeterCmd = if (hasGreetd && hasGnomeHeadless) {
+            // Runtime-only greeter wrapper uses Properties.Get (allowed by stock Ubuntu gdm.conf)
+            // instead of Peer.Ping (rejected by stock dbus.service policy).
+            greeterScript.writeText(
+                """
+                #!/bin/bash
+                set -u
+                export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+                UID_NUM="$(id -u)"
+                export HOME="${'$'}{HOME:-/var/lib/greetd}"
+                export USER="${'$'}{USER:-_greetd}"
+                export LOGNAME="${'$'}{LOGNAME:-_greetd}"
+                export WAYLAND_DISPLAY=/run/android-bridge/wayland-0
+                export XDG_RUNTIME_DIR="/run/user/${'$'}{UID_NUM}"
+                export XDG_DATA_DIRS=/usr/local/share:/usr/share
+                export XDG_SESSION_TYPE=wayland
+                export XDG_CURRENT_DESKTOP=ubuntu:GNOME
+                export GDK_BACKEND=wayland
+                export GDK_DEBUG=no-portals
+                export NO_AT_BRIDGE=1
+                export GTK_A11Y=none
+                export GTK_USE_PORTAL=0
+                export ADW_DISABLE_PORTAL=1
+                export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
+                export LIBGL_ALWAYS_SOFTWARE=1
+                export GSK_RENDERER=cairo
+                export DROIDLINUX_GDM_READY_FILE="/run/android-bridge/gdm-session-ready"
+                unset DISPLAY SESSION_MANAGER
+                mkdir -p "${'$'}XDG_RUNTIME_DIR" 2>/dev/null || true
+                chmod 0700 "${'$'}XDG_RUNTIME_DIR" 2>/dev/null || true
+                rm -f "${'$'}XDG_RUNTIME_DIR/gnome-shell-disable-extensions" "${'$'}DROIDLINUX_GDM_READY_FILE"
+                GDM_READY=0
+                i=0
+                while [ "${'$'}i" -lt 60 ]; do
+                    if gdbus call --system --dest org.gnome.DisplayManager \
+                        --object-path /org/gnome/DisplayManager/Manager \
+                        --method org.freedesktop.DBus.Properties.Get \
+                        org.gnome.DisplayManager.Manager Version >/dev/null 2>&1; then
+                        echo "[greeter] org.gnome.DisplayManager ready"
+                        GDM_READY=1
+                        break
+                    fi
+                    sleep 0.1
+                    i=$((i + 1))
+                done
+                if [ "${'$'}GDM_READY" -eq 1 ]; then
+                    dbus-run-session -- /bin/bash -c '
+                        PW_PID=""; WP_PID=""; GS_PID=""; MDK_PID=""
+                        trap '\''[ -n "${'$'}MDK_PID" ] && kill "${'$'}MDK_PID" 2>/dev/null || true; [ -n "${'$'}GS_PID" ] && kill "${'$'}GS_PID" 2>/dev/null || true; [ -n "${'$'}WP_PID" ] && kill "${'$'}WP_PID" 2>/dev/null || true; [ -n "${'$'}PW_PID" ] && kill "${'$'}PW_PID" 2>/dev/null || true'\'' EXIT INT TERM
+                        rm -f "${'$'}XDG_RUNTIME_DIR/pipewire-0" "${'$'}XDG_RUNTIME_DIR/pipewire-0.lock" \
+                              "${'$'}XDG_RUNTIME_DIR/pipewire-0-manager" "${'$'}XDG_RUNTIME_DIR/pipewire-0-manager.lock"
+                        if command -v pipewire >/dev/null 2>&1; then
+                            pipewire & PW_PID=$!
+                            j=0; while [ "${'$'}j" -lt 30 ]; do [ -S "${'$'}XDG_RUNTIME_DIR/pipewire-0" ] && break; sleep 0.05; j=$((j + 1)); done
+                            command -v wireplumber >/dev/null 2>&1 && { wireplumber & WP_PID=$!; sleep 0.1; }
+                        fi
+                        gnome-shell --headless --mode=gdm --no-x11 --wayland-display wayland-1 &
+                        GS_PID=$!
+                        k=0
+                        while [ "${'$'}k" -lt 50 ]; do
+                            kill -0 "${'$'}GS_PID" 2>/dev/null || exit 1
+                            if gdbus call --session --dest org.gnome.Mutter.ScreenCast \
+                                --object-path /org/gnome/Mutter/ScreenCast \
+                                --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1 && \
+                               gdbus call --session --dest org.gnome.Mutter.RemoteDesktop \
+                                --object-path /org/gnome/Mutter/RemoteDesktop \
+                                --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
+                                break
+                            fi
+                            sleep 0.2
+                            k=$((k + 1))
+                        done
+                        /usr/libexec/mutter-devkit &
+                        MDK_PID=$!
+                        while kill -0 "${'$'}MDK_PID" 2>/dev/null && kill -0 "${'$'}GS_PID" 2>/dev/null; do
+                            if [ -f "${'$'}DROIDLINUX_GDM_READY_FILE" ]; then
+                                echo "[greeter] session verified; handing off to user desktop"
+                                exit 0
+                            fi
+                            sleep 0.1
+                        done
+                        [ -f "${'$'}DROIDLINUX_GDM_READY_FILE" ] && exit 0
+                        exit 1
+                    '
+                    RC=$?
+                    if [ "${'$'}RC" -eq 0 ] && [ -f "${'$'}DROIDLINUX_GDM_READY_FILE" ]; then
+                        exit 0
+                    fi
+                    echo "[greeter] GDM greeter exited rc=${'$'}RC; falling back"
+                fi
+                if command -v gtkgreet >/dev/null 2>&1; then
+                    BG="/usr/share/backgrounds/Resolute_Raccoon_Wallpaper_Dimmed_3840x2160.png"
+                    ARGS=(-c "${esc(sessionCmd)}")
+                    [ -f /etc/greetd/gtkgreet.css ] && ARGS+=(-s /etc/greetd/gtkgreet.css)
+                    [ -f "${'$'}BG" ] && ARGS+=(-b "${'$'}BG")
+                    exec /usr/bin/gtkgreet "${'$'}{ARGS[@]}"
+                fi
+                exec ${osGreeterCmd}
+                """.trimIndent() + "\n",
+            )
+            runCatching { Os.chmod(greeterScript.absolutePath, 0x1ed) } // 0755
+            "/bin/bash /run/android-bridge/systemd-greeter.sh"
+        } else {
+            osGreeterCmd
+        }
+
+        val greetdSystemdConf = File(runDir, "greetd-systemd.toml").apply { delete() }
+        if (hasGreetd) {
+            val initialBlock = if (autoLogin != null && autoLogin.pamService == "gdm-autologin") {
+                """
+
+                [initial_session]
+                command = "${esc(autoLogin.sessionCmd)}"
+                user = "${esc(autoLogin.user)}"
+                service = "${esc(autoLogin.pamService)}"
+                """.trimIndent()
+            } else {
+                ""
+            }
+            greetdSystemdConf.writeText(
+                buildString {
+                    appendLine("[general]")
+                    appendLine("service = \"greetd\"")
+                    appendLine()
+                    appendLine("[terminal]")
+                    appendLine("vt = \"none\"")
+                    if (initialBlock.isNotEmpty()) {
+                        appendLine()
+                        appendLine(initialBlock)
+                    }
+                    appendLine()
+                    appendLine("[default_session]")
+                    appendLine("command = \"${esc(effectiveGreeterCmd)}\"")
+                    appendLine("user = \"${esc(osGreeterUser)}\"")
+                },
+            )
+        }
+
+        val bootstrapScript = File(runDir, "systemd-bootstrap.sh")
+        val userStartBlock = if (defaultUid >= 1000 && defaultUser.isNotBlank() && defaultUser != "root") {
+            """
+            mkdir -p /run/user/${defaultUid}
+            chown ${defaultUid}:${defaultGid} /run/user/${defaultUid} 2>/dev/null || true
+            chmod 0700 /run/user/${defaultUid}
+            echo "[systemd] starting dl-user${defaultUid}.service (${defaultUser})"
+            systemd-run --no-block --unit=dl-user${defaultUid}.service \
+                --property=User=${defaultUser} \
+                --property=Environment=XDG_RUNTIME_DIR=/run/user/${defaultUid} \
+                /usr/lib/systemd/systemd --user --log-target=null || true
+            """.trimIndent()
+        } else {
+            ""
+        }
+        val displayStartBlock = when {
+            hasGreetd -> """
+                if [ -x /usr/sbin/greetd ]; then
+                    if [ "${if (hasGnomeHeadless) "1" else "0"}" = "1" ] && [ -z "${if (autoLogin != null) "autologin" else ""}" ]; then
+                        k=0
+                        while [ "${'$'}k" -lt 60 ]; do
+                            if gdbus call --system --dest org.gnome.DisplayManager \
+                                --object-path /org/gnome/DisplayManager/Manager \
+                                --method org.freedesktop.DBus.Properties.Get \
+                                org.gnome.DisplayManager.Manager Version >/dev/null 2>&1; then
+                                echo "[systemd] org.gnome.DisplayManager ready"
+                                break
+                            fi
+                            sleep 0.1
+                            k=$((k + 1))
+                        done
+                    fi
+                    echo "[systemd] starting dl-display.service (greetd)"
+                    systemd-run --no-block --unit=dl-display.service \
+                        --property=Environment=WAYLAND_DISPLAY=/run/android-bridge/wayland-0 \
+                        --property=Environment=DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket \
+                        /usr/sbin/greetd --config /run/android-bridge/greetd-systemd.toml --socket-path /run/greetd.sock || true
+                fi
+            """.trimIndent()
+            guestPathExists("/usr/local/bin/droidlinux-session") -> """
+                echo "[systemd] starting dl-display.service (droidlinux-session)"
+                systemd-run --no-block --unit=dl-display.service \
+                    --property=User=${defaultUser} \
+                    --property=Environment=WAYLAND_DISPLAY=/run/android-bridge/wayland-0 \
+                    --property=Environment=XDG_RUNTIME_DIR=/run/user/${defaultUid} \
+                    --property=Environment=DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket \
+                    /bin/bash /usr/local/bin/droidlinux-session || true
+            """.trimIndent()
+            else -> ""
+        }
+        bootstrapScript.writeText(
+            """
+            #!/bin/bash
+            exec >> /run/android-bridge/systemd-bootstrap.log 2>&1
+            set -u
+            export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
+            i=0
+            while [ "${'$'}i" -lt 80 ]; do
+                [ -S /run/dbus/system_bus_socket ] && break
+                sleep 0.2
+                i=$((i + 1))
+            done
+            if [ ! -S /run/dbus/system_bus_socket ]; then
+                echo "[systemd] ERROR: /run/dbus/system_bus_socket not ready"
+                exit 1
+            fi
+            echo "[systemd] dbus.service ready (state=$(systemctl is-system-running || true))"
+            if [ "$(readlink -f /etc/systemd/system/systemd-logind.service 2>/dev/null || true)" = "/dev/null" ] && \
+               [ -x /usr/lib/systemd/systemd-logind ]; then
+                echo "[systemd] starting dl-logind.service (image masked systemd-logind.service)"
+                systemd-run --no-block --unit=dl-logind.service \
+                    --property=Type=dbus --property=BusName=org.freedesktop.login1 \
+                    /usr/lib/systemd/systemd-logind || true
+            fi
+            if [ -x /usr/libexec/accounts-daemon ]; then
+                echo "[systemd] starting dl-accounts.service"
+                systemd-run --no-block --unit=dl-accounts.service \
+                    --property=Type=dbus --property=BusName=org.freedesktop.Accounts \
+                    /usr/libexec/accounts-daemon || true
+            fi
+            $userStartBlock
+            j=0
+            while [ "${'$'}j" -lt 50 ]; do
+                [ -S /run/android-bridge/wayland-0 ] && break
+                sleep 0.1
+                j=$((j + 1))
+            done
+            $displayStartBlock
+            echo "[systemd] bootstrap complete"
+            """.trimIndent() + "\n",
+        )
+        runCatching { Os.chmod(bootstrapScript.absolutePath, 0x1ed) } // 0755
+
+        File(sysDir, "dl-bootstrap.service").writeText(
+            """
+            [Unit]
+            Description=DroidLinux Runtime Bootstrap
+            After=dbus.service systemd-journald.service
+
+            [Service]
+            Type=oneshot
+            ExecStart=/bin/bash /run/android-bridge/systemd-bootstrap.sh
+            StandardOutput=null
+            StandardError=null
+            """.trimIndent() + "\n",
+        )
+        val wantLink = File(wantsDir, "dl-bootstrap.service")
+        runCatching {
+            wantLink.delete()
+            Os.symlink("../dl-bootstrap.service", wantLink.absolutePath)
         }
     }
 
