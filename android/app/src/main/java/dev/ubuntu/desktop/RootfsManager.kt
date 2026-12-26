@@ -884,7 +884,7 @@ class RootfsManager(private val context: Context) {
             "user-runtime-dir@.service.d" to "[Service]\nExecStart=\nExecStart=/bin/sh -c 'mkdir -p /run/user/%i && chmod 0755 /run/user && chmod 0700 /run/user/%i && (chown %i /run/user/%i 2>/dev/null || true)'\nExecStop=\n",
             // Clear DelegateSubgroup=init.scope (which exits 219/CGROUP without real kernel cgroup
             // delegation) and set XDG_RUNTIME_DIR because PAMName= is cleared.
-            "user@.service.d" to "[Service]\nType=simple\nPAMName=\nDelegate=\nDelegateSubgroup=\nEnvironment=XDG_RUNTIME_DIR=/run/user/%i\nEnvironment=SYSTEMD_LOG_LEVEL=debug\nStandardOutput=append:/run/android-bridge/gdm-debug.log\nStandardError=append:/run/android-bridge/gdm-debug.log\n",
+            "user@.service.d" to "[Service]\nType=simple\nPAMName=\nDelegate=\nDelegateSubgroup=\nEnvironment=XDG_RUNTIME_DIR=/run/user/%i\nStandardOutput=append:/run/android-bridge/gdm-debug.log\nStandardError=append:/run/android-bridge/gdm-debug.log\n",
         )
         for ((dirName, body) in unitDropIns) {
             val d = File(sysDir, dirName).apply { mkdirs() }
@@ -1267,15 +1267,14 @@ class RootfsManager(private val context: Context) {
                     if echo "${'$'}DISPLAYS" | grep -q '{},'; then
                         $triggerBlock
                     fi
-                    sleep 3
+                    sleep 6
                     echo "[systemd] gdm-seat0: $(loginctl show-seat seat0 -p CanGraphical -p CanTTY -p ActiveSession 2>&1 | tr '\n' ' ')"
                     echo "[systemd] gdm-sessions: $(loginctl list-sessions --no-legend 2>&1 | tr '\n' ';')"
                     echo "[systemd] gdm-units: gdm=$(systemctl is-active gdm.service 2>&1) u60578=$(systemctl is-active user@60578.service 2>&1) u1000=$(systemctl is-active user@1000.service 2>&1)"
-                    systemctl status --no-pager -l user@60578.service user-runtime-dir@60578.service gdm.service 2>&1 | head -n 45 | sed 's/^/[systemd] st: /' || true
-                    echo "[systemd] gdm-run-user: $(ls -ld /run/user /run/user/* /run/gdm3/home/* /var/lib/gdm3/* 2>&1 | tr '\n' ';')"
-                    echo "[systemd] gdm-cg: $(ls -la /sys/fs/cgroup/apps/*/*/user.slice/user-60578.slice/user@60578.service 2>&1 | head -n 12 | tr '\n' ';')"
+                    systemctl status --no-pager -l user@60578.service 2>&1 | grep -v 'liblinuxshim.so' | head -n 25 | sed 's/^/[systemd] st: /' || true
+                    echo "[systemd] gdm-u60578-run: $(ls -la /run/user/60578 2>&1 | tr '\n' ';')"
                     if [ -s /run/android-bridge/gdm-debug.log ]; then
-                        tail -n 40 /run/android-bridge/gdm-debug.log | sed 's/^/[systemd] gd: /'
+                        grep -v -E 'libselinux|PR_SET_MM|Reading /|: setting ' /run/android-bridge/gdm-debug.log | tail -n 35 | sed 's/^/[systemd] gd: /' || true
                     fi
                     if [ -s /var/log/gdm3/greeter.log ]; then
                         tail -n 20 /var/log/gdm3/greeter.log | sed 's/^/[systemd] gdm-gl: /'
