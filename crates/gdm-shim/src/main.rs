@@ -31,6 +31,26 @@ const PATH_MANAGER: &str = "/org/gnome/DisplayManager/Manager";
 const PATH_SESSION: &str = "/org/gnome/DisplayManager/Session";
 const GUEST_PEER_ADDR: &str = "unix:path=/run/android-bridge/gdm-dbus.sock";
 
+const SWITCHEROO_BUS_NAME: &str = "net.hadess.SwitcherooControl";
+const PATH_SWITCHEROO: &str = "/net/hadess/SwitcherooControl";
+const IFACE_SWITCHEROO: &str = "net.hadess.SwitcherooControl";
+
+const XML_SWITCHEROO: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="org.freedesktop.DBus.Introspectable"><method name="Introspect"><arg name="data" type="s" direction="out"/></method></interface>
+  <interface name="org.freedesktop.DBus.Peer"><method name="Ping"/></interface>
+  <interface name="org.freedesktop.DBus.Properties">
+    <method name="Get"><arg name="interface_name" type="s" direction="in"/><arg name="property_name" type="s" direction="in"/><arg name="value" type="v" direction="out"/></method>
+    <method name="GetAll"><arg name="interface_name" type="s" direction="in"/><arg name="properties" type="a{sv}" direction="out"/></method>
+  </interface>
+  <interface name="net.hadess.SwitcherooControl">
+    <property name="HasDualGpu" type="b" access="read"/>
+    <property name="NumGPUs" type="u" access="read"/>
+    <property name="GPUs" type="aa{sv}" access="read"/>
+  </interface>
+</node>"#;
+
 const IFACE_MANAGER: &str = "org.gnome.DisplayManager.Manager";
 const IFACE_GREETER: &str = "org.gnome.DisplayManager.Greeter";
 const IFACE_VERIFIER: &str = "org.gnome.DisplayManager.UserVerifier";
@@ -101,6 +121,7 @@ struct Config {
     run_dir: Option<String>,
     rootfs_dir: Option<String>,
     ready_file: Option<String>,
+    gpu_name: Option<String>,
     auth_uid: u32,
 }
 
@@ -457,6 +478,57 @@ fn load_runtime_gpu_env(run_dir: Option<&str>) -> Vec<String> {
         .filter(|l| !l.is_empty() && !l.starts_with('#') && l.contains('='))
         .map(String::from)
         .collect()
+}
+
+fn load_switcheroo_gpu_env(run_dir: Option<&str>) -> Vec<String> {
+    let entries = load_runtime_gpu_env(run_dir);
+    if !entries.iter().any(|e| e == "DROIDLINUX_GPU_PATH=A") {
+        return Vec::new();
+    }
+    let mut flat = Vec::new();
+    for kv in entries {
+        if let Some((k, v)) = kv.split_once('=') {
+            if matches!(k, "VK_DRIVER_FILES" | "GALLIUM_DRIVER" | "MESA_LOADER_DRIVER_OVERRIDE") {
+                flat.push(k.to_string());
+                flat.push(v.to_string());
+            }
+        }
+    }
+    flat
+}
+
+fn write_switcheroo_prop(w: &mut Writer, prop: &str, gpu_name: &str, env_kv: &[String]) -> bool {
+    match prop {
+        "HasDualGpu" => {
+            w.write_variant_bool(false);
+            true
+        }
+        "NumGPUs" => {
+            w.write_signature("u");
+            w.write_u32(1);
+            true
+        }
+        "GPUs" => {
+            w.write_signature("aa{sv}");
+            w.write_array(8, |arr| {
+                arr.write_array(8, |dict| {
+                    dict.write_dict_entry("Name", |e| e.write_variant_string(gpu_name));
+                    dict.write_dict_entry("Default", |e| e.write_variant_bool(true));
+                    dict.write_dict_entry("Discrete", |e| e.write_variant_bool(false));
+                    dict.write_dict_entry("Environment", |e| {
+                        e.write_signature("as");
+                        e.write_array(4, |sa| {
+                            for s in env_kv {
+                                sa.write_string(s);
+                            }
+                        });
+                    });
+                });
+            });
+            true
+        }
+        _ => false,
+    }
 }
 
 fn maybe_wrap_session_cmd(run_dir: Option<&str>, mut cmd: Vec<String>) -> Vec<String> {
@@ -898,6 +970,38 @@ fn run_bus_client(shared: Arc<Shared>) -> io::Result<()> {
     }
     eprintln!("gdm-shim: claimed {BUS_NAME} (peer={})", shared.cfg.peer_address);
 
+    let switcheroo_env = load_switcheroo_gpu_env(shared.cfg.run_dir.as_deref());
+    let switcheroo_name = shared.cfg.gpu_name.clone().unwrap_or_else(|| "Hardware GPU".into());
+    let mut serve_switcheroo = false;
+    if !switcheroo_env.is_empty() {
+        let sw_serial = shared.next_serial();
+        let mut sw = Writer::default();
+        sw.write_string(SWITCHEROO_BUS_NAME);
+        sw.write_u32(3); // ALLOW_REPLACEMENT | REPLACE_EXISTING
+        let sw_req = DBusMessage {
+            msg_type: MSG_METHOD_CALL,
+            serial: sw_serial,
+            path: Some("/org/freedesktop/DBus".into()),
+            interface: Some("org.freedesktop.DBus".into()),
+            member: Some("RequestName".into()),
+            destination: Some("org.freedesktop.DBus".into()),
+            signature: "su".into(),
+            body: sw.buf,
+            ..Default::default()
+        };
+        if send_message(&mut stream, &sw_req).is_ok() {
+            if let Ok(sw_reply) = wait_for_reply(&mut stream, sw_serial) {
+                let sw_rc = Reader::new(&sw_reply.body).read_u32().unwrap_or(0);
+                if sw_reply.msg_type != MSG_ERROR && (sw_rc == 1 || sw_rc == 4) {
+                    serve_switcheroo = true;
+                    eprintln!("gdm-shim: claimed {SWITCHEROO_BUS_NAME} (gpu={switcheroo_name}, env_items={})", switcheroo_env.len() / 2);
+                } else {
+                    eprintln!("gdm-shim: skipped {SWITCHEROO_BUS_NAME} (rc={sw_rc})");
+                }
+            }
+        }
+    }
+
     loop {
         let msg = read_message(&mut stream)?;
         if msg.msg_type != MSG_METHOD_CALL {
@@ -910,6 +1014,51 @@ fn run_bus_client(shared: Arc<Shared>) -> io::Result<()> {
 
         let reply = match (path, iface, member) {
             (_, IFACE_PEER, "Ping") => make_reply(shared.next_serial(), msg.serial, dest, "", vec![]),
+            (PATH_SWITCHEROO, IFACE_INTROSPECT, "Introspect") if serve_switcheroo => {
+                let mut w = Writer::default();
+                w.write_string(XML_SWITCHEROO);
+                make_reply(shared.next_serial(), msg.serial, dest, "s", w.buf)
+            }
+            (PATH_SWITCHEROO, IFACE_PROPS, "Get") if serve_switcheroo => {
+                let mut r = Reader::new(&msg.body);
+                let _pi = r.read_string().unwrap_or_default();
+                let prop = r.read_string().unwrap_or_default();
+                let mut w = Writer::default();
+                if write_switcheroo_prop(&mut w, &prop, &switcheroo_name, &switcheroo_env) {
+                    make_reply(shared.next_serial(), msg.serial, dest, "v", w.buf)
+                } else {
+                    make_error(
+                        shared.next_serial(),
+                        msg.serial,
+                        dest,
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        &format!("unknown property {prop}"),
+                    )
+                }
+            }
+            (PATH_SWITCHEROO, IFACE_PROPS, "GetAll") if serve_switcheroo => {
+                let mut r = Reader::new(&msg.body);
+                let pi = r.read_string().unwrap_or_default();
+                if pi.is_empty() || pi == IFACE_SWITCHEROO {
+                    let mut w = Writer::default();
+                    w.write_array(8, |dict| {
+                        for prop in ["HasDualGpu", "NumGPUs", "GPUs"] {
+                            dict.write_dict_entry(prop, |e| {
+                                let _ = write_switcheroo_prop(e, prop, &switcheroo_name, &switcheroo_env);
+                            });
+                        }
+                    });
+                    make_reply(shared.next_serial(), msg.serial, dest, "a{sv}", w.buf)
+                } else {
+                    make_error(
+                        shared.next_serial(),
+                        msg.serial,
+                        dest,
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        &format!("unknown interface {pi}"),
+                    )
+                }
+            }
             (PATH_MANAGER, IFACE_INTROSPECT, "Introspect") => {
                 let mut w = Writer::default();
                 w.write_string(XML_MANAGER);
@@ -976,6 +1125,7 @@ fn parse_args() -> Result<Config, String> {
     let mut run_dir = None;
     let mut rootfs_dir = None;
     let mut ready_file = None;
+    let mut gpu_name = None;
     let mut auth_uid = unsafe { geteuid() };
 
     let mut i = 1usize;
@@ -986,12 +1136,13 @@ fn parse_args() -> Result<Config, String> {
             "--run-dir" if i + 1 < args.len() => { run_dir = Some(args[i + 1].clone()); i += 2; }
             "--rootfs" if i + 1 < args.len() => { rootfs_dir = Some(args[i + 1].clone()); i += 2; }
             "--ready-file" if i + 1 < args.len() => { ready_file = Some(args[i + 1].clone()); i += 2; }
+            "--gpu-name" if i + 1 < args.len() => { gpu_name = Some(args[i + 1].clone()); i += 2; }
             "--auth-uid" if i + 1 < args.len() => {
                 auth_uid = args[i + 1].parse::<u32>().map_err(|_| "invalid --auth-uid".to_string())?;
                 i += 2;
             }
             "-h" | "--help" => {
-                return Err("Usage: gdm-shim --bus-socket PATH [--greetd-socket PATH] [--run-dir DIR] [--rootfs DIR] [--ready-file PATH] [--auth-uid N]".into());
+                return Err("Usage: gdm-shim --bus-socket PATH [--greetd-socket PATH] [--run-dir DIR] [--rootfs DIR] [--ready-file PATH] [--gpu-name NAME] [--auth-uid N]".into());
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -1022,6 +1173,7 @@ fn parse_args() -> Result<Config, String> {
         run_dir: Some(run_dir),
         rootfs_dir,
         ready_file,
+        gpu_name,
         auth_uid,
     })
 }
@@ -1119,6 +1271,28 @@ mod tests {
             maybe_wrap_session_cmd(Some(dir_s), vec!["/usr/bin/gnome-session".into(), "--session=ubuntu".into()]),
             vec!["/usr/bin/gnome-session", "--session=ubuntu"]
         );
+        // Path B must not advertise SwitcherooControl env; Path A flattens key/value pairs.
+        assert!(load_switcheroo_gpu_env(Some(dir_s)).is_empty());
+        fs::write(
+            gpu.join("gpu.env"),
+            "DROIDLINUX_GPU_PATH=A\nVK_DRIVER_FILES=/run/android-bridge/gpu/turnip_kgsl_icd.json\nGALLIUM_DRIVER=zink\nMESA_LOADER_DRIVER_OVERRIDE=zink\nGSK_RENDERER=cairo\n",
+        )
+        .unwrap();
+        let flat = load_switcheroo_gpu_env(Some(dir_s));
+        assert_eq!(
+            flat,
+            vec![
+                "VK_DRIVER_FILES",
+                "/run/android-bridge/gpu/turnip_kgsl_icd.json",
+                "GALLIUM_DRIVER",
+                "zink",
+                "MESA_LOADER_DRIVER_OVERRIDE",
+                "zink",
+            ]
+        );
+        let mut w = Writer::default();
+        assert!(write_switcheroo_prop(&mut w, "GPUs", "Adreno (TM) 830", &flat));
+        assert!(!w.buf.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }
