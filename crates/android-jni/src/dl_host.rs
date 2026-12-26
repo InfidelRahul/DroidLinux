@@ -5,16 +5,18 @@
 //! on the compositor thread before `ANativeWindow_release()` runs.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dl_compositor::{CompositorHandle, DlCompositorServer, HostCommand, HostEvent};
 use dl_core::{
     DisplayCapabilities, GraphicsCapabilities, InputCapabilities, Insets, IntegrationCapabilities,
     OutputInfo, PlatformCapabilities, Rotation, Size, SystemCapabilities,
 };
+use dl_shell::SessionClient;
 use wayland_bridge::audio_bridge::run_audio_bridge;
 use wayland_bridge::vaapi_bridge::run_vaapi_bridge;
 
@@ -44,6 +46,7 @@ struct DlHostState {
     guest_clipboard: Arc<Mutex<Option<String>>>,
     frames: Arc<AtomicU64>,
     clients: Arc<AtomicU64>,
+    sync_stop: Arc<AtomicBool>,
     start: Instant,
     log_path: String,
 }
@@ -53,6 +56,16 @@ static DL_PENDING_WINDOW: Mutex<Option<RawWindowOwner>> = Mutex::new(None);
 
 fn elapsed_ms(start: Instant) -> u32 {
     start.elapsed().as_millis() as u32
+}
+
+fn format_utc_hhmm() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let hh = (secs / 3600) % 24;
+    let mm = (secs / 60) % 60;
+    format!("{hh:02}:{mm:02}")
 }
 
 pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
@@ -105,6 +118,7 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
     let ev_clients = Arc::clone(&clients);
     let ev_clip = Arc::clone(&guest_clipboard);
     let ev_log = log_path.clone();
+    let ev_sock = PathBuf::from(format!("{run_dir}/dl-launcher.sock"));
     let on_event = Arc::new(move |ev: HostEvent| match ev {
         HostEvent::ClientConnected { total } => {
             ev_clients.store(total, Ordering::Relaxed);
@@ -125,10 +139,24 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
             }
         }
         HostEvent::LaunchAppRequested { desktop_id } => {
-            append_diag(Some(&ev_log), &format!("dl.launch requested desktop_id={desktop_id}"));
+            let sock = ev_sock.clone();
+            let log = ev_log.clone();
+            thread::spawn(move || {
+                let res = SessionClient::new(sock).launch_app(&desktop_id, Vec::new());
+                if let Err(err) = res {
+                    append_diag(Some(&log), &format!("dl.ERROR launch {desktop_id}: {err}"));
+                }
+            });
         }
         HostEvent::PowerRequested(action) => {
-            append_diag(Some(&ev_log), &format!("dl.power requested action={action:?}"));
+            let sock = ev_sock.clone();
+            let log = ev_log.clone();
+            thread::spawn(move || {
+                let res = SessionClient::new(sock).request_power(action);
+                if let Err(err) = res {
+                    append_diag(Some(&log), &format!("dl.ERROR power {action:?}: {err}"));
+                }
+            });
         }
         HostEvent::FrameCommitted { count } => {
             ev_frames.store(count, Ordering::Relaxed);
@@ -179,6 +207,31 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
         append_diag(Some(&log_path), "dl.start surface_attached=false");
     }
 
+    let sync_stop = Arc::new(AtomicBool::new(false));
+    let sync_flag = Arc::clone(&sync_stop);
+    let sync_handle = handle.clone();
+    let sync_sock = PathBuf::from(format!("{run_dir}/dl-launcher.sock"));
+    thread::spawn(move || {
+        let mut apps_synced = false;
+        let mut last_clock = String::new();
+        while !sync_flag.load(Ordering::Acquire) {
+            let clock = format_utc_hhmm();
+            if clock != last_clock {
+                last_clock = clock.clone();
+                let _ = sync_handle.send(HostCommand::SetClock(clock));
+            }
+            if !apps_synced && sync_sock.exists() {
+                if let Ok(apps) = SessionClient::new(&sync_sock).list_apps() {
+                    let _ = sync_handle.send(HostCommand::SetApps(apps));
+                    apps_synced = true;
+                }
+            } else if !sync_sock.exists() {
+                apps_synced = false;
+            }
+            thread::sleep(Duration::from_secs(2));
+        }
+    });
+
     *DL_HOST.lock().unwrap_or_else(|e| e.into_inner()) = Some(DlHostState {
         handle,
         active_window: pending,
@@ -186,6 +239,7 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
         guest_clipboard,
         frames,
         clients,
+        sync_stop,
         start: Instant::now(),
         log_path,
     });
@@ -195,6 +249,7 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
 pub fn stop() {
     let old = DL_HOST.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(mut st) = old {
+        st.sync_stop.store(true, Ordering::Release);
         // Detach EGLSurface synchronously before shutdown or transferring ownership.
         st.handle.detach_native_window();
         st.handle.shutdown();

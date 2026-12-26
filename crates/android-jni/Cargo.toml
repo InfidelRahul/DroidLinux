@@ -13,12 +13,13 @@ path = "src/lib.rs"
 
 [features]
 default = []
-dl-compositor = ["dep:dl-compositor", "dep:dl-core"]
+dl-compositor = ["dep:dl-compositor", "dep:dl-core", "dep:dl-shell"]
 
 [dependencies]
 wayland-bridge = { path = "../wayland-bridge" }
 dl-compositor = { path = "../../../dl-desktop/crates/dl-compositor", optional = true }
 dl-core = { path = "../../../dl-desktop/crates/dl-core", optional = true }
+dl-shell = { path = "../../../dl-desktop/crates/dl-shell", optional = true }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "xz"] }
 tar = { version = "0.4.47", default-features = false }
