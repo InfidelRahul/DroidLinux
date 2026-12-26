@@ -964,6 +964,7 @@ class RootfsManager(private val context: Context) {
                 ExecStartPre=
                 ExecStartPre=-/bin/sh -c 'mkdir -p /var/lib/gdm3 /run/gdm3 /run/systemd/userdb && chmod 0711 /var/lib/gdm3 && if [ -x /usr/bin/dconf ] && [ -d /usr/share/gdm/dconf ]; then /usr/bin/dconf compile /var/lib/gdm3/greeter-dconf-defaults /usr/share/gdm/dconf && chmod 0644 /var/lib/gdm3/greeter-dconf-defaults || true; fi'
                 ExecReload=
+                Environment=G_MESSAGES_DEBUG=all
                 EnvironmentFile=-/run/android-bridge/gpu/gpu.env
                 StandardOutput=append:/run/android-bridge/gdm-debug.log
                 StandardError=append:/run/android-bridge/gdm-debug.log
@@ -1241,8 +1242,22 @@ class RootfsManager(private val context: Context) {
                 }
                 """
                 echo "[systemd] starting gdm.service (Ubuntu GDM3)"
-                rm -f /run/android-bridge/gdm-debug.log
+                rm -f /run/android-bridge/gdm-debug.log /run/android-bridge/gdm-syslog.log
                 touch /run/android-bridge/gdm-debug.log && chmod 0666 /run/android-bridge/gdm-debug.log
+                if [ ! -e /run/systemd/journal/dev-log ] && command -v python3 >/dev/null 2>&1; then
+                    mkdir -p /run/systemd/journal
+                    python3 -u -c '
+import os, socket
+p = "/run/systemd/journal/dev-log"
+try: os.unlink(p)
+except OSError: pass
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.bind(p)
+os.chmod(p, 0o666)
+while True:
+    print(s.recv(8192).decode("utf-8", "replace").rstrip(), flush=True)
+' > /run/android-bridge/gdm-syslog.log 2>&1 &
+                fi
                 systemctl start --no-block gdm.service || true
                 g=0
                 GDM_UP=0
@@ -1278,7 +1293,11 @@ class RootfsManager(private val context: Context) {
                     echo "[systemd] gdm-dbg-lines: $(wc -l < /run/android-bridge/gdm-debug.log 2>/dev/null || echo 0)"
                     echo "[systemd] gdm-procs: $(for f in /proc/[0-9]*/comm; do c=$(cat "${'$'}f" 2>/dev/null); case "${'$'}c" in *gdm*|*gnome*|*mutter*) echo -n "${'$'}{f%/comm}:${'$'}c ";; esac; done)"
                     echo "[systemd] gdm-dirs: $(ls -la /run/gdm3/home /run/gdm3/dbus /var/log/gdm3 2>&1 | tr '\n' ';')"
-                    journalctl --no-pager -n 35 -o cat 2>&1 | sed 's/^/[systemd] j: /' || true
+                    echo "[systemd] gdm-jstat: jd=$(systemctl is-active systemd-journald.service 2>&1) $(ls -la /run/systemd/journal /run/log/journal 2>&1 | tr '\n' ';')"
+                    if [ -s /run/android-bridge/gdm-syslog.log ]; then
+                        tail -n 35 /run/android-bridge/gdm-syslog.log | sed 's/^/[systemd] sl: /'
+                    fi
+                    journalctl --no-pager -n 35 -o cat 2>&1 | sed 's/^/[systemd] j: /' || echo "[systemd] j-rc=$?"
                     if [ -s /run/android-bridge/gdm-debug.log ]; then
                         grep -v -E 'libselinux|PR_SET_MM|Reading /|: setting ' /run/android-bridge/gdm-debug.log | tail -n 35 | sed 's/^/[systemd] gd: /' || true
                     fi
