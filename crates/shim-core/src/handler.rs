@@ -338,7 +338,11 @@ unsafe fn patch_statx(ptr: usize, state: &ShimState, guest_path: Option<&[u8]>, 
         let ino = core::ptr::read_unaligned(base.add(32) as *const u64);
         let major = core::ptr::read_unaligned(base.add(136) as *const u32) as u64;
         let minor = core::ptr::read_unaligned(base.add(140) as *const u32) as u64;
-        let dev = (major << 20) | minor;
+        // Match Linux/glibc makedev(major, minor) encoding so statx keys match stat/fstat.
+        let dev = (minor & 0xff)
+            | ((major & 0xfff) << 8)
+            | ((minor & !0xff) << 12)
+            | ((major & !0xfff) << 32);
         let mut h_uid = core::ptr::read_unaligned(base.add(20) as *const u32);
         let mut h_gid = core::ptr::read_unaligned(base.add(24) as *const u32);
         if hook(dev, ino, &mut h_uid, &mut h_gid, &mut mode, &mut rdev) == 0 {
