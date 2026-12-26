@@ -110,7 +110,7 @@ class DesktopService : Service() {
             line.contains("mod.rt") ||
             line.contains("Activating service name=") ||
             line.contains("Successfully activated service") ||
-            (!line.startsWith("[gdm-shim] ") && line.contains("org.gnome.DisplayManager")) ||
+            (!line.startsWith("[gdm-shim] ") && !line.startsWith("[linuxshim] [systemd]") && line.contains("org.gnome.DisplayManager")) ||
             (!line.startsWith("[linuxshim] [systemd]") && line.contains("org.freedesktop.PolicyKit1")) ||
             line.contains("org.freedesktop.GeoClue2") ||
             line.contains("libvulkan_powervr_mesa.so") ||

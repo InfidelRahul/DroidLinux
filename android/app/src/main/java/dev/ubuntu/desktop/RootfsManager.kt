@@ -881,7 +881,7 @@ class RootfsManager(private val context: Context) {
             "dbus.service.d" to "[Service]\nType=simple\n",
             "polkit.service.d" to "[Service]\nType=dbus\n",
             "accounts-daemon.service.d" to "[Service]\nType=dbus\n",
-            "user-runtime-dir@.service.d" to "[Service]\nExecStart=\nExecStart=/bin/mkdir -p /run/user/%i\nExecStop=\n",
+            "user-runtime-dir@.service.d" to "[Service]\nExecStart=\nExecStart=/bin/sh -c 'mkdir -p /run/user/%i && chmod 0700 /run/user/%i && (chown %i /run/user/%i 2>/dev/null || true)'\nExecStop=\n",
             "user@.service.d" to "[Service]\nType=simple\nPAMName=\nDelegate=\n",
         )
         for ((dirName, body) in unitDropIns) {
@@ -989,6 +989,7 @@ class RootfsManager(private val context: Context) {
                     export GSK_RENDERER=cairo
                 fi
                 k=0
+                SC_OK=0
                 while [ "${'$'}k" -lt 50 ]; do
                     if gdbus call --session --dest org.gnome.Mutter.ScreenCast \
                         --object-path /org/gnome/Mutter/ScreenCast \
@@ -996,12 +997,17 @@ class RootfsManager(private val context: Context) {
                        gdbus call --session --dest org.gnome.Mutter.RemoteDesktop \
                         --object-path /org/gnome/Mutter/RemoteDesktop \
                         --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
+                        SC_OK=1
                         break
                     fi
                     sleep 0.2
                     k=$((k + 1))
                 done
-                exec /usr/libexec/mutter-devkit
+                echo "[mutter-devkit] uid=$(id -u) sc_ok=${'$'}SC_OK xdg=${'$'}XDG_RUNTIME_DIR" >> /run/android-bridge/gdm-debug.log 2>&1
+                /usr/libexec/mutter-devkit >> /run/android-bridge/gdm-debug.log 2>&1
+                RC=${'$'}?
+                echo "[mutter-devkit] exited rc=${'$'}RC" >> /run/android-bridge/gdm-debug.log 2>&1
+                exit "${'$'}RC"
                 """.trimIndent() + "\n",
             )
             runCatching { Os.chmod(devkitLauncher.absolutePath, 0x1ed) } // 0755
@@ -1213,13 +1219,16 @@ class RootfsManager(private val context: Context) {
                 } else {
                     """
                     echo "[systemd] requesting GDM3 greeter display on seat0"
-                    gdbus call --system --dest org.gnome.DisplayManager \
+                    CTD="$(gdbus call --system --dest org.gnome.DisplayManager \
                         --object-path /org/gnome/DisplayManager/LocalDisplayFactory \
-                        --method org.gnome.DisplayManager.LocalDisplayFactory.CreateTransientDisplay >/dev/null 2>&1 || true
+                        --method org.gnome.DisplayManager.LocalDisplayFactory.CreateTransientDisplay 2>&1 || true)"
+                    echo "[systemd] gdm-ctd: ${'$'}CTD"
                     """.trimIndent()
                 }
                 """
                 echo "[systemd] starting gdm.service (Ubuntu GDM3)"
+                rm -f /run/android-bridge/gdm-debug.log
+                touch /run/android-bridge/gdm-debug.log && chmod 0666 /run/android-bridge/gdm-debug.log
                 systemctl start --no-block gdm.service || true
                 g=0
                 GDM_UP=0
@@ -1239,9 +1248,21 @@ class RootfsManager(private val context: Context) {
                     sleep 0.6
                     DISPLAYS="$(gdbus call --system --dest org.gnome.DisplayManager \
                         --object-path /org/gnome/DisplayManager/Displays \
-                        --method org.freedesktop.DBus.ObjectManager.GetManagedObjects 2>/dev/null || echo '')"
+                        --method org.freedesktop.DBus.ObjectManager.GetManagedObjects 2>&1 || echo '')"
+                    echo "[systemd] gdm-displays-init: ${'$'}DISPLAYS"
                     if echo "${'$'}DISPLAYS" | grep -q '{},'; then
                         $triggerBlock
+                    fi
+                    sleep 3
+                    echo "[systemd] gdm-seat0: $(loginctl show-seat seat0 -p CanGraphical -p CanTTY -p ActiveSession 2>&1 | tr '\n' ' ')"
+                    echo "[systemd] gdm-sessions: $(loginctl list-sessions --no-legend 2>&1 | tr '\n' ';')"
+                    echo "[systemd] gdm-units: gdm=$(systemctl is-active gdm.service 2>&1) u60578=$(systemctl is-active user@60578.service 2>&1) u1000=$(systemctl is-active user@1000.service 2>&1)"
+                    if [ -f /run/android-bridge/gdm-debug.log ]; then
+                        tail -n 10 /run/android-bridge/gdm-debug.log | sed 's/^/[systemd] /'
+                    fi
+                    journalctl -u gdm.service -u 'user@*' -n 20 --no-pager -o cat 2>&1 | sed 's/^/[systemd] gdm-j: /' || true
+                    if [ -s /var/log/gdm3/greeter.log ]; then
+                        tail -n 15 /var/log/gdm3/greeter.log | sed 's/^/[systemd] gdm-gl: /'
                     fi
                 fi
                 """.trimIndent()
