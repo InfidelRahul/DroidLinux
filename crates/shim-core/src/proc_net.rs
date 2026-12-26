@@ -318,6 +318,10 @@ tmpfs /run/android-bridge tmpfs rw,nosuid,nodev,mode=0700 0 0\n";
     push!(gid_s);
     push!(b" 0 0");
     push!(TAIL);
+    if vfs.pid1_mode {
+        push!(b"tmpfs /run tmpfs rw,nosuid,nodev,mode=0755 0 0\n");
+        push!(b"cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate 0 0\n");
+    }
 
     let _ = unsafe { sc3(SYS_WRITE, fd as usize, line.as_ptr() as usize, pos) };
     let _ = unsafe { sc3(SYS_LSEEK, fd as usize, 0, SEEK_SET) };

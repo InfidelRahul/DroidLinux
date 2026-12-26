@@ -6,15 +6,18 @@ use core::cell::UnsafeCell;
 
 use crate::abi::*;
 use crate::bpf::install_seccomp;
+use crate::cgroup_vfs::seed_cgroup_dir;
 use crate::elf_loader::{
     load_guest_exec, CredValues, LoaderState, ARG_ARENA_SIZE, ENV_ARENA_SIZE, MAX_EXEC_ARGS,
     MAX_EXEC_ENVS,
 };
+use crate::pid_virt::{dispatch_pid_syscall, PidVirtState};
 use crate::proc_net::{
     maybe_remap_bind_port, maybe_rewrite_unix_sockaddr, open_synthetic_proc_auxv,
     open_synthetic_proc_cmdline, open_synthetic_proc_comm, open_synthetic_proc_maps,
     open_synthetic_proc_mounts, open_synthetic_proc_overflow_id, CredState, SysvFallback,
 };
+use crate::sandbox_stubs::{dispatch_stub_syscall, HostnameState};
 use crate::syscall::*;
 use crate::vfs::{copy_into_nul, ResolvedKind, VfsState};
 
@@ -60,6 +63,8 @@ pub struct ShimState {
     pub sandbox_trace_count: u32,
     pub sandbox_child: bool,
     pub alt_stack_addr: usize,
+    pub pid_virt: PidVirtState,
+    pub hostname: HostnameState,
     pub initialized: bool,
 }
 
@@ -80,6 +85,8 @@ impl ShimState {
             sandbox_trace_count: 0,
             sandbox_child: false,
             alt_stack_addr: 0,
+            pid_virt: PidVirtState::new(),
+            hostname: HostnameState::new(),
             initialized: false,
         }
     }
@@ -140,10 +147,10 @@ pub unsafe fn install_sigsys_handler() -> Result<usize, isize> {
     Ok(alt as usize)
 }
 
-pub unsafe fn activate_runtime(trap_sysv_ipc: bool) -> Result<usize, isize> {
+pub unsafe fn activate_runtime(trap_sysv_ipc: bool, pid1_mode: bool) -> Result<usize, isize> {
     let alt = install_sigsys_handler()?;
     let ip = whitelisted_ip();
-    let insns = install_seccomp(ip, trap_sysv_ipc)?;
+    let insns = install_seccomp(ip, trap_sysv_ipc, pid1_mode)?;
     let st = state_mut();
     st.alt_stack_addr = alt;
     st.initialized = true;
@@ -224,7 +231,7 @@ unsafe fn patch_statx(ptr: usize, state: &ShimState) {
 
 #[inline(never)]
 unsafe fn append_sandbox_log(state: &ShimState, msg: &[u8]) {
-    const MAX_SANDBOX_LOG_BYTES: i64 = 64 * 1024;
+    const MAX_SANDBOX_LOG_BYTES: i64 = 512 * 1024;
     if state.vfs.run_dir_len == 0 {
         log_stderr(msg);
         return;
@@ -289,6 +296,35 @@ unsafe fn log_sandbox_call(state: &mut ShimState, name: &[u8], a0: usize, a1: us
         push!(fmt_u64((-rc) as u64, &mut nbuf));
     } else {
         push!(fmt_u64(rc as u64, &mut nbuf));
+    }
+    push!(b"\n");
+    append_sandbox_log(state, &line[..pos]);
+}
+
+#[inline(never)]
+unsafe fn log_syscall_to_file(state: &ShimState, nr: usize, rc: isize, path: Option<&[u8]>) {
+    let mut line = [0u8; 256];
+    let mut nbuf = [0u8; 20];
+    let mut pos = 0usize;
+    macro_rules! push {
+        ($b:expr) => {
+            if let Some(np) = copy_slice(&mut line, pos, $b) {
+                pos = np;
+            }
+        };
+    }
+    push!(b"nr=");
+    push!(fmt_u64(nr as u64, &mut nbuf));
+    push!(b" rc=");
+    if rc < 0 {
+        push!(b"-");
+        push!(fmt_u64((-rc) as u64, &mut nbuf));
+    } else {
+        push!(fmt_u64(rc as u64, &mut nbuf));
+    }
+    if let Some(p) = path {
+        push!(b" path=");
+        push!(p);
     }
     push!(b"\n");
     append_sandbox_log(state, &line[..pos]);
@@ -384,6 +420,56 @@ fn do_openat(
             }
         }
         ResolvedKind::RelativeDirFd => {
+            // In `--pid1` mode, honor virtual `/run`, `/sys/fs/cgroup`, and `/dev/console`
+            // even when `systemd`'s `chase()` walks component-by-component with `openat(dirfd, comp)`.
+            if state.pid_virt.enabled && state.vfs.run_dir_len > 0 && dirfd >= 0 {
+                let mut fdp = [0u8; 64];
+                let mut nbuf = [0u8; 20];
+                let ds = fmt_u64(dirfd as u64, &mut nbuf);
+                fdp[..14].copy_from_slice(b"/proc/self/fd/");
+                fdp[14..14 + ds.len()].copy_from_slice(ds);
+                fdp[14 + ds.len()] = 0;
+                let mut dtarget = [0u8; PATH_MAX_LEN];
+                let dn = unsafe {
+                    sc4(
+                        SYS_READLINKAT,
+                        AT_FDCWD as usize,
+                        fdp.as_ptr() as usize,
+                        dtarget.as_mut_ptr() as usize,
+                        dtarget.len(),
+                    )
+                };
+                if dn > 0 {
+                    let gdir = state.vfs.strip_host_prefix(&dtarget[..dn as usize]);
+                    let is_run_comp = eq_bytes(gdir, b"/") && eq_bytes(&raw[..len], b"run");
+                    let is_cgroup_comp = eq_bytes(gdir, b"/sys/fs") && eq_bytes(&raw[..len], b"cgroup");
+                    let is_console_comp = eq_bytes(gdir, b"/dev") && eq_bytes(&raw[..len], b"console");
+                    if is_run_comp || is_cgroup_comp || is_console_comp {
+                        let sub: &[u8] = if is_run_comp {
+                            b"/guest-run"
+                        } else if is_cgroup_comp {
+                            b"/cgroup"
+                        } else {
+                            b"/console.log"
+                        };
+                        let mut target = [0u8; PATH_MAX_LEN];
+                        if let Some(p1) = copy_slice(&mut target, 0, &state.vfs.run_dir_host[..state.vfs.run_dir_len]) {
+                            if let Some(p2) = copy_slice(&mut target, p1, sub) {
+                                if p2 < target.len() {
+                                    target[p2] = 0;
+                                    let fd = unsafe {
+                                        sc4(SYS_OPENAT, AT_FDCWD as usize, target.as_ptr() as usize, flags, mode)
+                                    };
+                                    if state.trace_syscalls {
+                                        unsafe { log_syscall_to_file(state, SYS_OPENAT, fd, Some(sub)); }
+                                    }
+                                    return fd;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // Virtualize `openat(dirfd("/proc/self"), "maps"|"auxv", ...)` so host_exe never leaks.
             let is_maps = eq_bytes(&raw[..len], b"maps") || raw[..len].ends_with(b"/maps");
             let is_auxv = eq_bytes(&raw[..len], b"auxv") || raw[..len].ends_with(b"/auxv");
@@ -510,6 +596,9 @@ fn do_openat(
     };
     if fd < 0 {
         let p = &raw[..len];
+        if state.trace_syscalls {
+            unsafe { log_syscall_to_file(state, SYS_OPENAT, fd, Some(p)); }
+        }
         let is_id_map = eq_bytes(p, b"uid_map")
             || p.ends_with(b"/uid_map")
             || eq_bytes(p, b"gid_map")
@@ -521,6 +610,8 @@ fn do_openat(
         if is_id_map || is_sandbox_meta {
             unsafe { log_sandbox_path(state, b"openat_err", p, fd); }
         }
+    } else if state.trace_syscalls {
+        unsafe { log_syscall_to_file(state, SYS_OPENAT, fd, Some(&raw[..len])); }
     }
     fd
 }
@@ -1377,6 +1468,17 @@ unsafe fn do_getdents64(state: &mut ShimState, fd: i32, dirp: *mut u8, count: us
 
 unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, bool) {
     let state = state_mut();
+    if let Some(rc) = dispatch_pid_syscall(&state.pid_virt, nr, a) {
+        return (rc, false);
+    }
+    if let Some(rc) = dispatch_stub_syscall(
+        &mut state.hostname,
+        &state.vfs.run_dir_host[..state.vfs.run_dir_len],
+        nr,
+        a,
+    ) {
+        return (rc, false);
+    }
     let mut h1 = [0u8; PATH_MAX_LEN];
     let mut g1 = [0u8; PATH_MAX_LEN];
     let mut h2 = [0u8; PATH_MAX_LEN];
@@ -1596,6 +1698,9 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                     }
                     let rc = sc3(SYS_MKDIRAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2]);
                     if rc == 0 {
+                        if state.pid_virt.enabled && starts_with(&g1[..glen], b"/sys/fs/cgroup/") {
+                            seed_cgroup_dir(&h1, false);
+                        }
                         if let Some(set_hook) = state.set_hook {
                             let mut st = Stat::default();
                             if sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, h1.as_ptr() as usize, &mut st as *mut Stat as usize, AT_SYMLINK_NOFOLLOW) == 0 {
@@ -1807,10 +1912,47 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
         }
         SYS_STATFS => {
             match resolve_simple(state, AT_FDCWD, a[0] as *const u8, true, false, &mut h1, &mut g1) {
-                Ok((ResolvedKind::HostPath, _, _)) => sc2(SYS_STATFS, h1.as_ptr() as usize, a[1]),
+                Ok((ResolvedKind::HostPath, _, glen)) => {
+                    let rc = sc2(SYS_STATFS, h1.as_ptr() as usize, a[1]);
+                    if rc == 0 && a[1] != 0 && state.pid_virt.enabled {
+                        let g = &g1[..glen];
+                        if eq_bytes(g, b"/sys/fs/cgroup") || starts_with(g, b"/sys/fs/cgroup/") {
+                            core::ptr::write_unaligned(a[1] as *mut i64, 0x6367_7270); // CGROUP2_SUPER_MAGIC
+                        } else if eq_bytes(g, b"/run") || starts_with(g, b"/run/") {
+                            core::ptr::write_unaligned(a[1] as *mut i64, 0x0102_1994); // TMPFS_MAGIC
+                        }
+                    }
+                    rc
+                }
                 Ok(_) => sc2(SYS_STATFS, state.vfs.rootfs_host.as_ptr() as usize, a[1]),
                 Err(e) => e,
             }
+        }
+        SYS_FSTATFS => {
+            let rc = sc2(SYS_FSTATFS, a[0], a[1]);
+            if rc == 0 && a[1] != 0 && state.pid_virt.enabled && (a[0] as i32) >= 0 {
+                let mut fdp = [0u8; 64];
+                let mut nbuf = [0u8; 20];
+                let ds = fmt_u64(a[0] as u64, &mut nbuf);
+                fdp[..14].copy_from_slice(b"/proc/self/fd/");
+                fdp[14..14 + ds.len()].copy_from_slice(ds);
+                fdp[14 + ds.len()] = 0;
+                let mut dtarget = [0u8; PATH_MAX_LEN];
+                let dn = sc4(SYS_READLINKAT, AT_FDCWD as usize, fdp.as_ptr() as usize, dtarget.as_mut_ptr() as usize, dtarget.len());
+                if dn > 0 && state.vfs.run_dir_len > 0 {
+                    let tgt = &dtarget[..dn as usize];
+                    let rd = &state.vfs.run_dir_host[..state.vfs.run_dir_len];
+                    if starts_with(tgt, rd) {
+                        let tail = &tgt[rd.len()..];
+                        if eq_bytes(tail, b"/cgroup") || starts_with(tail, b"/cgroup/") {
+                            core::ptr::write_unaligned(a[1] as *mut i64, 0x6367_7270); // CGROUP2_SUPER_MAGIC
+                        } else if eq_bytes(tail, b"/guest-run") || starts_with(tail, b"/guest-run/") {
+                            core::ptr::write_unaligned(a[1] as *mut i64, 0x0102_1994); // TMPFS_MAGIC
+                        }
+                    }
+                }
+            }
+            rc
         }
         SYS_CHDIR => {
             match resolve_simple(state, AT_FDCWD, a[0] as *const u8, true, false, &mut h1, &mut g1) {
@@ -1941,7 +2083,6 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             0
         }
         SYS_CAPSET => 0,
-        SYS_MLOCK | SYS_MUNLOCK | SYS_MLOCKALL | SYS_MUNLOCKALL | SYS_MLOCK2 => 0,
 
         // Sockets: Unix path rewrite + non-root bind port < 1024 remap
         SYS_BIND => {
@@ -2089,6 +2230,13 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                 core::ptr::copy_nonoverlapping(state.vfs.comm_guest.as_ptr(), dst, n);
                 *dst.add(n) = 0;
                 0
+            } else if state.pid_virt.enabled
+                && matches!(a[0], 8 | 24 | 27 | 28 | 47)
+            {
+                // Virtualize capability/securebit prctls denied by unprivileged Android so
+                // systemd-executor (PR_SET_KEEPCAPS=8, PR_CAPBSET_DROP=24, PR_GET_SECUREBITS=27,
+                // PR_SET_SECUREBITS=28, PR_CAP_AMBIENT=47) can spawn services cleanly.
+                0
             } else {
                 let rc = sc5(SYS_PRCTL, a[0], a[1], a[2], a[3], a[4]);
                 if state.sandbox_child && rc < 0 {
@@ -2098,6 +2246,9 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             }
         }
         SYS_EXIT_GROUP => {
+            if state.trace_syscalls {
+                log_syscall_to_file(state, SYS_EXIT_GROUP, a[0] as isize, None);
+            }
             if state.sandbox_child {
                 log_sandbox_call(state, b"exit_group", a[0], 0, 0);
             }
@@ -2162,8 +2313,6 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
         // Unknown trapped syscall (most commonly trapped by Android Zygote's seccomp filter,
         // e.g. set_robust_list=99, rseq=293, io_uring_setup=425, sem*/msg*, fanotify_*):
         // handle glibc startup syscalls cleanly and return -ENOSYS for blocked kernel APIs.
-        SYS_SET_ROBUST_LIST => 0,
-        SYS_GET_ROBUST_LIST | SYS_RSEQ => -ENOSYS,
         other => sc6(other, a[0], a[1], a[2], a[3], a[4], a[5]),
     };
 
@@ -2205,6 +2354,13 @@ extern "C" fn sigsys_handler(_sig: i32, info: *mut u8, uctx: *mut u8) {
             core::ptr::read_unaligned(uctx.add(UCONTEXT_OFF_REGS + 40) as *const u64) as usize,
         ];
         let (ret, replaced_image) = dispatch_syscall(nr, args, uctx);
+        if st.trace_syscalls && nr != SYS_OPENAT && (ret < 0 || nr == SYS_EXIT_GROUP || nr == SYS_REBOOT) {
+            if nr == SYS_PRCTL {
+                log_sandbox_call(st, b"prctl_err", args[0], args[1], ret);
+            } else {
+                log_syscall_to_file(st, nr, ret, None);
+            }
+        }
         if !replaced_image {
             core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_REGS) as *mut u64, ret as u64);
         }

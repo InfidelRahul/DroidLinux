@@ -9,11 +9,12 @@ use core::fmt::Write;
 use core::panic::PanicInfo;
 
 use shim_core::abi::*;
+use shim_core::cgroup_vfs::{init_cgroup_root, init_guest_run_root};
 use shim_core::elf_loader::{load_guest_exec, CredValues, MAX_EXEC_ARGS, MAX_EXEC_ENVS};
-use shim_core::fakeroot_bridge::init_arena;
+use shim_core::fakeroot_bridge::{init_arena, set_shared_pid1_host_pid};
 use shim_core::handler::{activate_runtime, state_mut};
 use shim_core::proc_net::sync_dns_resolv_conf;
-use shim_core::syscall::{copy_cstr, copy_slice, cstr_len, eq_bytes, fmt_hex64, fmt_u64, log_stderr, sc1};
+use shim_core::syscall::{copy_cstr, copy_slice, cstr_len, eq_bytes, fmt_hex64, fmt_u64, log_stderr, sc0, sc1, sc4};
 
 // Link platform libc solely for CRT startup (`__libc_init`) and leaf `memcpy`/`memset`.
 // All syscalls inside `shim-core` go exclusively through `raw_host_syscall`.
@@ -94,7 +95,7 @@ fn print_usage() {
           \x20                 [--env KEY=VAL]... [--rootfs DIR] [--overlay-lower DIR --overlay-upper DIR]\n\
           \x20                 [--run-dir DIR] [--android-dir DIR] [--preload SO] [--box64 BIN]\n\
           \x20                 [--fakeroot-file PATH] [--fakeroot-fd FD]\n\
-          \x20                 [--clean-env] [--trace-exec] [--no-sysv-trap] [--sync-dns] -- <guest_cmd> [args...]\n",
+          \x20                 [--clean-env] [--pid1] [--trace-exec] [--no-sysv-trap] [--sync-dns] -- <guest_cmd> [args...]\n",
     );
 }
 
@@ -129,6 +130,7 @@ pub extern "C" fn main(
     let mut clean_env = false;
     let mut trace_exec = false;
     let mut trace_syscalls = false;
+    let mut pid1_mode = false;
     let mut rootfs_arg: Option<&[u8]> = None;
     let mut lower_arg: Option<&[u8]> = None;
     let mut upper_arg: Option<&[u8]> = None;
@@ -182,6 +184,8 @@ pub extern "C" fn main(
             do_dns_sync = true;
         } else if eq_bytes(arg, b"--clean-env") {
             clean_env = true;
+        } else if eq_bytes(arg, b"--pid1") {
+            pid1_mode = true;
         } else if eq_bytes(arg, b"--trace-exec") {
             trace_exec = true;
         } else if eq_bytes(arg, b"--trace-syscalls") {
@@ -295,6 +299,19 @@ pub extern "C" fn main(
         }
     }
 
+    if pid1_mode {
+        // Become a real child subreaper so orphaned descendants reparent to virtual PID 1.
+        let _ = unsafe { sc4(SYS_PRCTL, PR_SET_CHILD_SUBREAPER, 1, 0, 0) };
+        let host_pid = unsafe { sc0(SYS_GETPID) } as u32;
+        state.pid_virt.enable(host_pid);
+        state.vfs.pid1_mode = true;
+        state.vfs.pid1_host_pid = host_pid;
+        set_shared_pid1_host_pid(host_pid);
+        let run_dir = &state.vfs.run_dir_host[..state.vfs.run_dir_len];
+        init_cgroup_root(run_dir);
+        init_guest_run_root(run_dir);
+    }
+
     if do_dns_sync {
         sync_dns_resolv_conf(&state.vfs, b"");
     }
@@ -354,6 +371,21 @@ pub extern "C" fn main(
             env_count += 1;
             ei += 1;
         }
+        if pid1_mode && env_count < MAX_EXEC_ENVS {
+            let mut has_container = false;
+            let mut ci = 0usize;
+            while ci < env_count {
+                if env_slices[ci].starts_with(b"container=") {
+                    has_container = true;
+                    break;
+                }
+                ci += 1;
+            }
+            if !has_container {
+                env_slices[env_count] = b"container=droidlinux";
+                env_count += 1;
+            }
+        }
     } else if !envp.is_null() {
         let mut env_i = 0usize;
         while env_count < MAX_EXEC_ENVS {
@@ -400,7 +432,7 @@ pub extern "C" fn main(
     }
 
     // Install SIGSYS handler on 512 KiB sigaltstack + seccomp-BPF filter BEFORE entering guest.
-    if unsafe { activate_runtime(trap_sysv) }.is_err() {
+    if unsafe { activate_runtime(trap_sysv, pid1_mode) }.is_err() {
         log_stderr(b"linuxshim: failed to install sigaltstack/seccomp runtime\n");
         return 4;
     }

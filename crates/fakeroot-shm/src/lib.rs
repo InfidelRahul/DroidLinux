@@ -104,7 +104,7 @@ pub struct SharedArena {
     pub capacity: u32,
     pub default_uid: u32,
     pub default_gid: u32,
-    pub reserved: u32,
+    pub pid1_host_pid: AtomicU32,
     pub entries: [MetaEntry; TABLE_CAPACITY],
 }
 
@@ -145,7 +145,7 @@ impl SharedArena {
         self.capacity = TABLE_CAPACITY as u32;
         self.default_uid = default_uid;
         self.default_gid = default_gid;
-        self.reserved = 0;
+        self.pid1_host_pid = AtomicU32::new(0);
         let mut i = 0;
         while i < TABLE_CAPACITY {
             self.entries[i] = EMPTY_ENTRY;
@@ -202,6 +202,16 @@ impl SharedArena {
                 );
             }
         }
+    }
+
+    #[inline]
+    pub fn set_pid1_host_pid(&self, pid: u32) {
+        self.pid1_host_pid.store(pid, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn pid1_host_pid(&self) -> u32 {
+        self.pid1_host_pid.load(Ordering::Acquire)
     }
 
     /// Look up stored virtual metadata for `(dev, ino)`.
