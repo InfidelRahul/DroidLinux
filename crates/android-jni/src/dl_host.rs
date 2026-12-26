@@ -124,6 +124,12 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
                 *slot = Some(text);
             }
         }
+        HostEvent::LaunchAppRequested { desktop_id } => {
+            append_diag(Some(&ev_log), &format!("dl.launch requested desktop_id={desktop_id}"));
+        }
+        HostEvent::PowerRequested(action) => {
+            append_diag(Some(&ev_log), &format!("dl.power requested action={action:?}"));
+        }
         HostEvent::FrameCommitted { count } => {
             ev_frames.store(count, Ordering::Relaxed);
         }
