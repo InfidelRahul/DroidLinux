@@ -111,6 +111,24 @@ pub fn get_shared_pid1_host_pid() -> u32 {
     }
 }
 
+/// Publish `(host_pid -> virt_uid, virt_gid)` into the shared arena for authentic `SO_PEERCRED`.
+pub fn set_shared_pid_cred(pid: u32, uid: u32, gid: u32) {
+    let ptr = ARENA_PTR.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        unsafe { (*ptr).set_pid_cred(pid, uid, gid) };
+    }
+}
+
+/// Look up a peer process's virtual `(uid, gid)` by real host PID.
+pub fn get_shared_pid_cred(pid: u32) -> Option<(u32, u32)> {
+    let ptr = ARENA_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        unsafe { (*ptr).get_pid_cred(pid) }
+    }
+}
+
 /// Flush the currently attached `fakeroot-shm` arena to `path` (best effort).
 pub fn save_arena(path: &[u8]) -> Result<u32, isize> {
     let ptr = ARENA_PTR.load(Ordering::Acquire);

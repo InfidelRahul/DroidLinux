@@ -32,12 +32,14 @@ const PROT_READ: usize = 0x1;
 const PROT_WRITE: usize = 0x2;
 const MAP_SHARED: usize = 0x1;
 
-const FUTEX_WAIT_PRIVATE: usize = 0 | 128;
-const FUTEX_WAKE_PRIVATE: usize = 1 | 128;
+// Use non-private futex ops because SharedArena is MAP_SHARED across forked processes.
+const FUTEX_WAIT: usize = 0;
+const FUTEX_WAKE: usize = 1;
 
 pub const ARENA_MAGIC: [u8; 4] = *b"DLFR";
 pub const ARENA_VERSION: u32 = 1;
 pub const TABLE_CAPACITY: usize = 4096; // power of two
+pub const PID_CRED_CAPACITY: usize = 1024; // power of two
 pub const MASK_UID: u32 = 0b0001;
 pub const MASK_GID: u32 = 0b0010;
 pub const MASK_MODE: u32 = 0b0100;
@@ -96,6 +98,16 @@ pub const EMPTY_ENTRY: MetaEntry = MetaEntry {
 };
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PidCredEntry {
+    pub pid: u32, // 0 = empty
+    pub uid: u32,
+    pub gid: u32,
+}
+
+pub const EMPTY_PID_CRED: PidCredEntry = PidCredEntry { pid: 0, uid: 0, gid: 0 };
+
+#[repr(C)]
 pub struct SharedArena {
     pub magic: [u8; 4],
     pub version: u32,
@@ -106,6 +118,7 @@ pub struct SharedArena {
     pub default_gid: u32,
     pub pid1_host_pid: AtomicU32,
     pub entries: [MetaEntry; TABLE_CAPACITY],
+    pub pid_creds: [PidCredEntry; PID_CRED_CAPACITY],
 }
 
 pub const ARENA_BYTES: usize = core::mem::size_of::<SharedArena>();
@@ -151,6 +164,11 @@ impl SharedArena {
             self.entries[i] = EMPTY_ENTRY;
             i += 1;
         }
+        let mut k = 0;
+        while k < PID_CRED_CAPACITY {
+            self.pid_creds[k] = EMPTY_PID_CRED;
+            k += 1;
+        }
     }
 
     #[inline]
@@ -173,7 +191,7 @@ impl SharedArena {
                     let _ = dl_fr_syscall(
                         SYS_FUTEX,
                         &self.lock as *const AtomicU32 as usize,
-                        FUTEX_WAIT_PRIVATE,
+                        FUTEX_WAIT,
                         2,
                         0,
                         0,
@@ -194,7 +212,7 @@ impl SharedArena {
                 let _ = dl_fr_syscall(
                     SYS_FUTEX,
                     &self.lock as *const AtomicU32 as usize,
-                    FUTEX_WAKE_PRIVATE,
+                    FUTEX_WAKE,
                     1,
                     0,
                     0,
@@ -212,6 +230,53 @@ impl SharedArena {
     #[inline]
     pub fn pid1_host_pid(&self) -> u32 {
         self.pid1_host_pid.load(Ordering::Acquire)
+    }
+
+    pub fn set_pid_cred(&mut self, pid: u32, uid: u32, gid: u32) {
+        if pid == 0 {
+            return;
+        }
+        self.acquire();
+        let start = (pid.wrapping_mul(0x9E37_79B1) as usize) & (PID_CRED_CAPACITY - 1);
+        let mut i = 0;
+        let mut empty_slot = None;
+        while i < PID_CRED_CAPACITY {
+            let idx = (start + i) & (PID_CRED_CAPACITY - 1);
+            if self.pid_creds[idx].pid == pid {
+                self.pid_creds[idx].uid = uid;
+                self.pid_creds[idx].gid = gid;
+                self.release();
+                return;
+            }
+            if self.pid_creds[idx].pid == 0 && empty_slot.is_none() {
+                empty_slot = Some(idx);
+            }
+            i += 1;
+        }
+        let slot = empty_slot.unwrap_or(start);
+        self.pid_creds[slot] = PidCredEntry { pid, uid, gid };
+        self.release();
+    }
+
+    pub fn get_pid_cred(&self, pid: u32) -> Option<(u32, u32)> {
+        if pid == 0 {
+            return None;
+        }
+        self.acquire();
+        let start = (pid.wrapping_mul(0x9E37_79B1) as usize) & (PID_CRED_CAPACITY - 1);
+        let mut i = 0;
+        let mut res = None;
+        while i < PID_CRED_CAPACITY {
+            let idx = (start + i) & (PID_CRED_CAPACITY - 1);
+            let e = self.pid_creds[idx];
+            if e.pid == pid {
+                res = Some((e.uid, e.gid));
+                break;
+            }
+            i += 1;
+        }
+        self.release();
+        res
     }
 
     /// Look up stored virtual metadata for `(dev, ino)`.
