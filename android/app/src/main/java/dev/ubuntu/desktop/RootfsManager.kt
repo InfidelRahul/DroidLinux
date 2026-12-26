@@ -27,6 +27,14 @@ data class AutoLoginConfig(
     val pamService: String,
 )
 
+data class GpuRuntimeConfig(
+    val path: String,
+    val backend: String,
+    val reason: String,
+    val env: Map<String, String>,
+    val sessionWrapperReady: Boolean,
+)
+
 data class OsBootConfig(
     val name: String,
     val initCmd: List<String>,
@@ -573,6 +581,182 @@ class RootfsManager(private val context: Context) {
         guestPathExists("/usr/lib/systemd/systemd") || guestPathExists("/lib/systemd/systemd")
 
     /**
+     * Checks that the deployed guest rootfs provides the glibc shared libraries required by
+     * the bundled Turnip KGSL Vulkan ICD and Zink Gallium driver.
+     */
+    fun hasTurnipKgslGuestDeps(): Boolean {
+        val required = listOf(
+            "/lib/ld-linux-aarch64.so.1",
+            "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+            "/usr/lib/aarch64-linux-gnu/libdisplay-info.so.3",
+            "/usr/lib/aarch64-linux-gnu/libdrm.so.2",
+            "/usr/lib/aarch64-linux-gnu/libstdc++.so.6",
+            "/usr/lib/aarch64-linux-gnu/libzstd.so.1",
+            "/usr/lib/aarch64-linux-gnu/libwayland-client.so.0",
+            "/usr/lib/aarch64-linux-gnu/dri/zink_dri.so",
+        )
+        return required.all { guestPathExists(it) }
+    }
+
+    /**
+     * Selects Path A (Adreno `/dev/kgsl-3d0` Turnip KGSL + Zink) when supported by both the
+     * device and guest rootfs, or falls back cleanly to Path B (`gpu-host` + software renderer
+     * until full Venus/gfxstream command proxying is implemented).
+     *
+     * Writes runtime-only artifacts under `files/run/gpu/` (and `files/run/guest-run/environment.d/`)
+     * without modifying the guest rootfs.
+     */
+    fun prepareGpuRuntime(
+        kgslRw: Boolean,
+        dmaHeapR: Boolean,
+        maliRw: Boolean,
+        log: (String) -> Unit,
+    ): GpuRuntimeConfig {
+        val gpuDir = File(runDir, "gpu").apply { mkdirs() }
+        runCatching { Os.chmod(gpuDir.absolutePath, 0x1ed) } // 0755
+
+        val soFile = File(gpuDir, "libvulkan_freedreno_kgsl.so")
+        val stampFile = File(gpuDir, ".turnip_kgsl_stamp")
+        val icdFile = File(gpuDir, "turnip_kgsl_icd.json")
+        val assetPath = "gpu/libvulkan_freedreno_kgsl.so"
+        val assetStamp = "mfac-27.0.0-devel-20261129-r2-ubuntu-resolute"
+
+        var usePathA = false
+        var fallbackReason = ""
+        if (!kgslRw) {
+            fallbackReason = if (maliRw) {
+                "/dev/kgsl-3d0 unavailable; Mali detected (Path B Venus/gfxstream proxy pending)"
+            } else {
+                "/dev/kgsl-3d0 unavailable (Path B software fallback)"
+            }
+        } else if (!hasTurnipKgslGuestDeps()) {
+            fallbackReason = "guest rootfs missing glibc Turnip/Zink dependencies (Path B fallback)"
+        } else {
+            runCatching {
+                val upToDate = soFile.isFile && soFile.length() > 1_000_000L &&
+                    stampFile.isFile && stampFile.readText().trim() == assetStamp
+                if (!upToDate) {
+                    val tmp = File(gpuDir, "${soFile.name}.tmp")
+                    context.assets.open(assetPath).use { raw ->
+                        FileOutputStream(tmp).use { out -> raw.copyTo(out) }
+                    }
+                    Os.chmod(tmp.absolutePath, 0x1ed) // 0755
+                    if (!tmp.renameTo(soFile)) {
+                        tmp.copyTo(soFile, overwrite = true)
+                        tmp.delete()
+                    }
+                    Os.chmod(soFile.absolutePath, 0x1ed) // 0755
+                    stampFile.writeText("$assetStamp\n")
+                }
+                icdFile.writeText(
+                    """
+                    {
+                      "file_format_version": "1.0.1",
+                      "ICD": {
+                        "library_path": "/run/android-bridge/gpu/libvulkan_freedreno_kgsl.so",
+                        "api_version": "1.4.368",
+                        "library_arch": "64"
+                      }
+                    }
+                    """.trimIndent() + "\n",
+                )
+                Os.chmod(icdFile.absolutePath, 0x1a4) // 0644
+                usePathA = true
+            }.onFailure { err ->
+                fallbackReason = "failed to extract Turnip KGSL asset (${err.message}); Path B fallback"
+                log("[service] WARNING: $fallbackReason")
+            }
+        }
+
+        val config = if (usePathA) {
+            val env = linkedMapOf(
+                "DROIDLINUX_GPU_PATH" to "A",
+                "VK_DRIVER_FILES" to "/run/android-bridge/gpu/turnip_kgsl_icd.json",
+                "GALLIUM_DRIVER" to "zink",
+                "MESA_LOADER_DRIVER_OVERRIDE" to "zink",
+                "GSK_RENDERER" to "gl",
+            )
+            val reason = if (dmaHeapR) {
+                "kgsl=rw dma_heap=r (Turnip KGSL + Zink)"
+            } else {
+                "kgsl=rw dma_heap=unavailable (Turnip KGSL + Zink; external_memory_fd disabled)"
+            }
+            GpuRuntimeConfig("A", "turnip-zink-kgsl", reason, env, false)
+        } else {
+            icdFile.delete()
+            val env = linkedMapOf(
+                "DROIDLINUX_GPU_PATH" to "B",
+                "LIBGL_ALWAYS_SOFTWARE" to "1",
+                "GSK_RENDERER" to "cairo",
+            )
+            val backend = if (maliRw) "venus-panvk-mali-fallback" else "llvmpipe-software"
+            GpuRuntimeConfig("B", backend, fallbackReason, env, false)
+        }
+
+        val envSh = File(gpuDir, "gpu-env.sh")
+        envSh.writeText(
+            buildString {
+                if (usePathA) {
+                    appendLine("unset LIBGL_ALWAYS_SOFTWARE")
+                } else {
+                    appendLine("unset VK_DRIVER_FILES GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE")
+                }
+                config.env.forEach { (k, v) -> appendLine("export $k=\"$v\"") }
+            },
+        )
+        runCatching { Os.chmod(envSh.absolutePath, 0x1a4) } // 0644
+
+        val envPlain = File(gpuDir, "gpu.env")
+        envPlain.writeText(
+            config.env.entries.joinToString("\n", postfix = "\n") { (k, v) -> "$k=$v" },
+        )
+        runCatching { Os.chmod(envPlain.absolutePath, 0x1a4) } // 0644
+
+        val envDropInDir = File(runDir, "guest-run/environment.d").apply { mkdirs() }
+        val envDropIn = File(envDropInDir, "90-droidlinux-gpu.conf")
+        envDropIn.writeText(
+            config.env.entries.joinToString("\n", postfix = "\n") { (k, v) -> "$k=$v" },
+        )
+        runCatching { Os.chmod(envDropIn.absolutePath, 0x1a4) } // 0644
+
+        // Runtime-only wrapper for legacy rootfs session scripts that hardcode software rendering.
+        val wrapper = File(gpuDir, "droidlinux-session-rt").apply { delete() }
+        var wrapperReady = false
+        val legacySession = overlayFile("/usr/local/bin/droidlinux-gnome-session")
+        if (legacySession != null && legacySession.isFile) {
+            runCatching {
+                val patched = legacySession.readText()
+                    .replace(
+                        "export LIBGL_ALWAYS_SOFTWARE=1",
+                        "if [ -f /run/android-bridge/gpu/gpu-env.sh ]; then . /run/android-bridge/gpu/gpu-env.sh; else export LIBGL_ALWAYS_SOFTWARE=1; fi",
+                    )
+                    .replace(
+                        "export GSK_RENDERER=cairo",
+                        "if [ ! -f /run/android-bridge/gpu/gpu-env.sh ]; then export GSK_RENDERER=cairo; fi",
+                    )
+                wrapper.writeText(patched)
+                Os.chmod(wrapper.absolutePath, 0x1ed) // 0755
+                wrapperReady = true
+            }
+        }
+        return config.copy(sessionWrapperReady = wrapperReady)
+    }
+
+    /** Redirects legacy hardcoded software session scripts to the runtime GPU-aware copy. */
+    fun effectiveSessionCommand(cmd: String, sessionWrapperReady: Boolean): String {
+        if (!sessionWrapperReady) return cmd
+        val trimmed = cmd.trim()
+        return if (trimmed == "/usr/local/bin/droidlinux-gnome-session" ||
+            trimmed == "/usr/local/bin/droidlinux-ubuntu-session" ||
+            trimmed == "/usr/local/bin/droidlinux-session"
+        ) {
+            "/bin/bash /run/android-bridge/gpu/droidlinux-session-rt"
+        } else {
+            cmd
+        }
+    }
+
+    /**
      * Prepare runtime-only `systemd` container overrides inside `files/run/guest-run/systemd/`
      * and bootstrap helpers inside `files/run/` (never modifying the deployed rootfs tarball):
      *  - volatile bounded journald (`Storage=volatile`, `RuntimeMaxUse=16M`)
@@ -587,6 +771,7 @@ class RootfsManager(private val context: Context) {
         defaultUid: Int = 0,
         defaultGid: Int = 0,
         autoLogin: AutoLoginConfig? = null,
+        gpuConfig: GpuRuntimeConfig? = null,
     ) {
         val sdRoot = File(runDir, "guest-run/systemd")
         val sysDir = File(sdRoot, "system").apply { mkdirs() }
@@ -764,8 +949,12 @@ class RootfsManager(private val context: Context) {
                 export GTK_USE_PORTAL=0
                 export ADW_DISABLE_PORTAL=1
                 export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
-                export LIBGL_ALWAYS_SOFTWARE=1
-                export GSK_RENDERER=cairo
+                if [ -f /run/android-bridge/gpu/gpu-env.sh ]; then
+                    . /run/android-bridge/gpu/gpu-env.sh
+                else
+                    export LIBGL_ALWAYS_SOFTWARE=1
+                    export GSK_RENDERER=cairo
+                fi
                 export DROIDLINUX_GDM_READY_FILE="/run/android-bridge/gdm-session-ready"
                 unset DISPLAY SESSION_MANAGER
                 mkdir -p "${'$'}XDG_RUNTIME_DIR" 2>/dev/null || true
@@ -847,12 +1036,17 @@ class RootfsManager(private val context: Context) {
         }
 
         val greetdSystemdConf = File(runDir, "greetd-systemd.toml").apply { delete() }
+        val gpuWrapperReady = gpuConfig?.sessionWrapperReady == true
+        val gpuPropArgs = gpuConfig?.env?.entries
+            ?.joinToString(" ") { (k, v) -> "--property=Environment=$k=$v" }
+            .orEmpty()
         if (hasGreetd) {
             val initialBlock = if (autoLogin != null && autoLogin.pamService == "gdm-autologin") {
+                val initCmd = effectiveSessionCommand(autoLogin.sessionCmd, gpuWrapperReady)
                 """
 
                 [initial_session]
-                command = "${esc(autoLogin.sessionCmd)}"
+                command = "${esc(initCmd)}"
                 user = "${esc(autoLogin.user)}"
                 service = "${esc(autoLogin.pamService)}"
                 """.trimIndent()
@@ -888,6 +1082,7 @@ class RootfsManager(private val context: Context) {
             systemd-run --no-block --unit=dl-user${defaultUid}.service \
                 --property=User=${defaultUser} \
                 --property=Environment=XDG_RUNTIME_DIR=/run/user/${defaultUid} \
+                $gpuPropArgs \
                 /usr/lib/systemd/systemd --user --log-target=null || true
             """.trimIndent()
         } else {
@@ -914,6 +1109,7 @@ class RootfsManager(private val context: Context) {
                     systemd-run --no-block --unit=dl-display.service \
                         --property=Environment=WAYLAND_DISPLAY=/run/android-bridge/wayland-0 \
                         --property=Environment=DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket \
+                        $gpuPropArgs \
                         /usr/sbin/greetd --config /run/android-bridge/greetd-systemd.toml --socket-path /run/greetd.sock || true
                 fi
             """.trimIndent()
@@ -924,7 +1120,8 @@ class RootfsManager(private val context: Context) {
                     --property=Environment=WAYLAND_DISPLAY=/run/android-bridge/wayland-0 \
                     --property=Environment=XDG_RUNTIME_DIR=/run/user/${defaultUid} \
                     --property=Environment=DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket \
-                    /bin/bash /usr/local/bin/droidlinux-session || true
+                    $gpuPropArgs \
+                    ${effectiveSessionCommand("/usr/local/bin/droidlinux-session", gpuWrapperReady)} || true
             """.trimIndent()
             else -> ""
         }

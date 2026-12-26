@@ -13,6 +13,7 @@ android/**/*.apk
 android/**/*.aab
 android/**/jniLibs/arm64-v8a/*.so
 !android/app/src/main/jniLibs/arm64-v8a/.gitkeep
+android/app/src/main/assets/gpu/*.so
 
 # Rootfs images, runtime sockets, and persisted state
 *.tar

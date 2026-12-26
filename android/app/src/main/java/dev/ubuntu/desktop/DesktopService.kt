@@ -20,6 +20,7 @@ import android.view.WindowManager
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Persistent Foreground Service supervising DroidLinux's native runtime processes:
@@ -242,6 +243,11 @@ class DesktopService : Service() {
             val systemBusSock = File(rootfs.runDir, "system_bus_socket").apply { delete() }
             val systemdBusSock = File(rootfs.runDir, "guest-run/dbus/system_bus_socket")
             val systemdBootstrapLog = File(rootfs.runDir, "systemd-bootstrap.log").apply { delete() }
+            val nativeDir = File(applicationInfo.nativeLibraryDir)
+            val gpuBin = File(nativeDir, "libgpuhost.so")
+            val (kgslRw, dmaHeapR, maliRw) = probeGpuDevices(gpuBin)
+            val gpuCfg = rootfs.prepareGpuRuntime(kgslRw, dmaHeapR, maliRw, ::appendLog)
+            appendLog("[service] GPU path=${gpuCfg.path} backend=${gpuCfg.backend} (${gpuCfg.reason})")
             if (useSystemdPid1) {
                 val targetUser = rootfs.resolveDefaultSessionUser()
                 rootfs.prepareSystemdRuntimeOverrides(
@@ -249,13 +255,13 @@ class DesktopService : Service() {
                     defaultUid = targetUser.second,
                     defaultGid = targetUser.third,
                     autoLogin = autoLogin,
+                    gpuConfig = gpuCfg,
                 )
             }
             rootfs.applyMinimalGuestPrep(if (boot.runAsRoot && !seamless) 0 else boot.uid, if (boot.runAsRoot && !seamless) "" else boot.home)
             syncAndroidDns(null)
             registerDnsNetworkCallback()
 
-            val nativeDir = File(applicationInfo.nativeLibraryDir)
             val runDir = rootfs.runDir.absolutePath
             val powerMarker = File(rootfs.runDir, "power_action").apply { delete() }
             val gdmReadyMarker = File(rootfs.runDir, "gdm-session-ready").apply { delete() }
@@ -279,7 +285,6 @@ class DesktopService : Service() {
             appendLog("[service] Wayland compositor listening at $runDir/wayland-0")
 
             // 2. Launch gpu-host proxy if staged
-            val gpuBin = File(nativeDir, "libgpuhost.so")
             if (gpuBin.exists()) {
                 spawn("gpu-host", listOf(gpuBin.absolutePath, "--run-dir", runDir))
             }
@@ -320,7 +325,7 @@ class DesktopService : Service() {
                     vt = "none"
 
                     [initial_session]
-                    command = "${esc(autoLogin.sessionCmd)}"
+                    command = "${esc(rootfs.effectiveSessionCommand(autoLogin.sessionCmd, gpuCfg.sessionWrapperReady))}"
                     user = "${esc(autoLogin.user)}"
                     service = "${esc(autoLogin.pamService)}"
 
@@ -416,6 +421,9 @@ class DesktopService : Service() {
                         add("--home"); add(boot.home)
                     }
                     add("--shell"); add(boot.shell)
+                    gpuCfg.env.forEach { (k, v) ->
+                        add("--env"); add("$k=$v")
+                    }
                     boot.extraEnv.forEach { kv ->
                         add("--env"); add(kv)
                     }
@@ -559,6 +567,33 @@ class DesktopService : Service() {
             }
             flushTraces()
         }
+    }
+
+    private fun probeGpuDevices(gpuBin: File): Triple<Boolean, Boolean, Boolean> {
+        if (gpuBin.exists()) {
+            val probed = runCatching {
+                val proc = ProcessBuilder(gpuBin.absolutePath, "--probe")
+                    .redirectErrorStream(true)
+                    .start()
+                val done = proc.waitFor(3, TimeUnit.SECONDS)
+                if (!done) {
+                    proc.destroyForcibly()
+                    return@runCatching null
+                }
+                val text = proc.inputStream.bufferedReader().readText().trim()
+                if (text.isNotEmpty()) appendLog("[service] GPU probe: $text")
+                Triple(
+                    text.contains("\"kgsl_rw\":true"),
+                    text.contains("\"dma_heap_r\":true"),
+                    text.contains("\"mali_rw\":true"),
+                )
+            }.getOrNull()
+            if (probed != null) return probed
+        }
+        val kgsl = File("/dev/kgsl-3d0")
+        val dmaHeap = File("/dev/dma_heap/system")
+        val mali = File("/dev/mali0")
+        return Triple(kgsl.canRead() && kgsl.canWrite(), dmaHeap.canRead(), mali.canRead() && mali.canWrite())
     }
 
     private fun spawn(

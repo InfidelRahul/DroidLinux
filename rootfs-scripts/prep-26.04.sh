@@ -128,8 +128,12 @@ export GTK_A11Y=none
 export GTK_USE_PORTAL=0
 export ADW_DISABLE_PORTAL=1
 export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/android-bridge/system_bus_socket"
-export LIBGL_ALWAYS_SOFTWARE=1
-export GSK_RENDERER=cairo
+if [ -f /run/android-bridge/gpu/gpu-env.sh ]; then
+    . /run/android-bridge/gpu/gpu-env.sh
+else
+    export LIBGL_ALWAYS_SOFTWARE=1
+    export GSK_RENDERER=cairo
+fi
 unset DISPLAY SESSION_MANAGER
 
 mkdir -p "$XDG_RUNTIME_DIR" /run/dbus /run/android-bridge
