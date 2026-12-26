@@ -40,6 +40,7 @@ class InputHandler {
     private var lastTapX = 0f
     private var lastTapY = 0f
     private var movedDist = 0f
+    private var pendingLeftDown = false
     private var dragging = false
     private var scrollingActive = false
     private var longPressFired = false
@@ -49,7 +50,8 @@ class InputHandler {
     private var lastScrollY = 0f
 
     private val longPressRunnable = Runnable {
-        if (!twoFingerDown && !scrollingActive && !dragging && movedDist < tapSlopPx) {
+        if (pendingLeftDown && !twoFingerDown && !scrollingActive && !dragging && movedDist < tapSlopPx) {
+            pendingLeftDown = false
             longPressFired = true
             NativeBridge.nativePointerMotion(mapX(downX), mapY(downY))
             NativeBridge.nativePointerButton(BTN_RIGHT, true)
@@ -79,6 +81,7 @@ class InputHandler {
     /** Cleanly release any active drags, scroll streams, or timers when switching input modes. */
     fun resetActiveState() {
         mainHandler.removeCallbacks(longPressRunnable)
+        pendingLeftDown = false
         if (dragging) {
             NativeBridge.nativePointerButton(BTN_LEFT, false)
             dragging = false
@@ -119,9 +122,9 @@ class InputHandler {
      * Handles phone touchscreen input:
      *  - `trackpadMode = false` (default `Touch` mode):
      *      * tap -> left-click at finger position
-     *      * long-press -> right-click context menu
-     *      * double-tap-and-hold -> left-drag (move windows/sliders/select text)
-     *      * 1-finger or 2-finger swipe -> smooth natural scroll (`axis_source=finger` + `axis_stop`)
+     *      * 1-finger drag -> left-button drag & drop (windows/icons/sliders/text selection)
+     *      * long-press (hold still) -> right-click context menu
+     *      * 2-finger swipe -> smooth natural scroll (`axis_source=finger` + `axis_stop`)
      *      * 2-finger tap -> right-click
      *  - `trackpadMode = true` (HDMI display or user toggled `Mouse` chip):
      *      * 1-finger move -> accelerated relative cursor
@@ -152,22 +155,19 @@ class InputHandler {
                 twoFingerDown = false
                 twoFingerMoved = false
                 scrollingActive = false
+                pendingLeftDown = true
+                dragging = false
 
                 cursorX = mapX(event.x)
                 cursorY = mapY(event.y)
                 NativeBridge.nativePointerMotion(cursorX, cursorY)
-
-                val nearLastTap = hypot(event.x - lastTapX, event.y - lastTapY) < doubleTapSlopPx
-                if (nearLastTap && (event.eventTime - lastTapUpMs) < doubleTapWindowMs) {
-                    dragging = true
-                    NativeBridge.nativePointerButton(BTN_LEFT, true)
-                } else {
-                    mainHandler.postDelayed(longPressRunnable, LONG_PRESS_MS)
-                }
+                mainHandler.postDelayed(longPressRunnable, LONG_PRESS_MS)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 mainHandler.removeCallbacks(longPressRunnable)
                 if (event.pointerCount >= 2) {
+                    // Cancel pending tap/active drag cleanly so 2-finger scroll never mis-clicks.
+                    pendingLeftDown = false
                     if (dragging) {
                         NativeBridge.nativePointerButton(BTN_LEFT, false)
                         dragging = false
@@ -211,27 +211,18 @@ class InputHandler {
                     movedDist += hypot(dx, dy)
                     if (movedDist > tapSlopPx) {
                         mainHandler.removeCallbacks(longPressRunnable)
+                        if (pendingLeftDown) {
+                            // Start left drag at the initial touch-down position for accurate DnD/sliders.
+                            pendingLeftDown = false
+                            dragging = true
+                            NativeBridge.nativePointerMotion(mapX(downX), mapY(downY))
+                            NativeBridge.nativePointerButton(BTN_LEFT, true)
+                        }
                     }
                     if (dragging) {
                         cursorX = mapX(event.x)
                         cursorY = mapY(event.y)
                         NativeBridge.nativePointerMotion(cursorX, cursorY)
-                    } else if (movedDist > tapSlopPx && (dx != 0f || dy != 0f)) {
-                        // Keep pointer anchored over the view where the swipe began so the
-                        // targeted pane scrolls cleanly (e.g. Settings sidebar vs right panel).
-                        if (!scrollingActive) {
-                            cursorX = mapX(downX)
-                            cursorY = mapY(downY)
-                            NativeBridge.nativePointerMotion(cursorX, cursorY)
-                            scrollingActive = true
-                        }
-                        NativeBridge.nativePointerAxisEx(
-                            -dy.toDouble() * DIRECT_SCROLL_GAIN,
-                            -dx.toDouble() * DIRECT_SCROLL_GAIN,
-                            AXIS_SOURCE_FINGER,
-                            0,
-                            0,
-                        )
                     }
                 }
             }
@@ -260,17 +251,15 @@ class InputHandler {
                     NativeBridge.nativePointerMotion(cursorX, cursorY)
                     NativeBridge.nativePointerButton(BTN_LEFT, false)
                     dragging = false
-                    lastTapUpMs = 0L
-                } else if (!longPressFired && !twoFingerDown && movedDist < tapSlopPx) {
+                } else if (pendingLeftDown && !longPressFired && !twoFingerDown) {
+                    pendingLeftDown = false
                     cursorX = mapX(event.x)
                     cursorY = mapY(event.y)
                     NativeBridge.nativePointerMotion(cursorX, cursorY)
                     NativeBridge.nativePointerButton(BTN_LEFT, true)
                     NativeBridge.nativePointerButton(BTN_LEFT, false)
-                    lastTapUpMs = event.eventTime
-                    lastTapX = event.x
-                    lastTapY = event.y
                 }
+                pendingLeftDown = false
                 twoFingerDown = false
                 twoFingerMoved = false
                 longPressFired = false

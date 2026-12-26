@@ -183,7 +183,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 Toast.makeText(
                     this,
                     if (mouseChipActive) "Trackpad mode: tap click · double-tap-hold drag · 2-finger scroll"
-                    else "Touch mode: direct multi-touch & swipe scroll",
+                    else "Touch mode: 1-finger drag · 2-finger scroll · hold right-click",
                     Toast.LENGTH_SHORT,
                 ).show()
             }
