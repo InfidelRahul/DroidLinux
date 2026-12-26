@@ -1217,6 +1217,35 @@ class RootfsManager(private val context: Context) {
             wantLink.delete()
             Os.symlink("../dl-bootstrap.service", wantLink.absolutePath)
         }
+
+        // Translate systemd poweroff/reboot/halt targets into the host's power_action marker
+        // so DesktopService shuts down cleanly in systemd PID 1 mode (without logind-shim).
+        for ((target, action) in listOf(
+            "poweroff.target" to "poweroff",
+            "halt.target" to "poweroff",
+            "reboot.target" to "reboot",
+        )) {
+            val unitName = "dl-$action-$target.service"
+            File(sysDir, unitName).writeText(
+                """
+                [Unit]
+                Description=DroidLinux Host $action Notification
+                DefaultDependencies=no
+
+                [Service]
+                Type=oneshot
+                ExecStart=/bin/sh -c 'echo $action > /run/android-bridge/power_action'
+                StandardOutput=null
+                StandardError=null
+                """.trimIndent() + "\n",
+            )
+            val tWants = File(sysDir, "$target.wants").apply { mkdirs() }
+            val tLink = File(tWants, unitName)
+            runCatching {
+                tLink.delete()
+                Os.symlink("../$unitName", tLink.absolutePath)
+            }
+        }
     }
 
     private fun userExistsInPasswd(targetUser: String): Boolean {

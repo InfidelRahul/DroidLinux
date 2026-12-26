@@ -111,7 +111,7 @@ class DesktopService : Service() {
             line.contains("Activating service name=") ||
             line.contains("Successfully activated service") ||
             (!line.startsWith("[gdm-shim] ") && line.contains("org.gnome.DisplayManager")) ||
-            line.contains("org.freedesktop.PolicyKit1") ||
+            (!line.startsWith("[linuxshim] [systemd]") && line.contains("org.freedesktop.PolicyKit1")) ||
             line.contains("org.freedesktop.GeoClue2") ||
             line.contains("libvulkan_powervr_mesa.so") ||
             line.contains("pvr_instance.c") ||
@@ -245,7 +245,7 @@ class DesktopService : Service() {
             val systemdBootstrapLog = File(rootfs.runDir, "systemd-bootstrap.log").apply { delete() }
             val nativeDir = File(applicationInfo.nativeLibraryDir)
             val gpuBin = File(nativeDir, "libgpuhost.so")
-            val (kgslRw, dmaHeapR, maliRw) = probeGpuDevices(gpuBin)
+            val (kgslRw, dmaHeapR, maliRw, gpuDeviceName) = probeGpuDevices(gpuBin)
             val gpuCfg = rootfs.prepareGpuRuntime(kgslRw, dmaHeapR, maliRw, ::appendLog)
             appendLog("[service] GPU path=${gpuCfg.path} backend=${gpuCfg.backend} (${gpuCfg.reason})")
             if (useSystemdPid1) {
@@ -489,6 +489,9 @@ class DesktopService : Service() {
                                         add("--rootfs"); add(rootfs.rootfsDir.absolutePath)
                                         add("--auth-uid"); add(launchUid.toString())
                                         add("--ready-file"); add(gdmReadyMarker.absolutePath)
+                                        if (gpuCfg.path == "A" && gpuDeviceName.isNotBlank()) {
+                                            add("--gpu-name"); add(gpuDeviceName)
+                                        }
                                     },
                                     launchUid,
                                     launchGid,
@@ -569,7 +572,14 @@ class DesktopService : Service() {
         }
     }
 
-    private fun probeGpuDevices(gpuBin: File): Triple<Boolean, Boolean, Boolean> {
+    private data class GpuProbeResult(
+        val kgslRw: Boolean,
+        val dmaHeapR: Boolean,
+        val maliRw: Boolean,
+        val deviceName: String,
+    )
+
+    private fun probeGpuDevices(gpuBin: File): GpuProbeResult {
         if (gpuBin.exists()) {
             val probed = runCatching {
                 val proc = ProcessBuilder(gpuBin.absolutePath, "--probe")
@@ -582,10 +592,13 @@ class DesktopService : Service() {
                 }
                 val text = proc.inputStream.bufferedReader().readText().trim()
                 if (text.isNotEmpty()) appendLog("[service] GPU probe: $text")
-                Triple(
+                val devMatch = Regex("\"device\":\"([^\"]+)\"").find(text)?.groupValues?.get(1).orEmpty()
+                val cleanDev = if (devMatch == "unavailable") "" else devMatch
+                GpuProbeResult(
                     text.contains("\"kgsl_rw\":true"),
                     text.contains("\"dma_heap_r\":true"),
                     text.contains("\"mali_rw\":true"),
+                    cleanDev,
                 )
             }.getOrNull()
             if (probed != null) return probed
@@ -593,7 +606,7 @@ class DesktopService : Service() {
         val kgsl = File("/dev/kgsl-3d0")
         val dmaHeap = File("/dev/dma_heap/system")
         val mali = File("/dev/mali0")
-        return Triple(kgsl.canRead() && kgsl.canWrite(), dmaHeap.canRead(), mali.canRead() && mali.canWrite())
+        return GpuProbeResult(kgsl.canRead() && kgsl.canWrite(), dmaHeap.canRead(), mali.canRead() && mali.canWrite(), "")
     }
 
     private fun spawn(
