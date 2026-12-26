@@ -2172,6 +2172,21 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
         }
         SYS_FSTATFS => {
             let rc = sc2(SYS_FSTATFS, a[0], a[1]);
+            // Android 15 SELinux denies fstatfs(pidfd) with -EACCES, causing systemd/pam_systemd
+            // to abort session registration (PAM_SYSTEM_ERR) instead of falling back to no pidfs.
+            if rc == -EACCES && (a[0] as i32) >= 0 {
+                let mut fdp = [0u8; 64];
+                let mut nbuf = [0u8; 20];
+                let ds = fmt_u64(a[0] as u64, &mut nbuf);
+                fdp[..14].copy_from_slice(b"/proc/self/fd/");
+                fdp[14..14 + ds.len()].copy_from_slice(ds);
+                fdp[14 + ds.len()] = 0;
+                let mut dtarget = [0u8; 64];
+                let dn = sc4(SYS_READLINKAT, AT_FDCWD as usize, fdp.as_ptr() as usize, dtarget.as_mut_ptr() as usize, dtarget.len());
+                if dn > 0 && starts_with(&dtarget[..dn as usize], b"anon_inode:[pidfd]") {
+                    return (-EOPNOTSUPP, false);
+                }
+            }
             if rc == 0 && a[1] != 0 && state.pid_virt.enabled && (a[0] as i32) >= 0 {
                 let mut fdp = [0u8; 64];
                 let mut nbuf = [0u8; 20];
