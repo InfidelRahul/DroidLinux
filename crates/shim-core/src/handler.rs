@@ -297,6 +297,76 @@ fn patch_stat_inner(st: &mut Stat, state: &ShimState, fallback: (u32, u32)) {
     st.st_gid = fallback.1;
 }
 
+fn shadow_lock_base(guest_path: &[u8]) -> Option<&'static [u8]> {
+    const BASES: &[&[u8]] = &[
+        b"/etc/passwd",
+        b"/etc/group",
+        b"/etc/shadow",
+        b"/etc/gshadow",
+    ];
+    for base in BASES {
+        if let Some(rest) = guest_path.strip_prefix(*base) {
+            if let Some(digits) = rest.strip_prefix(b".") {
+                if !digits.is_empty() && digits.iter().all(|&b| b.is_ascii_digit()) {
+                    return Some(*base);
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe fn files_match_small(path_a: *const u8, path_b: *const u8) -> bool {
+    let fda = sc4(SYS_OPENAT, AT_FDCWD as usize, path_a as usize, O_RDONLY | O_CLOEXEC, 0);
+    if fda < 0 {
+        return false;
+    }
+    let fdb = sc4(SYS_OPENAT, AT_FDCWD as usize, path_b as usize, O_RDONLY | O_CLOEXEC, 0);
+    if fdb < 0 {
+        let _ = sc1(SYS_CLOSE, fda as usize);
+        return false;
+    }
+    let mut ba = [0u8; 64];
+    let mut bb = [0u8; 64];
+    let na = sc3(SYS_READ, fda as usize, ba.as_mut_ptr() as usize, ba.len());
+    let nb = sc3(SYS_READ, fdb as usize, bb.as_mut_ptr() as usize, bb.len());
+    let _ = sc1(SYS_CLOSE, fda as usize);
+    let _ = sc1(SYS_CLOSE, fdb as usize);
+    na > 0 && na == nb && (na as usize) < ba.len() && eq_bytes(&ba[..na as usize], &bb[..nb as usize])
+}
+
+/// When Android SELinux forces `linkat` into copy-fallback, shadow-utils
+/// (`groupadd`, `useradd`, `chpasswd`) checks `st_nlink == 2` on
+/// `/etc/{passwd,group,shadow,gshadow}.<pid>` after linking to `.lock`.
+/// Report `st_nlink = 2` only when the corresponding `.lock` file holds the
+/// exact same short PID payload, preserving mutual exclusion.
+unsafe fn maybe_patch_shadow_lock_nlink(
+    st: &mut Stat,
+    guest_path: &[u8],
+    host_path_cstr: &[u8],
+) {
+    if st.st_nlink != 1 || (st.st_mode & S_IFMT) != S_IFREG || st.st_size <= 0 || st.st_size >= 64 {
+        return;
+    }
+    let Some(_lock_guest_base) = shadow_lock_base(guest_path) else {
+        return;
+    };
+    let hlen = host_path_cstr.iter().position(|&b| b == 0).unwrap_or(host_path_cstr.len());
+    let Some(dot_pos) = host_path_cstr[..hlen].iter().rposition(|&b| b == b'.') else {
+        return;
+    };
+    let mut lock_host = [0u8; PATH_MAX_LEN];
+    if dot_pos + b".lock".len() + 1 > lock_host.len() {
+        return;
+    }
+    lock_host[..dot_pos].copy_from_slice(&host_path_cstr[..dot_pos]);
+    lock_host[dot_pos..dot_pos + b".lock".len()].copy_from_slice(b".lock");
+    lock_host[dot_pos + b".lock".len()] = 0;
+    if files_match_small(host_path_cstr.as_ptr(), lock_host.as_ptr()) {
+        st.st_nlink = 2;
+    }
+}
+
 #[inline]
 fn patch_stat_path(st: &mut Stat, state: &ShimState, guest_path: &[u8]) {
     let fallback = default_unrecorded_owner(Some(guest_path), state);
@@ -1784,7 +1854,11 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                     }
                     Ok((ResolvedKind::HostPath, _, glen)) => {
                         let rc = sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2], flags);
-                        if rc == 0 && a[2] != 0 { patch_stat_path(&mut *(a[2] as *mut Stat), state, &g1[..glen]); }
+                        if rc == 0 && a[2] != 0 {
+                            let st_ref = &mut *(a[2] as *mut Stat);
+                            patch_stat_path(st_ref, state, &g1[..glen]);
+                            maybe_patch_shadow_lock_nlink(st_ref, &g1[..glen], &h1);
+                        }
                         rc
                     }
                     Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId | ResolvedKind::ProcHostname | ResolvedKind::ProcStatus(_) | ResolvedKind::ProcSysConst(_) | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv, _, _)) => {
