@@ -602,6 +602,28 @@ class RootfsManager(private val context: Context) {
             """.trimIndent() + "\n",
         )
 
+        // Runtime-only polkit rule in /run/polkit-1/rules.d/ (leaves rootfs /etc untouched).
+        // Unrooted Android has no udev/VT seat0 so logind may mark sessions inactive; keep
+        // real password auth (AUTH_ADMIN_KEEP) enabled for sudo/admin users instead of
+        // failing closed to "Some settings can't be unlocked".
+        val polkitRulesDir = File(runDir, "guest-run/polkit-1/rules.d").apply { mkdirs() }
+        val polkitRuleFile = File(polkitRulesDir, "50-droidlinux-local.rules")
+        polkitRuleFile.writeText(
+            """
+            polkit.addRule(function(action, subject) {
+                if ((subject.isInGroup("sudo") || subject.isInGroup("admin")) &&
+                    (action.id.indexOf("org.gnome.controlcenter.") === 0 ||
+                     action.id.indexOf("org.freedesktop.accounts.") === 0 ||
+                     action.id.indexOf("org.freedesktop.locale1.") === 0 ||
+                     action.id.indexOf("org.freedesktop.timedate1.") === 0 ||
+                     action.id.indexOf("org.freedesktop.hostname1.") === 0)) {
+                    return polkit.Result.AUTH_ADMIN_KEEP;
+                }
+            });
+            """.trimIndent() + "\n",
+        )
+        runCatching { Os.chmod(polkitRuleFile.absolutePath, 0x1a4) } // 0644
+
         // Global runtime drop-in clears sandboxing directives unsupported on unrooted Android.
         val noSandboxConf = """
             [Service]
@@ -927,6 +949,13 @@ class RootfsManager(private val context: Context) {
                 systemd-run --no-block --unit=dl-logind.service \
                     --property=Type=dbus --property=BusName=org.freedesktop.login1 \
                     /usr/lib/systemd/systemd-logind || true
+            fi
+            if [ -x /usr/lib/polkit-1/polkitd ]; then
+                systemctl start polkit-agent-helper.socket 2>/dev/null || true
+                echo "[systemd] starting dl-polkit.service"
+                systemd-run --no-block --unit=dl-polkit.service \
+                    --property=Type=dbus --property=BusName=org.freedesktop.PolicyKit1 \
+                    /usr/lib/polkit-1/polkitd --no-debug --log-level=notice || true
             fi
             if [ -x /usr/libexec/accounts-daemon ]; then
                 echo "[systemd] starting dl-accounts.service"
