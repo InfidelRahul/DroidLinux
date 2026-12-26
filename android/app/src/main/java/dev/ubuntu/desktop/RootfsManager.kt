@@ -704,6 +704,8 @@ class RootfsManager(private val context: Context) {
             "systemd-binfmt.service", "systemd-pstore.service", "systemd-random-seed.service",
             "systemd-journal-flush.service", "systemd-hwdb-update.service", "systemd-firstboot.service",
             "systemd-hostnamed.service", "systemd-timedated.service", "systemd-localed.service",
+            "dbus-org.freedesktop.hostname1.service", "dbus-org.freedesktop.timedate1.service",
+            "dbus-org.freedesktop.locale1.service",
             "systemd-user-sessions.service",
             "openvpn.service", "cron.service", "anacron.service", "gdm.service", "gdm3.service",
             "getty@.service", "serial-getty@.service", "console-getty.service",
@@ -712,6 +714,7 @@ class RootfsManager(private val context: Context) {
             "modprobe@.service", "kmod-static-nodes.service", "ldconfig.service",
             "colord.service", "switcheroo-control.service", "power-profiles-daemon.service",
             "udisks2.service", "upower.service", "thermald.service", "bluetooth.service",
+            "fprintd.service", "fwupd.service",
         )
         for (unit in maskedUnits) {
             val link = File(sysDir, unit)
@@ -943,12 +946,14 @@ class RootfsManager(private val context: Context) {
                 exit 1
             fi
             echo "[systemd] dbus.service ready (state=$(systemctl is-system-running || true))"
+            wait_bus_names=""
             if [ "$(readlink -f /etc/systemd/system/systemd-logind.service 2>/dev/null || true)" = "/dev/null" ] && \
                [ -x /usr/lib/systemd/systemd-logind ]; then
                 echo "[systemd] starting dl-logind.service (image masked systemd-logind.service)"
                 systemd-run --no-block --unit=dl-logind.service \
                     --property=Type=dbus --property=BusName=org.freedesktop.login1 \
                     /usr/lib/systemd/systemd-logind || true
+                wait_bus_names="${'$'}wait_bus_names org.freedesktop.login1"
             fi
             if [ -x /usr/lib/polkit-1/polkitd ]; then
                 systemctl start polkit-agent-helper.socket 2>/dev/null || true
@@ -956,6 +961,7 @@ class RootfsManager(private val context: Context) {
                 systemd-run --no-block --unit=dl-polkit.service \
                     --property=Type=dbus --property=BusName=org.freedesktop.PolicyKit1 \
                     /usr/lib/polkit-1/polkitd --no-debug --log-level=notice || true
+                wait_bus_names="${'$'}wait_bus_names org.freedesktop.PolicyKit1"
             fi
             if [ -x /usr/libexec/accounts-daemon ]; then
                 echo "[systemd] starting dl-accounts.service"
@@ -963,6 +969,22 @@ class RootfsManager(private val context: Context) {
                     --property=Type=dbus --property=BusName=org.freedesktop.Accounts \
                     /usr/libexec/accounts-daemon || true
             fi
+            # Wait briefly for logind and polkitd before starting the display session so
+            # desktop shells (e.g. GNOME Shell polkitAgent) can register their auth agent on boot.
+            for svc in ${'$'}wait_bus_names; do
+                w=0
+                while [ "${'$'}w" -lt 30 ]; do
+                    if gdbus call --system --dest org.freedesktop.DBus \
+                        --object-path /org/freedesktop/DBus \
+                        --method org.freedesktop.DBus.NameHasOwner \
+                        "${'$'}svc" 2>/dev/null | grep -q "true"; then
+                        echo "[systemd] ${'$'}svc ready"
+                        break
+                    fi
+                    sleep 0.1
+                    w=$((w + 1))
+                done
+            done
             $userStartBlock
             j=0
             while [ "${'$'}j" -lt 50 ]; do
