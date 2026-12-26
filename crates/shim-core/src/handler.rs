@@ -1106,6 +1106,7 @@ unsafe fn link_copy_fallback(
     d1: i32,
     h1: &[u8; PATH_MAX_LEN],
     empty_src: bool,
+    follow_src: bool,
     d2: i32,
     h2: &[u8; PATH_MAX_LEN],
 ) -> isize {
@@ -1113,7 +1114,11 @@ unsafe fn link_copy_fallback(
     let src_rc = if empty_src {
         sc2(SYS_FSTAT, d1 as usize, &mut st as *mut Stat as usize)
     } else {
-        sc4(SYS_NEWFSTATAT, d1 as usize, h1.as_ptr() as usize, &mut st as *mut Stat as usize, AT_SYMLINK_NOFOLLOW)
+        // Respect AT_SYMLINK_FOLLOW so systemd's O_TMPFILE + linkat("/proc/self/fd/<fd>", ...,
+        // dst, AT_SYMLINK_FOLLOW) copies the regular file instead of creating a broken symlink
+        // to "#<inode> (deleted)" (which broke /run/systemd/sessions/* for logind/polkit).
+        let stat_flags = if follow_src { 0 } else { AT_SYMLINK_NOFOLLOW };
+        sc4(SYS_NEWFSTATAT, d1 as usize, h1.as_ptr() as usize, &mut st as *mut Stat as usize, stat_flags)
     };
     if src_rc < 0 {
         return src_rc;
@@ -2014,7 +2019,14 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                     // Android SELinux blocks hardlinks (`linkat`) with -EACCES/-EPERM; fall back
                     // to copying the file (or recreating symlink) so dpkg status-old & .deb hardlinks work.
                     if rc == -EACCES || rc == -EPERM || rc == -EXDEV {
-                        link_copy_fallback(d1 as i32, &h1, (lflags & AT_EMPTY_PATH) != 0, d2 as i32, &h2)
+                        link_copy_fallback(
+                            d1 as i32,
+                            &h1,
+                            (lflags & AT_EMPTY_PATH) != 0,
+                            (lflags & AT_SYMLINK_FOLLOW) != 0,
+                            d2 as i32,
+                            &h2,
+                        )
                     } else {
                         rc
                     }
