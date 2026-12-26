@@ -1275,9 +1275,6 @@ class RootfsManager(private val context: Context) {
                     echo "[systemd] gdm-u60578-run: $(ls -la /run/user/60578 2>&1 | tr '\n' ';')"
                     echo "[systemd] gdm-c1-procs: $(for p in $(cat /sys/fs/cgroup/apps/*/*/user.slice/user-60578.slice/session-*.scope/cgroup.procs 2>/dev/null | sort -u); do echo -n "${'$'}p:$(cat /proc/${'$'}p/comm 2>/dev/null) "; done)"
                     echo "[systemd] gdm-c1-st: $(loginctl session-status c1 2>&1 | head -n 15 | tr '\n' ';')"
-                    echo "[systemd] gdm-u-state: $(gdbus call --address=unix:path=/run/user/60578/bus --dest org.freedesktop.systemd1 --object-path /org/freedesktop/systemd1 --method org.freedesktop.DBus.Properties.Get org.freedesktop.systemd1.Manager SystemState 2>&1)"
-                    echo "[systemd] gdm-u-jobs: $(gdbus call --address=unix:path=/run/user/60578/bus --dest org.freedesktop.systemd1 --object-path /org/freedesktop/systemd1 --method org.freedesktop.systemd1.Manager.ListJobs 2>&1 | head -c 400)"
-                    echo "[systemd] gdm-u-failed: $(gdbus call --address=unix:path=/run/user/60578/bus --dest org.freedesktop.systemd1 --object-path /org/freedesktop/systemd1 --method org.freedesktop.systemd1.Manager.ListUnitsFiltered "['failed','activating','deactivating']" 2>&1 | head -c 400)"
                     echo "[systemd] gdm-dbg-lines: $(wc -l < /run/android-bridge/gdm-debug.log 2>/dev/null || echo 0)"
                     if [ -s /run/android-bridge/gdm-debug.log ]; then
                         grep -v -E 'libselinux|PR_SET_MM|Reading /|: setting ' /run/android-bridge/gdm-debug.log | tail -n 35 | sed 's/^/[systemd] gd: /' || true
