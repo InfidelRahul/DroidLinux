@@ -917,6 +917,93 @@ unsafe fn close_cloexec_fds(state: &mut ShimState) {
     }
 }
 
+extern "C" fn exit_sibling_thread(_sig: i32) {
+    unsafe {
+        let _ = sc1(SYS_EXIT, 0);
+    }
+}
+
+/// Emulate Linux `de_thread()` during userspace `execve(2)`: terminate all sibling
+/// threads before unmapping the previous guest ELF (otherwise live GLib/dconf worker
+/// threads in processes like `gnome-session` fault immediately with SIGSEGV).
+unsafe fn terminate_other_threads() {
+    const SIG_EXEC_EXIT: usize = 60;
+    const SYS_NANOSLEEP: usize = 101;
+    let self_pid = sc0(SYS_GETPID);
+    let self_tid = sc0(SYS_GETTID);
+    if self_pid <= 0 || self_tid <= 0 {
+        return;
+    }
+
+    let mut installed = false;
+    let mut round = 0usize;
+    while round < 40 {
+        round += 1;
+        let dirfd = sc4(
+            SYS_OPENAT,
+            AT_FDCWD as usize,
+            b"/proc/self/task\0".as_ptr() as usize,
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+            0,
+        );
+        if dirfd < 0 {
+            return;
+        }
+        let mut found_other = false;
+        let mut buf = [0u8; 2048];
+        loop {
+            let n = sc3(SYS_GETDENTS64, dirfd as usize, buf.as_mut_ptr() as usize, buf.len());
+            if n <= 0 {
+                break;
+            }
+            let n = n as usize;
+            let mut pos = 0usize;
+            while pos + 19 < n {
+                let reclen = core::ptr::read_unaligned(buf.as_ptr().add(pos + 16) as *const u16) as usize;
+                if reclen == 0 || pos + reclen > n {
+                    break;
+                }
+                let name_ptr = buf.as_ptr().add(pos + 19);
+                let max_name = reclen - 19;
+                let mut name_len = 0usize;
+                while name_len < max_name && *name_ptr.add(name_len) != 0 {
+                    name_len += 1;
+                }
+                let name = core::slice::from_raw_parts(name_ptr, name_len);
+                if let Some(tid) = parse_fd_name(name) {
+                    if tid as isize != self_tid {
+                        if !installed {
+                            let act = KernelSigAction {
+                                sa_handler: exit_sibling_thread as *const () as usize,
+                                sa_flags: 0,
+                                sa_restorer: 0,
+                                sa_mask: 0,
+                            };
+                            let _ = sc4(
+                                SYS_RT_SIGACTION,
+                                SIG_EXEC_EXIT,
+                                &act as *const KernelSigAction as usize,
+                                0,
+                                8,
+                            );
+                            installed = true;
+                        }
+                        let _ = sc3(SYS_TGKILL, self_pid as usize, tid as usize, SIG_EXEC_EXIT);
+                        found_other = true;
+                    }
+                }
+                pos += reclen;
+            }
+        }
+        let _ = sc1(SYS_CLOSE, dirfd as usize);
+        if !found_other {
+            break;
+        }
+        let ts: [i64; 2] = [0, 1_000_000]; // 1ms
+        let _ = sc2(SYS_NANOSLEEP, ts.as_ptr() as usize, 0);
+    }
+}
+
 /// Emulate Linux `execve(2)` signal-disposition reset: every caught handler
 /// (anything other than `SIG_DFL=0` or `SIG_IGN=1`) points into the old ELF
 /// image and would SIGSEGV once unmapped (e.g. parent `SIGCHLD` handlers in
@@ -1032,6 +1119,7 @@ fn do_execve(
         egid: state.creds.egid,
     };
 
+    state.loader.pre_unmap_hook = Some(terminate_other_threads);
     match load_guest_exec(
         &mut state.vfs,
         &mut state.loader,

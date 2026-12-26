@@ -37,6 +37,7 @@ pub struct LoaderState {
     pub preload_len: usize,
     pub saved_auxv: [u8; MAX_SAVED_AUXV_BYTES],
     pub saved_auxv_len: usize,
+    pub pre_unmap_hook: Option<unsafe fn()>,
 }
 
 impl LoaderState {
@@ -52,6 +53,7 @@ impl LoaderState {
             preload_len: 0,
             saved_auxv: [0u8; MAX_SAVED_AUXV_BYTES],
             saved_auxv_len: 0,
+            pre_unmap_hook: None,
         }
     }
 
@@ -79,6 +81,9 @@ impl LoaderState {
     }
 
     fn commit_ranges(&mut self) {
+        if let Some(hook) = self.pre_unmap_hook {
+            unsafe { hook(); }
+        }
         // Release previous guest image segments that do NOT overlap any newly mapped segment
         // (self-execve of an ET_EXEC binary reuses the same virtual address!).
         let mut i = 0;
