@@ -1073,6 +1073,13 @@ class RootfsManager(private val context: Context) {
                 StandardError=append:/run/android-bridge/gdm-debug.log
                 """.trimIndent() + "\n",
             )
+            File(File(userDir, "gnome-session-monitor.service.d").apply { mkdirs() }, "20-droidlinux.conf").writeText(
+                """
+                [Service]
+                StandardOutput=append:/run/android-bridge/gdm-debug.log
+                StandardError=append:/run/android-bridge/gdm-debug.log
+                """.trimIndent() + "\n",
+            )
             File(userDir, "dl-mutter-devkit@.service").writeText(
                 """
                 [Unit]
@@ -1091,6 +1098,7 @@ class RootfsManager(private val context: Context) {
             File(sysDir, "gdm.service.d").deleteRecursively()
             File(userDir, "org.gnome.Shell@.service.d").deleteRecursively()
             File(userDir, "gnome-session-manager@.service.d").deleteRecursively()
+            File(userDir, "gnome-session-monitor.service.d").deleteRecursively()
             File(userDir, "dl-mutter-devkit@.service").delete()
         }
 
