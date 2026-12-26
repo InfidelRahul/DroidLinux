@@ -26,5 +26,20 @@ cp "$OUT_DIR/gpu-host"               "$JNI_DIR/libgpuhost.so"
 cp "$OUT_DIR/logind-shim"            "$JNI_DIR/liblogindshim.so"
 chmod 755 "$JNI_DIR"/*.so
 
+# Optionally stage Linux-ABI guest `dl-session` (never stage the Android Bionic binary).
+DL_SESSION_SRC="$ROOT/../dl-desktop/target/linux-deps/dl-session"
+if [[ -f "$DL_SESSION_SRC" ]]; then
+    if readelf -dW "$DL_SESSION_SRC" 2>/dev/null | grep -q '\[libc\.so\]'; then
+        echo "WARN: skipping $DL_SESSION_SRC (links Android Bionic libc.so; build via dl-desktop/scripts/build-dl-session-linux.sh)" >&2
+    else
+        mkdir -p "$ROOT/android/app/src/main/assets/dl"
+        cp "$DL_SESSION_SRC" "$ROOT/android/app/src/main/assets/dl/dl-session"
+        chmod 755 "$ROOT/android/app/src/main/assets/dl/dl-session"
+        echo "==> Staged Linux-ABI dl-session asset into android/app/src/main/assets/dl/dl-session"
+    fi
+else
+    echo "==> Note: no Linux-ABI dl-session at $DL_SESSION_SRC (DesktopService falls back to dl-session.sh)"
+fi
+
 echo "==> Staged libraries in $JNI_DIR:"
 ls -lh "$JNI_DIR"/*.so

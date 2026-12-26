@@ -613,6 +613,51 @@ class RootfsManager(private val context: Context) {
         return config
     }
 
+    /**
+     * Extracts the optional Linux-ABI `dl/dl-session` APK asset into `files/run/dl/dl-session`
+     * without modifying the guest rootfs. Returns `null` when the asset is absent or invalid.
+     */
+    fun prepareDlSessionRuntime(log: (String) -> Unit): File? {
+        val assetPath = "dl/dl-session"
+        val hasAsset = runCatching {
+            context.assets.list("dl")?.contains("dl-session") == true
+        }.getOrDefault(false)
+        if (!hasAsset) return null
+
+        val dlDir = File(runDir, "dl").apply { mkdirs() }
+        runCatching { Os.chmod(dlDir.absolutePath, 0x1ed) } // 0755
+        val dest = File(dlDir, "dl-session")
+        val tmp = File(dlDir, "dl-session.tmp")
+
+        return runCatching {
+            context.assets.open(assetPath).use { input ->
+                FileOutputStream(tmp).use { output -> input.copyTo(output) }
+            }
+            val header = ByteArray(4)
+            val read = FileInputStream(tmp).use { it.read(header) }
+            val isElf = read == 4 &&
+                header[0] == 0x7f.toByte() &&
+                header[1] == 'E'.code.toByte() &&
+                header[2] == 'L'.code.toByte() &&
+                header[3] == 'F'.code.toByte()
+            if (!isElf) {
+                tmp.delete()
+                log("[service] WARN: bundled assets/$assetPath is not a valid ELF binary")
+                return null
+            }
+            Os.chmod(tmp.absolutePath, 0x1ed) // 0755
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+            }
+            Os.chmod(dest.absolutePath, 0x1ed) // 0755
+            dest
+        }.onFailure { err ->
+            tmp.delete()
+            log("[service] WARN: failed to extract assets/$assetPath: ${err.message}")
+        }.getOrNull()
+    }
+
     private fun parseMultiKeyValue(file: File?, targetKey: String): List<String> {
         if (file == null || !file.isFile) return emptyList()
         val out = mutableListOf<String>()

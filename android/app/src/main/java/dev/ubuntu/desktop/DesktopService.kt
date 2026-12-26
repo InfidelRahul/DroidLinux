@@ -245,6 +245,8 @@ class DesktopService : Service() {
 
             val runDir = rootfs.runDir.absolutePath
             val powerMarker = File(rootfs.runDir, "power_action").apply { delete() }
+            File(rootfs.runDir, "dl-launcher.sock").delete()
+            File(rootfs.runDir, "dl-session.sh").delete()
             val waylandTrace = File(rootfs.runDir, "wayland.log").apply { delete() }
             val sandboxTrace = File(rootfs.runDir, "sandbox.log").apply { delete() }
 
@@ -268,10 +270,32 @@ class DesktopService : Service() {
 
             // 3. Launch Linux guest inside linuxshim — OS owns packages, login, session, and desktop.
             val shimBin = File(nativeDir, "liblinuxshim.so")
+            val dlSessionBin = rootfs.prepareDlSessionRuntime(::appendLog)
+            val sessionEnv = linkedMapOf(
+                "PATH" to "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "XDG_RUNTIME_DIR" to "/run/user/$launchUid",
+                "WAYLAND_DISPLAY" to "/run/android-bridge/wayland-0",
+                "XDG_SESSION_TYPE" to "wayland",
+                "XDG_CURRENT_DESKTOP" to "DL",
+                "XDG_DATA_DIRS" to "/usr/local/share:/usr/share",
+                "GDK_BACKEND" to "wayland",
+                "QT_QPA_PLATFORM" to "wayland",
+                "MOZ_ENABLE_WAYLAND" to "1",
+                "DBUS_SYSTEM_BUS_ADDRESS" to "unix:path=/run/android-bridge/system_bus_socket",
+                "DBUS_SESSION_BUS_ADDRESS" to "unix:path=/run/user/$launchUid/bus",
+            )
             val sessionScript = File(rootfs.runDir, "dl-session.sh")
             val effectiveGuestCmd = if (seamless && !appCmd.isNullOrBlank()) {
                 listOf(boot.shell, "-lc", appCmd)
+            } else if (dlSessionBin != null) {
+                appendLog("[service] Using Rust dl-session daemon (/run/android-bridge/dl/dl-session)")
+                listOf(
+                    "/run/android-bridge/dl/dl-session",
+                    "--run-dir", "/run/android-bridge",
+                    "--no-shell",
+                )
             } else {
+                appendLog("[service] dl-session asset not bundled; using fallback dl-session.sh")
                 sessionScript.writeText(
                     """
                     #!/bin/bash
@@ -357,6 +381,9 @@ class DesktopService : Service() {
                     add("--user"); add(launchUser)
                     add("--home"); add(launchHome)
                     add("--shell"); add(boot.shell)
+                    sessionEnv.forEach { (k, v) ->
+                        add("--env"); add("$k=$v")
+                    }
                     gpuCfg.env.forEach { (k, v) ->
                         add("--env"); add("$k=$v")
                     }
@@ -457,7 +484,7 @@ class DesktopService : Service() {
                 }
                 if (powerMarker.exists()) {
                     val action = powerMarker.readText().trim()
-                    appendLog("[service] Power action from logind-shim: $action")
+                    appendLog("[service] Power action requested: $action")
                     flushTraces()
                     stopDesktop()
                     stopSelf()
