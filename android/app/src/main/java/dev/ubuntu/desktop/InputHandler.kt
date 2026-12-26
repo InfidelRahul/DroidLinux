@@ -26,6 +26,9 @@ class InputHandler {
     private var maxH = 1080.0
     private var viewW = 1920.0
     private var viewH = 1080.0
+    private var tapSlopPx = DEFAULT_TAP_SLOP_PX
+    private var doubleTapSlopPx = DEFAULT_DOUBLE_TAP_SLOP_PX
+    private var doubleTapWindowMs = DEFAULT_DOUBLE_TAP_WINDOW_MS
 
     // Shared gesture state
     private var downX = 0f
@@ -46,7 +49,7 @@ class InputHandler {
     private var lastScrollY = 0f
 
     private val longPressRunnable = Runnable {
-        if (!twoFingerDown && !scrollingActive && !dragging && movedDist < TAP_SLOP_PX) {
+        if (!twoFingerDown && !scrollingActive && !dragging && movedDist < tapSlopPx) {
             longPressFired = true
             NativeBridge.nativePointerMotion(mapX(downX), mapY(downY))
             NativeBridge.nativePointerButton(BTN_RIGHT, true)
@@ -64,6 +67,13 @@ class InputHandler {
     fun setViewBounds(width: Int, height: Int) {
         viewW = width.coerceAtLeast(1).toDouble()
         viewH = height.coerceAtLeast(1).toDouble()
+    }
+
+    /** Align touch/drag thresholds with Android display density while keeping clicks distinct. */
+    fun configureTouchThresholds(touchSlop: Float, doubleTapSlop: Float, doubleTapTimeoutMs: Long) {
+        tapSlopPx = touchSlop.coerceIn(24f, 48f)
+        doubleTapSlopPx = (doubleTapSlop * 0.6f).coerceIn(110f, 200f)
+        doubleTapWindowMs = doubleTapTimeoutMs.coerceIn(380L, 500L)
     }
 
     /** Cleanly release any active drags, scroll streams, or timers when switching input modes. */
@@ -147,8 +157,8 @@ class InputHandler {
                 cursorY = mapY(event.y)
                 NativeBridge.nativePointerMotion(cursorX, cursorY)
 
-                val nearLastTap = hypot(event.x - lastTapX, event.y - lastTapY) < DOUBLE_TAP_SLOP_PX
-                if (nearLastTap && (event.eventTime - lastTapUpMs) < DOUBLE_TAP_WINDOW_MS) {
+                val nearLastTap = hypot(event.x - lastTapX, event.y - lastTapY) < doubleTapSlopPx
+                if (nearLastTap && (event.eventTime - lastTapUpMs) < doubleTapWindowMs) {
                     dragging = true
                     NativeBridge.nativePointerButton(BTN_LEFT, true)
                 } else {
@@ -180,7 +190,7 @@ class InputHandler {
                     lastScrollX = midX
                     lastScrollY = midY
                     movedDist += abs(dx) + abs(dy)
-                    if (movedDist > TAP_SLOP_PX) {
+                    if (movedDist > tapSlopPx) {
                         twoFingerMoved = true
                     }
                     if (twoFingerMoved && (dx != 0f || dy != 0f)) {
@@ -199,14 +209,14 @@ class InputHandler {
                     lastTouchX = event.x
                     lastTouchY = event.y
                     movedDist += hypot(dx, dy)
-                    if (movedDist > TAP_SLOP_PX) {
+                    if (movedDist > tapSlopPx) {
                         mainHandler.removeCallbacks(longPressRunnable)
                     }
                     if (dragging) {
                         cursorX = mapX(event.x)
                         cursorY = mapY(event.y)
                         NativeBridge.nativePointerMotion(cursorX, cursorY)
-                    } else if (movedDist > TAP_SLOP_PX && (dx != 0f || dy != 0f)) {
+                    } else if (movedDist > tapSlopPx && (dx != 0f || dy != 0f)) {
                         // Keep pointer anchored over the view where the swipe began so the
                         // targeted pane scrolls cleanly (e.g. Settings sidebar vs right panel).
                         if (!scrollingActive) {
@@ -230,7 +240,7 @@ class InputHandler {
                     if (scrollingActive) {
                         NativeBridge.nativePointerAxisStop(true, true)
                         scrollingActive = false
-                    } else if (twoFingerDown && !twoFingerMoved && movedDist < TAP_SLOP_PX) {
+                    } else if (twoFingerDown && !twoFingerMoved && movedDist < tapSlopPx) {
                         NativeBridge.nativePointerButton(BTN_RIGHT, true)
                         NativeBridge.nativePointerButton(BTN_RIGHT, false)
                     }
@@ -251,7 +261,7 @@ class InputHandler {
                     NativeBridge.nativePointerButton(BTN_LEFT, false)
                     dragging = false
                     lastTapUpMs = 0L
-                } else if (!longPressFired && !twoFingerDown && movedDist < TAP_SLOP_PX) {
+                } else if (!longPressFired && !twoFingerDown && movedDist < tapSlopPx) {
                     cursorX = mapX(event.x)
                     cursorY = mapY(event.y)
                     NativeBridge.nativePointerMotion(cursorX, cursorY)
@@ -310,7 +320,7 @@ class InputHandler {
                 movedDist = 0f
                 twoFingerDown = false
                 twoFingerMoved = false
-                if (event.eventTime - lastTapUpMs < DOUBLE_TAP_WINDOW_MS) {
+                if (event.eventTime - lastTapUpMs < doubleTapWindowMs) {
                     dragging = true
                     NativeBridge.nativePointerButton(BTN_LEFT, true)
                 }
@@ -336,7 +346,7 @@ class InputHandler {
                     lastScrollX = midX
                     lastScrollY = midY
                     movedDist += abs(dx) + abs(dy)
-                    if (movedDist > TAP_SLOP_PX) {
+                    if (movedDist > tapSlopPx) {
                         twoFingerMoved = true
                     }
                     if (twoFingerMoved && (dx != 0f || dy != 0f)) {
@@ -367,7 +377,7 @@ class InputHandler {
                     if (scrollingActive) {
                         NativeBridge.nativePointerAxisStop(true, true)
                         scrollingActive = false
-                    } else if (twoFingerDown && !twoFingerMoved && movedDist < TAP_SLOP_PX) {
+                    } else if (twoFingerDown && !twoFingerMoved && movedDist < tapSlopPx) {
                         NativeBridge.nativePointerButton(BTN_RIGHT, true)
                         NativeBridge.nativePointerButton(BTN_RIGHT, false)
                     }
@@ -388,7 +398,7 @@ class InputHandler {
                     NativeBridge.nativePointerButton(BTN_LEFT, false)
                     dragging = false
                     lastTapUpMs = 0L
-                } else if (!twoFingerDown && movedDist < TAP_SLOP_PX && (event.eventTime - downTimeMs) < TAP_MAX_MS) {
+                } else if (!twoFingerDown && movedDist < tapSlopPx && (event.eventTime - downTimeMs) < TAP_MAX_MS) {
                     NativeBridge.nativePointerButton(BTN_LEFT, true)
                     NativeBridge.nativePointerButton(BTN_LEFT, false)
                     lastTapUpMs = event.eventTime
@@ -520,10 +530,10 @@ class InputHandler {
         private const val AXIS_SOURCE_FINGER = 1
         private const val WHEEL_STEP_PX = 15.0
         private const val DIRECT_SCROLL_GAIN = 1.0
-        private const val TAP_SLOP_PX = 20f
-        private const val DOUBLE_TAP_SLOP_PX = 64f
+        private const val DEFAULT_TAP_SLOP_PX = 28f
+        private const val DEFAULT_DOUBLE_TAP_SLOP_PX = 128f
         private const val TAP_MAX_MS = 240L
         private const val LONG_PRESS_MS = 480L
-        private const val DOUBLE_TAP_WINDOW_MS = 300L
+        private const val DEFAULT_DOUBLE_TAP_WINDOW_MS = 420L
     }
 }

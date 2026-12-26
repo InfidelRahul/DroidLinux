@@ -116,6 +116,12 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         rootfs = RootfsManager(this)
         rootfs.ensureRuntimeDirs()
         displayManager = getSystemService(DisplayManager::class.java)
+        val vc = android.view.ViewConfiguration.get(this)
+        inputHandler.configureTouchThresholds(
+            touchSlop = vc.scaledTouchSlop.toFloat(),
+            doubleTapSlop = vc.scaledDoubleTapSlop.toFloat(),
+            doubleTapTimeoutMs = android.view.ViewConfiguration.getDoubleTapTimeout().toLong(),
+        )
 
         surfaceContainer = findViewById(R.id.surfaceContainer)
         surfaceView = findViewById(R.id.desktopSurface)
