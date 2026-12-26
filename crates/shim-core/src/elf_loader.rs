@@ -129,6 +129,10 @@ impl LoaderState {
 pub struct LoadedImage {
     pub entry_pc: u64,
     pub stack_sp: u64,
+    pub euid: u32,
+    pub egid: u32,
+    pub suid_applied: bool,
+    pub sgid_applied: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -487,7 +491,9 @@ pub fn load_guest_exec(
     initial_path: &[u8],
     orig_argv: &[&[u8]],
     orig_envp: &[&[u8]],
-    creds: CredValues,
+    mut creds: CredValues,
+    stat_hook: Option<extern "C" fn(u64, u64, *mut u32, *mut u32, *mut u32, *mut u64) -> i32>,
+    allow_suid: bool,
 ) -> Result<LoadedImage, isize> {
     // Packed flat argv arena so long shell commands (`sh -c '...'`) never truncate at 255 bytes.
     let mut arg_arena = [0u8; ARG_ARENA_SIZE];
@@ -618,6 +624,39 @@ pub fn load_guest_exec(
 
         break fd;
     };
+
+    // Apply virtual S_ISUID/S_ISGID on the resolved ELF binary (never on #! scripts).
+    // Unrecorded system binaries default to owner 0:0 (matching patch_stat).
+    let mut suid_applied = false;
+    let mut sgid_applied = false;
+    if allow_suid {
+        let mut st = Stat::default();
+        if unsafe { sc2(SYS_FSTAT, main_fd as usize, &mut st as *mut Stat as usize) } == 0 {
+            let mut f_uid = 0u32;
+            let mut f_gid = 0u32;
+            let mut f_mode = st.st_mode;
+            let mut f_rdev = st.st_rdev;
+            if let Some(hook) = stat_hook {
+                let mut h_uid = st.st_uid;
+                let mut h_gid = st.st_gid;
+                if hook(st.st_dev, st.st_ino, &mut h_uid, &mut h_gid, &mut f_mode, &mut f_rdev) == 0 {
+                    f_uid = h_uid;
+                    f_gid = h_gid;
+                    if (f_mode & S_IFMT) == 0 || (f_mode & S_IFMT) != (st.st_mode & S_IFMT) {
+                        f_mode = st.st_mode;
+                    }
+                }
+            }
+            if (f_mode & S_ISUID) != 0 && (f_mode & 0o0111) != 0 {
+                creds.euid = f_uid;
+                suid_applied = true;
+            }
+            if (f_mode & S_ISGID) != 0 && (f_mode & 0o0010) != 0 {
+                creds.egid = f_gid;
+                sgid_applied = true;
+            }
+        }
+    }
 
     let (host_page_size, hwcap, hwcap2) = read_host_auxv();
 
@@ -881,5 +920,9 @@ pub fn load_guest_exec(
     Ok(LoadedImage {
         entry_pc,
         stack_sp: sp as u64,
+        euid: creds.euid,
+        egid: creds.egid,
+        suid_applied,
+        sgid_applied,
     })
 }

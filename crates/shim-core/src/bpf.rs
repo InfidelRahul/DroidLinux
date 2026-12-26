@@ -19,6 +19,7 @@ const OFF_ARCH: u32 = 4;
 const OFF_IP_LO: u32 = 8;
 const OFF_IP_HI: u32 = 12;
 const OFF_ARG0_LO: u32 = 16;
+const OFF_ARG1_LO: u32 = 24;
 const OFF_ARG2_LO: u32 = 32;
 
 /// Syscalls always trapped by `shim-core`.
@@ -174,8 +175,9 @@ pub fn build_filter(
     let nr_count = TRAPPED_SYSCALLS_CORE.len() + TRAPPED_SYSCALLS_STUBS.len() + pid1_count + sysv_count;
     // Header: 7 insns ([0..7]), clone3/clone special handling: 6 insns ([7..13]),
     // socket(AF_NETLINK, _, NETLINK_AUDIT|NETLINK_KOBJECT_UEVENT) -> EPROTONOSUPPORT: 6 insns ([13..19]),
+    // ioctl(_, TC*S2, _) -> TRAP (Android SELinux denies termios2 ioctls): 6 insns ([19..25]),
     // comparisons: nr_count, trailer: ALLOW, TRAP, ENOSYS, EPROTONOSUPPORT (4 insns)
-    let total = 7 + 6 + 6 + nr_count + 4;
+    let total = 7 + 6 + 6 + 6 + nr_count + 4;
     if total > out.len() {
         return None;
     }
@@ -184,7 +186,8 @@ pub fn build_filter(
     let ip_hi = (whitelist_ip >> 32) as u32;
     let clone_check_idx = 7 + 1;
     let socket_check_idx = 7 + 6;
-    let chain_idx = socket_check_idx + 6;
+    let ioctl_check_idx = socket_check_idx + 6;
+    let chain_idx = ioctl_check_idx + 6;
     // Place ALLOW immediately after the comparison chain so the final `jf=0`
     // falls through to ALLOW instead of TRAP.
     let allow_idx = chain_idx + nr_count;
@@ -259,7 +262,7 @@ pub fn build_filter(
     out[socket_check_idx] = SockFilter {
         code: BPF_JMP_JEQ_K,
         jt: 0,
-        jf: (chain_idx - (socket_check_idx + 1)) as u8,
+        jf: (ioctl_check_idx - (socket_check_idx + 1)) as u8,
         k: SYS_SOCKET as u32,
     };
     // [14] Load socket domain (args[0] low 32 bits).
@@ -286,6 +289,41 @@ pub fn build_filter(
         jt: (trap_idx - (socket_check_idx + 6)) as u8,
         jf: (allow_idx - (socket_check_idx + 6)) as u8,
         k: NETLINK_KOBJECT_UEVENT,
+    };
+    // [19] If nr == SYS_IOCTL -> trap only termios2 ioctls blocked by Android 15 SELinux
+    // (TCGETS2/TCSETS2/TCSETSW2/TCSETSF2) so all other ioctls run natively with zero trap cost.
+    out[ioctl_check_idx] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: 0,
+        jf: (chain_idx - (ioctl_check_idx + 1)) as u8,
+        k: SYS_IOCTL as u32,
+    };
+    // [20] Load ioctl request code (args[1] low 32 bits).
+    out[ioctl_check_idx + 1] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_ARG1_LO };
+    // [21..25] Trap TCGETS2/TCSETS2/TCSETSW2/TCSETSF2; allow every other ioctl natively.
+    out[ioctl_check_idx + 2] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (trap_idx - (ioctl_check_idx + 3)) as u8,
+        jf: 0,
+        k: TCGETS2 as u32,
+    };
+    out[ioctl_check_idx + 3] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (trap_idx - (ioctl_check_idx + 4)) as u8,
+        jf: 0,
+        k: TCSETS2 as u32,
+    };
+    out[ioctl_check_idx + 4] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (trap_idx - (ioctl_check_idx + 5)) as u8,
+        jf: 0,
+        k: TCSETSW2 as u32,
+    };
+    out[ioctl_check_idx + 5] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (trap_idx - (ioctl_check_idx + 6)) as u8,
+        jf: (allow_idx - (ioctl_check_idx + 6)) as u8,
+        k: TCSETSF2 as u32,
     };
 
     let mut idx = chain_idx;

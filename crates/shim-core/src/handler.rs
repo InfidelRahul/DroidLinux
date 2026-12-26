@@ -66,6 +66,7 @@ pub struct ShimState {
     pub alt_stack_addr: usize,
     pub pid_virt: PidVirtState,
     pub hostname: HostnameState,
+    pub guest_no_new_privs: bool,
     pub initialized: bool,
 }
 
@@ -88,6 +89,7 @@ impl ShimState {
             alt_stack_addr: 0,
             pid_virt: PidVirtState::new(),
             hostname: HostnameState::new(),
+            guest_no_new_privs: false,
             initialized: false,
         }
     }
@@ -179,9 +181,104 @@ fn merge_mode(real_mode: u32, fake_mode: u32) -> u32 {
     real_mode
 }
 
+/// Parse decimal prefix at start of `s`, returning `(value, rest)` when followed by EOF or `/`.
+#[inline]
+fn parse_uid_component(s: &[u8]) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    let mut i = 0usize;
+    while i < s.len() && s[i] != b'/' {
+        let b = s[i];
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+        i += 1;
+    }
+    if i == 0 { None } else { Some(val) }
+}
+
+/// Default virtual `(uid, gid)` for files absent from `fakeroot-shm`.
+/// System paths (`/etc`, `/usr`, `/bin`, `/var`, ...) default to `0:0` so `sudo`, `su`,
+/// and PAM accept stock Ubuntu files without leaking real Android UID or guest UID 1000.
+/// `/run/user/<uid>` maps to `<uid>:<uid>`, and user home subtrees retain the active user.
+#[inline]
+fn default_unrecorded_owner(guest_path: Option<&[u8]>, state: &ShimState) -> (u32, u32) {
+    if state.creds.euid == 0 {
+        return (0, 0);
+    }
+    if let Some(p) = guest_path {
+        if let Some(rest) = p.strip_prefix(b"/run/user/") {
+            if let Some(uid) = parse_uid_component(rest) {
+                return (uid, uid);
+            }
+        }
+        if state.vfs.home_guest_len > 1 {
+            let home = &state.vfs.home_guest[..state.vfs.home_guest_len];
+            if p == home || (p.starts_with(home) && p.get(home.len()) == Some(&b'/')) {
+                return (state.vfs.xdg_uid, state.vfs.xdg_gid);
+            }
+        }
+        // In --pid1 mode home_guest is /root; keep /home/<user>(/.*)? owned by unprivileged caller.
+        if p.starts_with(b"/home/") && p.len() > 6 && state.creds.euid >= 1000 {
+            return (state.creds.euid, state.creds.egid);
+        }
+    }
+    (0, 0)
+}
+
+/// Derive a guest path (or direct `/run/user/<uid>` match) from an open fd via `/proc/self/fd`.
+#[inline]
+unsafe fn resolve_fd_guest_owner(fd: i32, state: &ShimState) -> (u32, u32) {
+    if fd < 0 || state.creds.euid == 0 {
+        return (0, 0);
+    }
+    let mut link = [0u8; 48];
+    let mut nbuf = [0u8; 20];
+    let p1 = match copy_slice(&mut link, 0, b"/proc/self/fd/") {
+        Some(n) => n,
+        None => return (0, 0),
+    };
+    let p2 = match copy_slice(&mut link, p1, fmt_u64(fd as u64, &mut nbuf)) {
+        Some(n) => n,
+        None => return (0, 0),
+    };
+    if p2 >= link.len() {
+        return (0, 0);
+    }
+    link[p2] = 0;
+    let mut target = [0u8; PATH_MAX_LEN];
+    let n = sc4(SYS_READLINKAT, AT_FDCWD as usize, link.as_ptr() as usize, target.as_mut_ptr() as usize, target.len());
+    if n <= 0 {
+        return (0, 0);
+    }
+    let raw = &target[..n as usize];
+    if state.vfs.run_dir_len > 0 {
+        let rd = &state.vfs.run_dir_host[..state.vfs.run_dir_len];
+        if let Some(after) = raw.strip_prefix(rd) {
+            if let Some(rest) = after.strip_prefix(b"/user-") {
+                if let Some(uid) = parse_uid_component(rest) {
+                    return (uid, uid);
+                }
+            } else if let Some(rest) = after.strip_prefix(b"/guest-run/user/") {
+                if let Some(uid) = parse_uid_component(rest) {
+                    return (uid, uid);
+                }
+            }
+        }
+    }
+    let stripped = state.vfs.strip_host_prefix(raw);
+    if !stripped.is_empty() && stripped.as_ptr() != raw.as_ptr() {
+        return default_unrecorded_owner(Some(stripped), state);
+    }
+    (0, 0)
+}
+
 /// Patch `struct stat` fields using optional `fakeroot-shm` metadata hook.
 #[inline]
-fn patch_stat(st: &mut Stat, state: &ShimState) {
+fn patch_stat_inner(st: &mut Stat, state: &ShimState, fallback: (u32, u32)) {
     if let Some(hook) = state.stat_hook {
         let mut uid = st.st_uid;
         let mut gid = st.st_gid;
@@ -195,21 +292,44 @@ fn patch_stat(st: &mut Stat, state: &ShimState) {
             return;
         }
     }
-    // Never leak real Android app UID (e.g. 10054) for unrecorded files like /run/user/1000.
-    st.st_uid = if state.creds.euid == 0 { 0 } else { state.creds.euid };
-    st.st_gid = if state.creds.egid == 0 { 0 } else { state.creds.egid };
+    st.st_uid = fallback.0;
+    st.st_gid = fallback.1;
+}
+
+#[inline]
+fn patch_stat_path(st: &mut Stat, state: &ShimState, guest_path: &[u8]) {
+    let fallback = default_unrecorded_owner(Some(guest_path), state);
+    patch_stat_inner(st, state, fallback);
+}
+
+#[inline]
+unsafe fn patch_stat_fd(fd: i32, st: &mut Stat, state: &ShimState) {
+    if let Some(hook) = state.stat_hook {
+        let mut uid = st.st_uid;
+        let mut gid = st.st_gid;
+        let mut mode = st.st_mode;
+        let mut rdev = st.st_rdev;
+        if hook(st.st_dev, st.st_ino, &mut uid, &mut gid, &mut mode, &mut rdev) == 0 {
+            st.st_uid = uid;
+            st.st_gid = gid;
+            st.st_mode = merge_mode(st.st_mode, mode);
+            st.st_rdev = rdev;
+            return;
+        }
+    }
+    let fallback = resolve_fd_guest_owner(fd, state);
+    st.st_uid = fallback.0;
+    st.st_gid = fallback.1;
 }
 
 /// Patch Linux aarch64 `struct statx` uid/gid/mode using verified UAPI offsets
 /// (`stx_uid=20`, `stx_gid=24`, `stx_mode=28`, `stx_ino=32`).
 #[inline]
-unsafe fn patch_statx(ptr: usize, state: &ShimState) {
+unsafe fn patch_statx(ptr: usize, state: &ShimState, guest_path: Option<&[u8]>, fd: i32) {
     if ptr == 0 {
         return;
     }
     let base = ptr as *mut u8;
-    let mut uid = if state.creds.euid == 0 { 0 } else { state.creds.euid };
-    let mut gid = if state.creds.egid == 0 { 0 } else { state.creds.egid };
     let real_mode = core::ptr::read_unaligned(base.add(28) as *const u16) as u32;
     let mut mode = real_mode;
     let mut rdev = 0u64;
@@ -221,13 +341,57 @@ unsafe fn patch_statx(ptr: usize, state: &ShimState) {
         let mut h_uid = core::ptr::read_unaligned(base.add(20) as *const u32);
         let mut h_gid = core::ptr::read_unaligned(base.add(24) as *const u32);
         if hook(dev, ino, &mut h_uid, &mut h_gid, &mut mode, &mut rdev) == 0 {
-            uid = h_uid;
-            gid = h_gid;
             core::ptr::write_unaligned(base.add(28) as *mut u16, merge_mode(real_mode, mode) as u16);
+            core::ptr::write_unaligned(base.add(20) as *mut u32, h_uid);
+            core::ptr::write_unaligned(base.add(24) as *mut u32, h_gid);
+            return;
         }
     }
-    core::ptr::write_unaligned(base.add(20) as *mut u32, uid);
-    core::ptr::write_unaligned(base.add(24) as *mut u32, gid);
+    let fallback = match guest_path {
+        Some(p) => default_unrecorded_owner(Some(p), state),
+        None => resolve_fd_guest_owner(fd, state),
+    };
+    core::ptr::write_unaligned(base.add(20) as *mut u32, fallback.0);
+    core::ptr::write_unaligned(base.add(24) as *mut u32, fallback.1);
+}
+
+/// Map `c_cflag & CBAUD` from legacy `struct termios` to numeric speed for `struct termios2`.
+#[inline]
+fn decode_cbaud(c_cflag: u32) -> u32 {
+    match c_cflag & 0x0000_100f {
+        0o000000 => 0,
+        0o000001 => 50,
+        0o000002 => 75,
+        0o000003 => 110,
+        0o000004 => 134,
+        0o000005 => 150,
+        0o000006 => 200,
+        0o000007 => 300,
+        0o000010 => 600,
+        0o000011 => 1200,
+        0o000012 => 1800,
+        0o000013 => 2400,
+        0o000014 => 4800,
+        0o000015 => 9600,
+        0o000016 => 19200,
+        0o000017 => 38400,
+        0x1001 => 57600,
+        0x1002 => 115200,
+        0x1003 => 230400,
+        0x1004 => 460800,
+        0x1005 => 500000,
+        0x1006 => 576000,
+        0x1007 => 921600,
+        0x1008 => 1000000,
+        0x1009 => 1152000,
+        0x100a => 1500000,
+        0x100b => 2000000,
+        0x100c => 2500000,
+        0x100d => 3000000,
+        0x100e => 3500000,
+        0x100f => 4000000,
+        _ => 38400,
+    }
 }
 
 #[inline(never)]
@@ -863,8 +1027,18 @@ fn do_execve(
         &arg_slices[..arg_count],
         &env_slices[..env_count],
         creds,
+        state.stat_hook,
+        !state.guest_no_new_privs,
     ) {
         Ok(img) => {
+            if img.suid_applied {
+                state.creds.euid = img.euid;
+                state.creds.suid = img.euid;
+            }
+            if img.sgid_applied {
+                state.creds.egid = img.egid;
+                state.creds.sgid = img.egid;
+            }
             if state.trace_exec {
                 log_stderr(b"[linuxshim exec ok] ");
                 log_stderr(&path_buf[..path_len]);
@@ -1578,20 +1752,20 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             if (flags & AT_EMPTY_PATH) != 0 {
                 let rc = sc4(SYS_NEWFSTATAT, a[0], a[1], a[2], flags);
                 if rc == 0 && a[2] != 0 {
-                    patch_stat(&mut *(a[2] as *mut Stat), state);
+                    patch_stat_fd(a[0] as i32, &mut *(a[2] as *mut Stat), state);
                 }
                 rc
             } else {
                 let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
                 match resolve_simple(state, a[0] as i32, a[1] as *const u8, follow, false, &mut h1, &mut g1) {
-                    Ok((ResolvedKind::RelativeDirFd, _, _)) => {
+                    Ok((ResolvedKind::RelativeDirFd, _, glen)) => {
                         let rc = sc4(SYS_NEWFSTATAT, a[0], h1.as_ptr() as usize, a[2], flags);
-                        if rc == 0 && a[2] != 0 { patch_stat(&mut *(a[2] as *mut Stat), state); }
+                        if rc == 0 && a[2] != 0 { patch_stat_path(&mut *(a[2] as *mut Stat), state, &g1[..glen]); }
                         rc
                     }
-                    Ok((ResolvedKind::HostPath, _, _)) => {
+                    Ok((ResolvedKind::HostPath, _, glen)) => {
                         let rc = sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2], flags);
-                        if rc == 0 && a[2] != 0 { patch_stat(&mut *(a[2] as *mut Stat), state); }
+                        if rc == 0 && a[2] != 0 { patch_stat_path(&mut *(a[2] as *mut Stat), state, &g1[..glen]); }
                         rc
                     }
                     Ok((ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId | ResolvedKind::ProcHostname | ResolvedKind::ProcSysConst(_) | ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv, _, _)) => {
@@ -1613,7 +1787,9 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                     }
                     Ok((ResolvedKind::ProcSelfExe, _, _)) => {
                         let rc = sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, b"/proc/self/exe\0".as_ptr() as usize, a[2], flags);
-                        if rc == 0 && a[2] != 0 { patch_stat(&mut *(a[2] as *mut Stat), state); }
+                        if rc == 0 && a[2] != 0 {
+                            patch_stat_inner(&mut *(a[2] as *mut Stat), state, (state.creds.euid, state.creds.egid));
+                        }
                         rc
                     }
                     Err(e) => e,
@@ -1623,27 +1799,34 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
         SYS_FSTAT => {
             let rc = sc2(SYS_FSTAT, a[0], a[1]);
             if rc == 0 && a[1] != 0 {
-                patch_stat(&mut *(a[1] as *mut Stat), state);
+                patch_stat_fd(a[0] as i32, &mut *(a[1] as *mut Stat), state);
             }
             rc
         }
         SYS_GETDENTS64 => do_getdents64(state, a[0] as i32, a[1] as *mut u8, a[2]),
         SYS_STATX => {
             let flags = a[2];
+            let mut statx_glen: Option<usize> = None;
             let rc = if (flags & AT_EMPTY_PATH) != 0 {
                 sc5(SYS_STATX, a[0], a[1], flags, a[3], a[4])
             } else {
                 let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
                 match resolve_simple(state, a[0] as i32, a[1] as *const u8, follow, false, &mut h1, &mut g1) {
-                    Ok((ResolvedKind::RelativeDirFd, _, _)) => sc5(SYS_STATX, a[0], h1.as_ptr() as usize, flags, a[3], a[4]),
-                    Ok((ResolvedKind::HostPath, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, h1.as_ptr() as usize, flags, a[3], a[4]),
+                    Ok((ResolvedKind::RelativeDirFd, _, glen)) => {
+                        statx_glen = Some(glen);
+                        sc5(SYS_STATX, a[0], h1.as_ptr() as usize, flags, a[3], a[4])
+                    }
+                    Ok((ResolvedKind::HostPath, _, glen)) => {
+                        statx_glen = Some(glen);
+                        sc5(SYS_STATX, AT_FDCWD as usize, h1.as_ptr() as usize, flags, a[3], a[4])
+                    }
                     Ok((ResolvedKind::ProcSelfExe, _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/self/exe\0".as_ptr() as usize, flags, a[3], a[4]),
                     Ok((ResolvedKind::ProcSelfCmdline | ResolvedKind::ProcSelfComm | ResolvedKind::ProcSelfMaps | ResolvedKind::ProcSelfAuxv | ResolvedKind::ProcMounts | ResolvedKind::ProcOverflowId | ResolvedKind::ProcHostname | ResolvedKind::ProcSysConst(_), _, _)) => sc5(SYS_STATX, AT_FDCWD as usize, b"/proc/mounts\0".as_ptr() as usize, flags, a[3], a[4]),
                     Err(e) => e,
                 }
             };
             if rc == 0 {
-                patch_statx(a[4], state);
+                patch_statx(a[4], state, statx_glen.map(|n| &g1[..n]), a[0] as i32);
             }
             rc
         }
@@ -2305,8 +2488,62 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             }
             sc4(SYS_PRLIMIT64, a[0], a[1], a[2], a[3])
         }
+        SYS_IOCTL => {
+            let req = a[1] & 0xFFFF_FFFF;
+            if req == TCGETS2 {
+                if a[2] == 0 {
+                    -EFAULT
+                } else {
+                    let mut kbuf = [0u8; 36];
+                    let rc = sc3(SYS_IOCTL, a[0], TCGETS, kbuf.as_mut_ptr() as usize);
+                    if rc == 0 {
+                        let dst = a[2] as *mut u8;
+                        core::ptr::copy_nonoverlapping(kbuf.as_ptr(), dst, 36);
+                        let c_cflag = u32::from_le_bytes([kbuf[8], kbuf[9], kbuf[10], kbuf[11]]);
+                        let speed = decode_cbaud(c_cflag);
+                        core::ptr::write_unaligned(dst.add(36) as *mut u32, speed);
+                        core::ptr::write_unaligned(dst.add(40) as *mut u32, speed);
+                    }
+                    rc
+                }
+            } else if req == TCSETS2 || req == TCSETSW2 || req == TCSETSF2 {
+                if a[2] == 0 {
+                    -EFAULT
+                } else {
+                    let legacy = match req {
+                        TCSETS2 => TCSETS,
+                        TCSETSW2 => TCSETSW,
+                        _ => TCSETSF,
+                    };
+                    let mut kbuf = [0u8; 36];
+                    core::ptr::copy_nonoverlapping(a[2] as *const u8, kbuf.as_mut_ptr(), 36);
+                    let rc = sc3(SYS_IOCTL, a[0], legacy, kbuf.as_ptr() as usize);
+                    if legacy == TCSETSF && rc == -EACCES {
+                        // Older Android SELinux policies deny TCSETSF; fall back to TCSETS.
+                        sc3(SYS_IOCTL, a[0], TCSETS, kbuf.as_ptr() as usize)
+                    } else {
+                        rc
+                    }
+                }
+            } else {
+                sc3(SYS_IOCTL, a[0], a[1], a[2])
+            }
+        }
         SYS_PRCTL => {
-            if a[0] == PR_GET_AUXV {
+            if a[0] == PR_SET_NO_NEW_PRIVS {
+                if a[1] != 1 || a[2] != 0 || a[3] != 0 || a[4] != 0 {
+                    -EINVAL
+                } else {
+                    state.guest_no_new_privs = true;
+                    0
+                }
+            } else if a[0] == PR_GET_NO_NEW_PRIVS {
+                if a[1] != 0 || a[2] != 0 || a[3] != 0 || a[4] != 0 {
+                    -EINVAL
+                } else {
+                    state.guest_no_new_privs as isize
+                }
+            } else if a[0] == PR_GET_AUXV {
                 // Linux 6.4+ prctl(PR_GET_AUXV, addr, size, 0, 0): return guest saved_auxv so
                 // uutils/coreutils (via rustix) never sees host AT_EXECFN -> liblinuxshim.so.
                 if a[3] != 0 || a[4] != 0 {

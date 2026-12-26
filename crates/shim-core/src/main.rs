@@ -497,8 +497,23 @@ pub extern "C" fn main(
         &guest_argv[..gargc],
         &env_slices[..env_count],
         creds,
+        state.stat_hook,
+        true,
     ) {
-        Ok(img) => img,
+        Ok(img) => {
+            if img.suid_applied {
+                state.creds.euid = img.euid;
+                state.creds.suid = img.euid;
+            }
+            if img.sgid_applied {
+                state.creds.egid = img.egid;
+                state.creds.sgid = img.egid;
+            }
+            if img.suid_applied || img.sgid_applied {
+                set_shared_pid_cred(self_host_pid, state.creds.euid, state.creds.egid);
+            }
+            img
+        }
         Err(e) => {
             let mut hbuf = [0u8; 18];
             log_stderr(b"linuxshim: failed to load guest executable (errno=");
