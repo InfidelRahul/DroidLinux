@@ -250,4 +250,12 @@
             android:textColor="#FFE6EDF3"
             android:textSize="12sp" />
     </LinearLayout>
+
+    <!-- macOS-inspired 2-row modifier + navigation + inverted-T arrow bar docked above Android IME -->
+    <dev.ubuntu.desktop.KeyboardAccessoryBar
+        android:id="@+id/imeAccessoryBar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:visibility="gone" />
 </FrameLayout>

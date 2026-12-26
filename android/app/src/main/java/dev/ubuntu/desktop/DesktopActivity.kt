@@ -55,6 +55,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private lateinit var surfaceContainer: FrameLayout
     private lateinit var surfaceView: SurfaceView
     private lateinit var guestImeView: GuestImeView
+    private lateinit var imeAccessoryBar: KeyboardAccessoryBar
     private var softKeyboardVisible = false
     private lateinit var startupOverlay: LinearLayout
     private lateinit var bootOverlay: LinearLayout
@@ -138,7 +139,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         surfaceContainer = findViewById(R.id.surfaceContainer)
         surfaceView = findViewById(R.id.desktopSurface)
         guestImeView = findViewById(R.id.guestImeView)
+        imeAccessoryBar = findViewById(R.id.imeAccessoryBar)
         guestImeView.inputHandler = inputHandler
+        guestImeView.accessoryBar = imeAccessoryBar
+        inputHandler.onNonModifierKeySent = { imeAccessoryBar.consumeLatched() }
         startupOverlay = findViewById(R.id.startupOverlay)
         bootOverlay = findViewById(R.id.bootOverlay)
         bootSpinner = findViewById(R.id.bootSpinner)
@@ -250,6 +254,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     override fun onPause() {
         DesktopService.onStateChanged = null
         handler.removeCallbacks(clipboardPollRunnable)
+        imeAccessoryBar.releaseAll()
         super.onPause()
     }
 
@@ -883,6 +888,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private fun restoreStartupUi() {
         handler.removeCallbacks(bootPollRunnable)
         handler.removeCallbacks(clipboardPollRunnable)
+        imeAccessoryBar.releaseAll()
+        imeAccessoryBar.visibility = View.GONE
+        softKeyboardVisible = false
         lastPushedClip = ""
         lastPulledClip = ""
         sessionActive = false
@@ -1405,6 +1413,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         surfaceContainer.setOnApplyWindowInsetsListener { v, insets ->
             val (left, top, right, bottom) = safeAreaInsets(insets)
             v.setPadding(left, top, right, bottom)
+            updateImeAccessoryInsets(insets, left, right)
             insets
         }
         startupOverlay.setOnApplyWindowInsetsListener { v, insets ->
@@ -1419,6 +1428,50 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             insets
         }
         surfaceContainer.requestApplyInsets()
+    }
+
+    private fun updateImeAccessoryInsets(insets: WindowInsets, safeLeft: Int, safeRight: Int) {
+        val imeBottom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (insets.isVisible(WindowInsets.Type.ime())) {
+                insets.getInsets(WindowInsets.Type.ime()).bottom
+            } else {
+                0
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val raw = insets.systemWindowInsetBottom
+            if (raw > (120 * resources.displayMetrics.density).toInt()) raw else 0
+        }
+        val showBar = sessionActive && imeBottom > 0
+        softKeyboardVisible = imeBottom > 0
+        if (showBar) {
+            val lp = imeAccessoryBar.layoutParams as? FrameLayout.LayoutParams
+            if (lp != null) {
+                val sb = systemBarInsets(insets)
+                val targetLeft = maxOf(safeLeft, sb[0])
+                val targetRight = maxOf(safeRight, sb[2])
+                if (lp.bottomMargin != imeBottom || lp.leftMargin != targetLeft || lp.rightMargin != targetRight) {
+                    lp.bottomMargin = imeBottom
+                    lp.leftMargin = targetLeft
+                    lp.rightMargin = targetRight
+                    imeAccessoryBar.layoutParams = lp
+                }
+            }
+            if (imeAccessoryBar.visibility != View.VISIBLE) {
+                imeAccessoryBar.visibility = View.VISIBLE
+            }
+            if (floatingChip.visibility == View.VISIBLE) {
+                floatingChip.visibility = View.GONE
+            }
+        } else {
+            if (imeAccessoryBar.visibility == View.VISIBLE) {
+                imeAccessoryBar.releaseAll()
+                imeAccessoryBar.visibility = View.GONE
+            }
+            if (sessionActive && floatingChip.visibility != View.VISIBLE) {
+                floatingChip.visibility = View.VISIBLE
+            }
+        }
     }
 
     /** Hardware cutout + rounded-corner safe area (active even when system bars are hidden). */

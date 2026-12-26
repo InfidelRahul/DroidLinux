@@ -20,6 +20,7 @@ import kotlin.math.roundToInt
  */
 class InputHandler {
     private val mainHandler = Handler(Looper.getMainLooper())
+    var onNonModifierKeySent: (() -> Unit)? = null
     private var cursorX = 640.0
     private var cursorY = 360.0
     private var maxW = 1920.0
@@ -417,14 +418,22 @@ class InputHandler {
         val evdev = androidKeyToEvdev(event.keyCode)
         if (evdev != 0) {
             NativeBridge.nativeKey(evdev, pressed)
+            if (!pressed && !isModifierEvdev(evdev)) {
+                onNonModifierKeySent?.invoke()
+            }
             return true
         }
         if (pressed && event.unicodeChar != 0) {
             NativeBridge.nativeCommitText(event.unicodeChar.toChar().toString())
+            onNonModifierKeySent?.invoke()
             return true
         }
         return false
     }
+
+    private fun isModifierEvdev(evdev: Int): Boolean =
+        evdev == 29 || evdev == 42 || evdev == 54 || evdev == 56 ||
+            evdev == 97 || evdev == 100 || evdev == 125 || evdev == 126
 
     private fun mapMouseButton(btn: Int): Int = when (btn) {
         MotionEvent.BUTTON_PRIMARY -> BTN_LEFT

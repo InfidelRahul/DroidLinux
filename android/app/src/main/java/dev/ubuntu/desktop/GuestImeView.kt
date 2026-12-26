@@ -19,6 +19,7 @@ class GuestImeView @JvmOverloads constructor(
     defStyleAttr: Int = 0,
 ) : View(context, attrs, defStyleAttr) {
     var inputHandler: InputHandler? = null
+    var accessoryBar: KeyboardAccessoryBar? = null
 
     override fun onCheckIsTextEditor(): Boolean = true
 
@@ -30,7 +31,12 @@ class GuestImeView @JvmOverloads constructor(
         return object : BaseInputConnection(this, false) {
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
                 if (!text.isNullOrEmpty()) {
-                    NativeBridge.nativeCommitText(text.toString())
+                    val bar = accessoryBar
+                    if (bar != null && bar.hasActiveModifier()) {
+                        bar.commitTextWithModifiers(text)
+                    } else {
+                        NativeBridge.nativeCommitText(text.toString())
+                    }
                 }
                 return true
             }
@@ -40,12 +46,14 @@ class GuestImeView @JvmOverloads constructor(
                     NativeBridge.nativeKey(EVDEV_BACKSPACE, true)
                     NativeBridge.nativeKey(EVDEV_BACKSPACE, false)
                 }
+                if (beforeLength > 0) accessoryBar?.consumeLatched()
                 return true
             }
 
             override fun performEditorAction(actionCode: Int): Boolean {
                 NativeBridge.nativeKey(EVDEV_ENTER, true)
                 NativeBridge.nativeKey(EVDEV_ENTER, false)
+                accessoryBar?.consumeLatched()
                 return true
             }
 
