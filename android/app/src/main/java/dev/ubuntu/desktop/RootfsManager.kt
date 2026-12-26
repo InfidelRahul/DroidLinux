@@ -481,7 +481,7 @@ class RootfsManager(private val context: Context) {
      * user session while logout still falls back to the login screen.
      */
     fun resolveAutoLoginConfig(): AutoLoginConfig? {
-        if (!guestPathExists("/usr/sbin/greetd")) return null
+        if (!guestPathExists("/usr/sbin/greetd") && !hasGdm3Headless()) return null
         val customConf = listOf("/etc/gdm3/custom.conf", "/etc/gdm/custom.conf")
             .firstNotNullOfOrNull { overlayFile(it) }
             ?: return null
@@ -770,6 +770,23 @@ class RootfsManager(private val context: Context) {
      *  - `dl-bootstrap.service` bringing up `systemd-logind` (if masked in image),
      *    `accounts-daemon`, `systemd --user`, and the OS display manager (`greetd` / session)
      */
+    /** True when the guest image ships Ubuntu/GNOME's real GDM3 display manager and headless Shell viewer. */
+    fun hasGdm3Headless(): Boolean =
+        guestPathExists("/usr/sbin/gdm3") &&
+            guestPathExists("/usr/bin/gnome-shell") &&
+            guestPathExists("/usr/libexec/mutter-devkit")
+
+    /**
+     * Generates runtime-only systemd drop-ins and bootstrap units under `guest-run/systemd/`
+     * (never modifying the rootfs tarball or `/etc` on disk):
+     *  - `journald.conf.d/droidlinux.conf` (volatile 16M journal, no kmsg/console)
+     *  - global `service.d/10-droidlinux.conf` clearing unsupported kernel sandboxing directives
+     *  - `Type=simple` overrides for `dbus.service` / `systemd-journald.service`
+     *  - masks hardware/mount/net units unavailable on unrooted Android
+     *  - `dl-bootstrap.service` bringing up `systemd-logind` (if masked in image),
+     *    `accounts-daemon`, `polkitd`, and the OS display manager (real `gdm.service` when present,
+     *    otherwise `greetd` / session)
+     */
     fun prepareSystemdRuntimeOverrides(
         defaultUser: String = "root",
         defaultUid: Int = 0,
@@ -777,6 +794,7 @@ class RootfsManager(private val context: Context) {
         autoLogin: AutoLoginConfig? = null,
         gpuConfig: GpuRuntimeConfig? = null,
     ) {
+        val useGdm3 = hasGdm3Headless()
         val sdRoot = File(runDir, "guest-run/systemd")
         val sysDir = File(sdRoot, "system").apply { mkdirs() }
         val wantsDir = File(sysDir, "multi-user.target.wants").apply { mkdirs() }
@@ -896,7 +914,7 @@ class RootfsManager(private val context: Context) {
             "dbus-org.freedesktop.hostname1.service", "dbus-org.freedesktop.timedate1.service",
             "dbus-org.freedesktop.locale1.service",
             "systemd-user-sessions.service",
-            "openvpn.service", "cron.service", "anacron.service", "gdm.service", "gdm3.service",
+            "openvpn.service", "cron.service", "anacron.service",
             "getty@.service", "serial-getty@.service", "console-getty.service",
             "plymouth-start.service", "plymouth-quit.service", "plymouth-quit-wait.service",
             "apport.service", "rsyslog.service", "ufw.service",
@@ -904,13 +922,18 @@ class RootfsManager(private val context: Context) {
             "colord.service", "switcheroo-control.service", "power-profiles-daemon.service",
             "udisks2.service", "upower.service", "thermald.service", "bluetooth.service",
             "fprintd.service", "fwupd.service",
-        )
+        ) + if (useGdm3) emptyList() else listOf("gdm.service", "gdm3.service")
         for (unit in maskedUnits) {
             val link = File(sysDir, unit)
             runCatching {
                 link.delete()
                 Os.symlink("/dev/null", link.absolutePath)
             }
+        }
+        if (useGdm3) {
+            // Remove any stale mask symlinks if switching from greetd mode.
+            File(sysDir, "gdm.service").delete()
+            File(sysDir, "gdm3.service").delete()
         }
 
         // Relative symlink so both kernel connect() inside the guest (/run/android-bridge/system_bus_socket)
@@ -928,8 +951,94 @@ class RootfsManager(private val context: Context) {
         val sessionCmd = readGreetdDefaultEnvironment()
         val esc = { s: String -> s.replace("\\", "\\\\").replace("\"", "\\\"") }
 
+        val devkitLauncher = File(runDir, "mutter-devkit-launch.sh").apply { delete() }
+        if (useGdm3) {
+            // Runtime-only drop-in avoids setpriv --inh-caps=-all in /usr/share/gdm/generate-config
+            // (which exits 127 under unrooted linuxshim) while keeping Ubuntu's stock gdm3 binary unmodified.
+            val gdmDropIn = File(sysDir, "gdm.service.d").apply { mkdirs() }
+            File(gdmDropIn, "20-droidlinux.conf").writeText(
+                """
+                [Service]
+                ExecStartPre=
+                ExecStartPre=-/bin/sh -c 'mkdir -p /var/lib/gdm3 /run/gdm3 /run/systemd/userdb && chmod 0711 /var/lib/gdm3 && if [ -x /usr/bin/dconf ] && [ -d /usr/share/gdm/dconf ]; then /usr/bin/dconf compile /var/lib/gdm3/greeter-dconf-defaults /usr/share/gdm/dconf && chmod 0644 /var/lib/gdm3/greeter-dconf-defaults || true; fi'
+                ExecReload=
+                EnvironmentFile=-/run/android-bridge/gpu/gpu.env
+                """.trimIndent() + "\n",
+            )
+
+            // Wait for gnome-shell's ScreenCast/RemoteDesktop D-Bus endpoints before attaching
+            // mutter-devkit to Android's Wayland compositor so both greeter (gdm) and user sessions display.
+            devkitLauncher.writeText(
+                """
+                #!/bin/bash
+                set -u
+                export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+                export XDG_RUNTIME_DIR="${'$'}{XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+                export DBUS_SESSION_BUS_ADDRESS="${'$'}{DBUS_SESSION_BUS_ADDRESS:-unix:path=${'$'}XDG_RUNTIME_DIR/bus}"
+                export WAYLAND_DISPLAY=/run/android-bridge/wayland-0
+                export GDK_BACKEND=wayland
+                export GDK_DEBUG=no-portals
+                export GTK_USE_PORTAL=0
+                export ADW_DISABLE_PORTAL=1
+                export NO_AT_BRIDGE=1
+                export GTK_A11Y=none
+                if [ -f /run/android-bridge/gpu/gpu-env.sh ]; then
+                    . /run/android-bridge/gpu/gpu-env.sh
+                else
+                    export LIBGL_ALWAYS_SOFTWARE=1
+                    export GSK_RENDERER=cairo
+                fi
+                k=0
+                while [ "${'$'}k" -lt 50 ]; do
+                    if gdbus call --session --dest org.gnome.Mutter.ScreenCast \
+                        --object-path /org/gnome/Mutter/ScreenCast \
+                        --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1 && \
+                       gdbus call --session --dest org.gnome.Mutter.RemoteDesktop \
+                        --object-path /org/gnome/Mutter/RemoteDesktop \
+                        --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
+                        break
+                    fi
+                    sleep 0.2
+                    k=$((k + 1))
+                done
+                exec /usr/libexec/mutter-devkit
+                """.trimIndent() + "\n",
+            )
+            runCatching { Os.chmod(devkitLauncher.absolutePath, 0x1ed) } // 0755
+
+            File(File(userDir, "org.gnome.Shell@.service.d").apply { mkdirs() }, "20-droidlinux.conf").writeText(
+                """
+                [Unit]
+                Wants=dl-mutter-devkit@%i.service
+
+                [Service]
+                EnvironmentFile=-/run/android-bridge/gpu/gpu.env
+                ExecStart=
+                ExecStart=/usr/bin/gnome-shell --mode=%i --headless --no-x11 --wayland-display wayland-1
+                """.trimIndent() + "\n",
+            )
+            File(userDir, "dl-mutter-devkit@.service").writeText(
+                """
+                [Unit]
+                Description=DroidLinux Mutter Devkit Viewer (%i)
+                PartOf=org.gnome.Shell@%i.service
+                BindsTo=org.gnome.Shell@%i.service
+                After=org.gnome.Shell@%i.service
+
+                [Service]
+                Type=simple
+                ExecStart=/bin/bash /run/android-bridge/mutter-devkit-launch.sh
+                Restart=no
+                """.trimIndent() + "\n",
+            )
+        } else {
+            File(sysDir, "gdm.service.d").deleteRecursively()
+            File(userDir, "org.gnome.Shell@.service.d").deleteRecursively()
+            File(userDir, "dl-mutter-devkit@.service").delete()
+        }
+
         val greeterScript = File(runDir, "systemd-greeter.sh").apply { delete() }
-        val effectiveGreeterCmd = if (hasGreetd && hasGnomeHeadless) {
+        val effectiveGreeterCmd = if (!useGdm3 && hasGreetd && hasGnomeHeadless) {
             // Runtime-only greeter wrapper uses Properties.Get (allowed by stock Ubuntu gdm.conf)
             // instead of Peer.Ping (rejected by stock dbus.service policy).
             greeterScript.writeText(
@@ -1044,7 +1153,7 @@ class RootfsManager(private val context: Context) {
         val gpuPropArgs = gpuConfig?.env?.entries
             ?.joinToString(" ") { (k, v) -> "--property=Environment=$k=$v" }
             .orEmpty()
-        if (hasGreetd) {
+        if (!useGdm3 && hasGreetd) {
             val initialBlock = if (autoLogin != null && autoLogin.pamService == "gdm-autologin") {
                 val initCmd = effectiveSessionCommand(autoLogin.sessionCmd, gpuWrapperReady)
                 """
@@ -1077,7 +1186,7 @@ class RootfsManager(private val context: Context) {
         }
 
         val bootstrapScript = File(runDir, "systemd-bootstrap.sh")
-        val userStartBlock = if (defaultUid >= 1000 && defaultUser.isNotBlank() && defaultUser != "root") {
+        val userStartBlock = if (!useGdm3 && defaultUid >= 1000 && defaultUser.isNotBlank() && defaultUser != "root") {
             """
             mkdir -p /run/user/${defaultUid}
             chown ${defaultUid}:${defaultGid} /run/user/${defaultUid} 2>/dev/null || true
@@ -1093,6 +1202,50 @@ class RootfsManager(private val context: Context) {
             ""
         }
         val displayStartBlock = when {
+            useGdm3 -> {
+                val autoUser = autoLogin?.user?.takeIf { it.isNotBlank() && it != "root" }
+                val triggerBlock = if (autoUser != null) {
+                    """
+                    echo "[systemd] starting GDM3 headless session for ${autoUser}"
+                    systemd-run --no-block --unit=dl-gdm-session.service \
+                        /usr/libexec/gdm-new-session "${esc(autoUser)}" --headless || true
+                    """.trimIndent()
+                } else {
+                    """
+                    echo "[systemd] requesting GDM3 greeter display on seat0"
+                    gdbus call --system --dest org.gnome.DisplayManager \
+                        --object-path /org/gnome/DisplayManager/LocalDisplayFactory \
+                        --method org.gnome.DisplayManager.LocalDisplayFactory.CreateTransientDisplay >/dev/null 2>&1 || true
+                    """.trimIndent()
+                }
+                """
+                echo "[systemd] starting gdm.service (Ubuntu GDM3)"
+                systemctl start --no-block gdm.service || true
+                g=0
+                GDM_UP=0
+                while [ "${'$'}g" -lt 60 ]; do
+                    if gdbus call --system --dest org.freedesktop.DBus \
+                        --object-path /org/freedesktop/DBus \
+                        --method org.freedesktop.DBus.NameHasOwner \
+                        org.gnome.DisplayManager 2>/dev/null | grep -q "true"; then
+                        echo "[systemd] gdm.service ready"
+                        GDM_UP=1
+                        break
+                    fi
+                    sleep 0.1
+                    g=$((g + 1))
+                done
+                if [ "${'$'}GDM_UP" -eq 1 ]; then
+                    sleep 0.6
+                    DISPLAYS="$(gdbus call --system --dest org.gnome.DisplayManager \
+                        --object-path /org/gnome/DisplayManager/Displays \
+                        --method org.freedesktop.DBus.ObjectManager.GetManagedObjects 2>/dev/null || echo '')"
+                    if echo "${'$'}DISPLAYS" | grep -q '{},'; then
+                        $triggerBlock
+                    fi
+                fi
+                """.trimIndent()
+            }
             hasGreetd -> """
                 if [ -x /usr/sbin/greetd ]; then
                     if [ "${if (hasGnomeHeadless) "1" else "0"}" = "1" ] && [ -z "${if (autoLogin != null) "autologin" else ""}" ]; then
@@ -1169,6 +1322,7 @@ class RootfsManager(private val context: Context) {
                 systemd-run --no-block --unit=dl-accounts.service \
                     --property=Type=dbus --property=BusName=org.freedesktop.Accounts \
                     /usr/libexec/accounts-daemon || true
+                ${if (useGdm3) """wait_bus_names="${'$'}wait_bus_names org.freedesktop.Accounts"""" else ""}
             fi
             # Wait briefly for logind and polkitd before starting the display session so
             # desktop shells (e.g. GNOME Shell polkitAgent) can register their auth agent on boot.

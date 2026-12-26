@@ -232,7 +232,9 @@ class DesktopService : Service() {
             rootfs.sessionLogFile.writeText("")
             File(rootfs.runDir, "session-raw.log").writeText("")
             val useSystemdPid1 = requestedBootMode == "systemd" && !seamless && rootfs.hasSystemdInit()
+            val useGdm3 = useSystemdPid1 && rootfs.hasGdm3Headless()
             val bootMode = when {
+                useGdm3 -> "systemd-pid1, gdm3"
                 useSystemdPid1 -> "systemd-pid1"
                 boot.runAsRoot && !seamless -> "os-managed"
                 else -> "user=${boot.user}:${boot.uid}"
@@ -449,7 +451,7 @@ class DesktopService : Service() {
                 (rootfs.guestPathExists("/usr/bin/gnome-shell") || rootfs.guestPathExists("/usr/sbin/gdm3"))
             val watchBusSock = if (useSystemdPid1) systemdBusSock else systemBusSock
             val needLogind = !useSystemdPid1 && logindBin.exists()
-            val needGdm = guestHasGnome && gdmBin.exists()
+            val needGdm = guestHasGnome && gdmBin.exists() && (!useGdm3 || gpuCfg.path == "A")
             if (needLogind || needGdm) {
                 Thread({
                     var attempts = 0
@@ -476,19 +478,30 @@ class DesktopService : Service() {
                                 )
                             }
                             if (needGdm) {
-                                appendLog("[service] Attaching opt-in gdm-shim (guest has gnome-shell)")
+                                val switcherooOnly = useGdm3
+                                appendLog(
+                                    if (switcherooOnly) {
+                                        "[service] Attaching SwitcherooControl helper (gdm3 owns org.gnome.DisplayManager)"
+                                    } else {
+                                        "[service] Attaching opt-in gdm-shim (guest has gnome-shell)"
+                                    },
+                                )
                                 spawn(
                                     "gdm-shim",
                                     buildList {
                                         add(gdmBin.absolutePath)
                                         add("--bus-socket"); add(watchBusSock.absolutePath)
-                                        if (useSystemdPid1) {
+                                        if (switcherooOnly) {
+                                            add("--switcheroo-only")
+                                        } else if (useSystemdPid1) {
                                             add("--greetd-socket"); add("$runDir/guest-run/greetd.sock")
                                         }
                                         add("--run-dir"); add(runDir)
                                         add("--rootfs"); add(rootfs.rootfsDir.absolutePath)
                                         add("--auth-uid"); add(launchUid.toString())
-                                        add("--ready-file"); add(gdmReadyMarker.absolutePath)
+                                        if (!switcherooOnly) {
+                                            add("--ready-file"); add(gdmReadyMarker.absolutePath)
+                                        }
                                         if (gpuCfg.path == "A" && gpuDeviceName.isNotBlank()) {
                                             add("--gpu-name"); add(gpuDeviceName)
                                         }
