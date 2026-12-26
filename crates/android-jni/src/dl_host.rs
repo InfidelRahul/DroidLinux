@@ -181,8 +181,18 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
 
     let run_log = log_path.clone();
     thread::spawn(move || {
-        if let Err(err) = server.run() {
-            append_diag(Some(&run_log), &format!("dl.ERROR loop exited: {err}"));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.run()));
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => append_diag(Some(&run_log), &format!("dl.ERROR loop exited: {err}")),
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic");
+                append_diag(Some(&run_log), &format!("dl.ERROR compositor panic: {msg}"));
+            }
         }
     });
     let a_dir = run_dir.to_owned();
