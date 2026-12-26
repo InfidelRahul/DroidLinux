@@ -1,16 +1,17 @@
 //! DroidLinux `gpu-host` (`libgpuhost.so`):
-//! - Probes `/dev/kgsl-3d0` (Adreno Turnip+Zink), `/dev/mali0` (Mali PanVK/Venus),
+//! - Probes `/dev/kgsl-3d0` (O_RDWR, Path A: Adreno Turnip+Zink), `/dev/dma_heap/system`
+//!   (O_RDONLY, `VK_KHR_external_memory_fd`), `/dev/mali0` (O_RDWR, Path B target),
 //!   and host `libvulkan.so` device properties.
 //! - Serves `files/run/gpu-host.sock` (`0700`, `SO_PEERCRED` verified) speaking a
-//!   framed Vulkan/Venus capability & command-proxy protocol (`DLGP`).
+//!   framed capability protocol (`DLGP`). Full Venus/gfxstream command proxying for
+//!   Path B is not implemented yet (`proxy_status="stub"`).
 
 use std::ffi::{c_void, CStr};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
 use std::thread;
 
 const RTLD_LAZY: i32 = 1;
@@ -72,13 +73,70 @@ extern "C" {
 
 #[derive(Clone, Debug)]
 struct GpuCaps {
+    path: &'static str,
     backend: &'static str,
+    proxy_status: &'static str,
+    kgsl_rw: bool,
+    dma_heap_r: bool,
+    mali_rw: bool,
     device_name: String,
     vendor_id: u32,
     device_id: u32,
     api_major: u32,
     api_minor: u32,
     api_patch: u32,
+}
+
+fn select_path_and_backend(kgsl_rw: bool, mali_rw: bool) -> (&'static str, &'static str) {
+    if kgsl_rw {
+        ("A", "turnip-zink-kgsl")
+    } else if mali_rw {
+        ("B", "venus-panvk-mali")
+    } else {
+        ("B", "llvmpipe-software")
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_caps_json(caps: &GpuCaps) -> String {
+    format!(
+        "{{\"path\":\"{}\",\"backend\":\"{}\",\"proxy_status\":\"{}\",\"kgsl_rw\":{},\"dma_heap_r\":{},\"mali_rw\":{},\"device\":\"{}\",\"vendor\":\"0x{:04x}\",\"device_id\":\"0x{:04x}\",\"vulkan\":\"{}.{}.{}\"}}",
+        caps.path,
+        caps.backend,
+        caps.proxy_status,
+        caps.kgsl_rw,
+        caps.dma_heap_r,
+        caps.mali_rw,
+        json_escape(&caps.device_name),
+        caps.vendor_id,
+        caps.device_id,
+        caps.api_major,
+        caps.api_minor,
+        caps.api_patch
+    )
+}
+
+fn can_open_rw(path: &str) -> bool {
+    OpenOptions::new().read(true).write(true).open(path).is_ok()
+}
+
+fn can_open_r(path: &str) -> bool {
+    OpenOptions::new().read(true).open(path).is_ok()
 }
 
 fn probe_vulkan() -> Option<(String, u32, u32, u32, u32, u32)> {
@@ -151,19 +209,35 @@ fn probe_vulkan() -> Option<(String, u32, u32, u32, u32, u32)> {
 }
 
 fn detect_caps() -> GpuCaps {
-    let backend = if Path::new("/dev/kgsl-3d0").exists() {
-        "turnip-zink-kgsl"
-    } else if Path::new("/dev/mali0").exists() {
-        "venus-panvk-mali"
-    } else {
-        "llvmpipe-software"
-    };
+    let kgsl_rw = can_open_rw("/dev/kgsl-3d0");
+    let dma_heap_r = can_open_r("/dev/dma_heap/system");
+    let mali_rw = can_open_rw("/dev/mali0");
+    let (path, backend) = select_path_and_backend(kgsl_rw, mali_rw);
+    let proxy_status = "stub";
 
     if let Some((device_name, vendor_id, device_id, api_major, api_minor, api_patch)) = probe_vulkan() {
-        GpuCaps { backend, device_name, vendor_id, device_id, api_major, api_minor, api_patch }
+        GpuCaps {
+            path,
+            backend,
+            proxy_status,
+            kgsl_rw,
+            dma_heap_r,
+            mali_rw,
+            device_name,
+            vendor_id,
+            device_id,
+            api_major,
+            api_minor,
+            api_patch,
+        }
     } else {
         GpuCaps {
+            path,
             backend,
+            proxy_status,
+            kgsl_rw,
+            dma_heap_r,
+            mali_rw,
             device_name: "unavailable".into(),
             vendor_id: 0,
             device_id: 0,
@@ -197,11 +271,7 @@ fn handle_client(mut stream: UnixStream, caps: GpuCaps) -> io::Result<()> {
         }
         let cmd = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
         let payload = match cmd {
-            CMD_GET_CAPS => format!(
-                "{{\"backend\":\"{}\",\"device\":\"{}\",\"vendor\":\"0x{:04x}\",\"device_id\":\"0x{:04x}\",\"vulkan\":\"{}.{}.{}\"}}\n",
-                caps.backend, caps.device_name, caps.vendor_id, caps.device_id,
-                caps.api_major, caps.api_minor, caps.api_patch
-            ),
+            CMD_GET_CAPS => format!("{}\n", format_caps_json(&caps)),
             CMD_PING => "PONG\n".to_string(),
             _ => "ERR_UNKNOWN_CMD\n".to_string(),
         };
@@ -218,11 +288,7 @@ fn main() {
     let caps = detect_caps();
 
     if args.iter().any(|a| a == "--probe") {
-        println!(
-            "{{\"backend\":\"{}\",\"device\":\"{}\",\"vendor\":\"0x{:04x}\",\"device_id\":\"0x{:04x}\",\"vulkan\":\"{}.{}.{}\"}}",
-            caps.backend, caps.device_name, caps.vendor_id, caps.device_id,
-            caps.api_major, caps.api_minor, caps.api_patch
-        );
+        println!("{}", format_caps_json(&caps));
         return;
     }
 
@@ -247,8 +313,16 @@ fn main() {
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o700)).expect("chmod socket");
     let uid = unsafe { geteuid() };
     eprintln!(
-        "gpu-host: listening on {sock_path} (backend={}, device={}, vulkan={}.{}.{})",
-        caps.backend, caps.device_name, caps.api_major, caps.api_minor, caps.api_patch
+        "gpu-host: listening on {sock_path} (path={}, backend={}, kgsl_rw={}, dma_heap_r={}, proxy={}, device={}, vulkan={}.{}.{})",
+        caps.path,
+        caps.backend,
+        caps.kgsl_rw,
+        caps.dma_heap_r,
+        caps.proxy_status,
+        caps.device_name,
+        caps.api_major,
+        caps.api_minor,
+        caps.api_patch
     );
 
     for conn in listener.incoming() {
@@ -261,5 +335,46 @@ fn main() {
                 let _ = handle_client(stream, c);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_a_selected_when_kgsl_rw() {
+        assert_eq!(select_path_and_backend(true, false), ("A", "turnip-zink-kgsl"));
+        assert_eq!(select_path_and_backend(true, true), ("A", "turnip-zink-kgsl"));
+    }
+
+    #[test]
+    fn path_b_selected_when_kgsl_unavailable() {
+        assert_eq!(select_path_and_backend(false, true), ("B", "venus-panvk-mali"));
+        assert_eq!(select_path_and_backend(false, false), ("B", "llvmpipe-software"));
+    }
+
+    #[test]
+    fn format_caps_includes_path_and_escapes_device() {
+        let caps = GpuCaps {
+            path: "A",
+            backend: "turnip-zink-kgsl",
+            proxy_status: "stub",
+            kgsl_rw: true,
+            dma_heap_r: true,
+            mali_rw: false,
+            device_name: "Adreno \"830\"".into(),
+            vendor_id: 0x5143,
+            device_id: 0x44050001,
+            api_major: 1,
+            api_minor: 3,
+            api_patch: 284,
+        };
+        let j = format_caps_json(&caps);
+        assert!(j.contains("\"path\":\"A\""));
+        assert!(j.contains("\"kgsl_rw\":true"));
+        assert!(j.contains("\"dma_heap_r\":true"));
+        assert!(j.contains("\"proxy_status\":\"stub\""));
+        assert!(j.contains("\"device\":\"Adreno \\\"830\\\"\""));
     }
 }
