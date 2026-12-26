@@ -376,6 +376,12 @@ impl VfsState {
             }
         }
 
+        // Pass-through /dev/pts -> real host /dev/pts (paired with /dev/ptmx above).
+        if starts_with_component(norm, b"/dev/pts") {
+            let n = copy_into_nul(out, norm)?;
+            return Ok(Some((ResolvedKind::HostPath, n)));
+        }
+
         // Virtual /dev/shm -> <run_dir>/shm
         if self.run_dir_len > 0 && starts_with_component(norm, b"/dev/shm") {
             let suffix = &norm[b"/dev/shm".len()..];
