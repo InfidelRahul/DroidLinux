@@ -4,9 +4,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="$ROOT/android/app/src/main/assets/gpu"
 OUT_FILE="$OUT_DIR/libvulkan_freedreno_kgsl.so"
-URL="https://github.com/lfdevs/mesa-for-android-container/releases/download/mesa-27.0.0-devel-20261129-r2/mesa-for-android-container_27.0.0-devel-20261129-r2_ubuntu_resolute_arm64.tar.gz"
-TAR_SHA="96a1191afa179017579b6e0a6a1be391baf40349f4c455a71cdfd79177d3d367"
-SO_SHA="114931f115cb1dadf2f47cfa2bb1432eee89314d30913b4462a08aaa85728e77"
+URL="https://github.com/lfdevs/mesa-for-android-container/releases/download/mesa-27.0.0-devel-20261129-r2/mesa-for-android-container_27.0.0-devel-20261129-r2_debian_trixie_arm64.tar.gz"
+TAR_SHA="1ac857cee1c491689f24b6cba77ac13cd255e26dc082e666e66b806c13192e44"
+SO_SHA="71274aa1c08007c937ab1be3641af1bfc1132b36f5c3b6d9b39dc778f5af8b41"
 
 mkdir -p "$OUT_DIR"
 TMP="$(mktemp -d)"

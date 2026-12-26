@@ -467,17 +467,28 @@ class RootfsManager(private val context: Context) {
 
     /**
      * Checks that the deployed guest rootfs provides the glibc shared libraries required by
-     * the bundled Turnip KGSL Vulkan ICD and Zink Gallium driver.
+     * the bundled Turnip KGSL Vulkan ICD (`debian_trixie_arm64`, no `libdisplay-info` needed)
+     * and Zink Gallium driver.
      */
     fun hasTurnipKgslGuestDeps(): Boolean {
         val required = listOf(
             "/lib/ld-linux-aarch64.so.1",
             "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
-            "/usr/lib/aarch64-linux-gnu/libdisplay-info.so.3",
             "/usr/lib/aarch64-linux-gnu/libdrm.so.2",
             "/usr/lib/aarch64-linux-gnu/libstdc++.so.6",
+            "/usr/lib/aarch64-linux-gnu/libz.so.1",
             "/usr/lib/aarch64-linux-gnu/libzstd.so.1",
+            "/usr/lib/aarch64-linux-gnu/libexpat.so.1",
             "/usr/lib/aarch64-linux-gnu/libwayland-client.so.0",
+            "/usr/lib/aarch64-linux-gnu/libX11-xcb.so.1",
+            "/usr/lib/aarch64-linux-gnu/libxcb.so.1",
+            "/usr/lib/aarch64-linux-gnu/libxcb-dri3.so.0",
+            "/usr/lib/aarch64-linux-gnu/libxcb-present.so.0",
+            "/usr/lib/aarch64-linux-gnu/libxcb-xfixes.so.0",
+            "/usr/lib/aarch64-linux-gnu/libxcb-sync.so.1",
+            "/usr/lib/aarch64-linux-gnu/libxcb-randr.so.0",
+            "/usr/lib/aarch64-linux-gnu/libxcb-shm.so.0",
+            "/usr/lib/aarch64-linux-gnu/libxshmfence.so.1",
             "/usr/lib/aarch64-linux-gnu/dri/zink_dri.so",
         )
         return required.all { guestPathExists(it) }
@@ -503,7 +514,7 @@ class RootfsManager(private val context: Context) {
         val stampFile = File(gpuDir, ".turnip_kgsl_stamp")
         val icdFile = File(gpuDir, "turnip_kgsl_icd.json")
         val assetPath = "gpu/libvulkan_freedreno_kgsl.so"
-        val assetStamp = "mfac-27.0.0-devel-20261129-r2-ubuntu-resolute"
+        val assetStamp = "mfac-27.0.0-devel-20261129-r2-debian-trixie"
 
         var usePathA = false
         var fallbackReason = ""
