@@ -1,0 +1,353 @@
+//! Android host adapter for the standalone `dl-compositor` (`../dl-desktop/`).
+//!
+//! Enabled via `--features android-jni/dl-compositor`. Keeps `ANativeWindow`
+//! ownership strictly ordered so `detach_native_window()` completes synchronously
+//! on the compositor thread before `ANativeWindow_release()` runs.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+
+use dl_compositor::{CompositorHandle, DlCompositorServer, HostCommand, HostEvent};
+use dl_core::{
+    DisplayCapabilities, GraphicsCapabilities, InputCapabilities, Insets, IntegrationCapabilities,
+    OutputInfo, PlatformCapabilities, Rotation, Size, SystemCapabilities,
+};
+use wayland_bridge::audio_bridge::run_audio_bridge;
+use wayland_bridge::vaapi_bridge::run_vaapi_bridge;
+
+use crate::{append_diag, AndroidGfxApi, JNIEnv, JObject};
+
+struct RawWindowOwner {
+    api: AndroidGfxApi,
+    window: *mut c_void,
+}
+
+// SAFETY: `window` is released solely via `Drop` after `CompositorHandle::detach_native_window()`
+// has synchronously returned, guaranteeing no concurrent EGL/window access.
+unsafe impl Send for RawWindowOwner {}
+
+impl Drop for RawWindowOwner {
+    fn drop(&mut self) {
+        if !self.window.is_null() {
+            (self.api.release_window)(self.window);
+        }
+    }
+}
+
+struct DlHostState {
+    handle: CompositorHandle,
+    active_window: Option<RawWindowOwner>,
+    output: OutputInfo,
+    guest_clipboard: Arc<Mutex<Option<String>>>,
+    frames: Arc<AtomicU64>,
+    clients: Arc<AtomicU64>,
+    start: Instant,
+    log_path: String,
+}
+
+static DL_HOST: Mutex<Option<DlHostState>> = Mutex::new(None);
+static DL_PENDING_WINDOW: Mutex<Option<RawWindowOwner>> = Mutex::new(None);
+
+fn elapsed_ms(start: Instant) -> u32 {
+    start.elapsed().as_millis() as u32
+}
+
+pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
+    let output = OutputInfo {
+        id: 1,
+        logical_size: Size::new(width.max(320), height.max(240)),
+        scale_120: 120,
+        refresh_mhz: refresh_hz.max(30) * 1000,
+        rotation: Rotation::Normal,
+        safe_area: Insets::zero(),
+    };
+    let caps = PlatformCapabilities {
+        graphics: GraphicsCapabilities {
+            hardware_acceleration: true,
+            dmabuf_import: false,
+            explicit_sync: false,
+            blur_supported: false,
+        },
+        display: DisplayCapabilities {
+            rotation: true,
+            multiple_outputs: true,
+            refresh_rate_control: true,
+            safe_area_insets: true,
+        },
+        input: InputCapabilities {
+            touch: true,
+            pointer: true,
+            keyboard: true,
+            stylus: false,
+        },
+        system: SystemCapabilities {
+            audio: true,
+            networking: true,
+            battery: true,
+            notifications: true,
+        },
+        integration: IntegrationCapabilities {
+            clipboard: true,
+            ime: true,
+            file_portal: true,
+        },
+    };
+
+    let frames = Arc::new(AtomicU64::new(0));
+    let clients = Arc::new(AtomicU64::new(0));
+    let guest_clipboard = Arc::new(Mutex::new(None));
+    let log_path = format!("{run_dir}/wayland.log");
+
+    let ev_frames = Arc::clone(&frames);
+    let ev_clients = Arc::clone(&clients);
+    let ev_clip = Arc::clone(&guest_clipboard);
+    let ev_log = log_path.clone();
+    let on_event = Arc::new(move |ev: HostEvent| match ev {
+        HostEvent::ClientConnected { total } => {
+            ev_clients.store(total, Ordering::Relaxed);
+            append_diag(Some(&ev_log), &format!("dl.client connected total={total}"));
+        }
+        HostEvent::WindowMapped(w) => {
+            append_diag(
+                Some(&ev_log),
+                &format!("dl.window mapped id={} {}x{} @({},{})", w.id.0, w.geometry.width, w.geometry.height, w.geometry.x, w.geometry.y),
+            );
+        }
+        HostEvent::WindowClosed(id) => {
+            append_diag(Some(&ev_log), &format!("dl.window closed id={}", id.0));
+        }
+        HostEvent::ClipboardUpdated(text) => {
+            if let Ok(mut slot) = ev_clip.lock() {
+                *slot = Some(text);
+            }
+        }
+        HostEvent::FrameCommitted { count } => {
+            ev_frames.store(count, Ordering::Relaxed);
+        }
+        HostEvent::Error(err) => {
+            append_diag(Some(&ev_log), &format!("dl.ERROR {err}"));
+        }
+        HostEvent::Stopped => {
+            append_diag(Some(&ev_log), "dl.compositor stopped");
+        }
+        HostEvent::WindowUpdated(_) => {}
+    });
+
+    let server = match DlCompositorServer::new(run_dir, "wayland-0", output, caps, Some(on_event)) {
+        Ok(s) => s,
+        Err(err) => {
+            append_diag(Some(&log_path), &format!("dl.ERROR init failed: {err}"));
+            return false;
+        }
+    };
+    let handle = server.handle();
+
+    let run_log = log_path.clone();
+    thread::spawn(move || {
+        if let Err(err) = server.run() {
+            append_diag(Some(&run_log), &format!("dl.ERROR loop exited: {err}"));
+        }
+    });
+    let a_dir = run_dir.to_owned();
+    thread::spawn(move || {
+        let _ = run_audio_bridge(&a_dir);
+    });
+    let v_dir = run_dir.to_owned();
+    thread::spawn(move || {
+        let _ = run_vaapi_bridge(&v_dir);
+    });
+
+    let pending = DL_PENDING_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(ref owner) = pending {
+        // SAFETY: `owner` stays stored inside `DlHostState.active_window` until detached.
+        match unsafe { handle.attach_native_window(owner.window) } {
+            Ok(()) => append_diag(Some(&log_path), "dl.start surface_attached=true"),
+            Err(err) => {
+                append_diag(Some(&log_path), &format!("dl.ERROR start attach_surface: {err}"));
+            }
+        }
+    } else {
+        append_diag(Some(&log_path), "dl.start surface_attached=false");
+    }
+
+    *DL_HOST.lock().unwrap_or_else(|e| e.into_inner()) = Some(DlHostState {
+        handle,
+        active_window: pending,
+        output,
+        guest_clipboard,
+        frames,
+        clients,
+        start: Instant::now(),
+        log_path,
+    });
+    true
+}
+
+pub fn stop() {
+    let old = DL_HOST.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(mut st) = old {
+        // Detach EGLSurface synchronously before shutdown or transferring ownership.
+        st.handle.detach_native_window();
+        st.handle.shutdown();
+        if let Some(owner) = st.active_window.take() {
+            *DL_PENDING_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(owner);
+        }
+    }
+}
+
+pub unsafe fn attach_surface(env: JNIEnv, surface: JObject) {
+    let Some(api) = AndroidGfxApi::load() else { return };
+    let window = (api.from_surface)(env, surface);
+    if window.is_null() {
+        return;
+    }
+    let owner = RawWindowOwner { api, window };
+    let mut guard = DL_HOST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref mut st) = *guard {
+        if st.active_window.is_some() {
+            st.handle.detach_native_window();
+            st.active_window = None;
+        }
+        let res = st.handle.attach_native_window(owner.window);
+        if let Err(err) = res {
+            append_diag(Some(&st.log_path), &format!("dl.ERROR attach_surface: {err}"));
+        } else {
+            append_diag(Some(&st.log_path), "dl.surface attached");
+        }
+        st.active_window = Some(owner);
+    } else {
+        *DL_PENDING_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(owner);
+    }
+}
+
+pub fn detach_surface() {
+    let mut guard = DL_HOST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref mut st) = *guard {
+        st.handle.detach_native_window();
+        st.active_window = None;
+        append_diag(Some(&st.log_path), "dl.surface detached");
+    }
+    *DL_PENDING_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub fn update_output(width: u32, height: u32, refresh_hz: u32) {
+    if let Ok(mut guard) = DL_HOST.lock() {
+        if let Some(ref mut st) = *guard {
+            st.output.logical_size = Size::new(width.max(320), height.max(240));
+            st.output.refresh_mhz = refresh_hz.max(30) * 1000;
+            let _ = st.handle.send(HostCommand::UpdateOutput {
+                size: st.output.logical_size,
+                scale_120: st.output.scale_120,
+                refresh_mhz: st.output.refresh_mhz,
+                rotation: st.output.rotation,
+                safe_area: st.output.safe_area,
+            });
+        }
+    }
+}
+
+pub fn vsync(frame_time_ms: u32) {
+    if let Ok(guard) = DL_HOST.lock() {
+        if let Some(ref st) = *guard {
+            st.handle.notify_vsync(frame_time_ms);
+        }
+    }
+}
+
+pub fn pointer_motion(x: f64, y: f64) {
+    if let Ok(guard) = DL_HOST.lock() {
+        if let Some(ref st) = *guard {
+            let _ = st.handle.send(HostCommand::PointerMotion { x, y, time_ms: elapsed_ms(st.start) });
+        }
+    }
+}
+
+pub fn pointer_button(button: u32, pressed: bool) {
+    if let Ok(guard) = DL_HOST.lock() {
+        if let Some(ref st) = *guard {
+            let _ = st.handle.send(HostCommand::PointerButton { button, pressed, time_ms: elapsed_ms(st.start) });
+        }
+    }
+}
+
+pub fn pointer_axis(vertical: f64, horizontal: f64, discrete_v: i32, discrete_h: i32) {
+    if let Ok(guard) = DL_HOST.lock() {
+        if let Some(ref st) = *guard {
+            let _ = st.handle.send(HostCommand::PointerAxis {
+                horizontal,
+                vertical,
+                discrete_h,
+                discrete_v,
+                time_ms: elapsed_ms(st.start),
+            });
+        }
+    }
+}
+
+pub fn pointer_axis_stop(vertical: bool, horizontal: bool) {
+    if let Ok(guard) = DL_HOST.lock() {
+        if let Some(ref st) = *guard {
+            let _ = st.handle.send(HostCommand::PointerAxisStop {
+                horizontal,
+                vertical,
+                time_ms: elapsed_ms(st.start),
+            });
+        }
+    }
+}
+
+pub fn key(keycode: u32, pressed: bool) {
+    if let Ok(guard) = DL_HOST.lock() {
+        if let Some(ref st) = *guard {
+            let _ = st.handle.send(HostCommand::Key { evdev_keycode: keycode, pressed, time_ms: elapsed_ms(st.start) });
+        }
+    }
+}
+
+pub fn touch(id: i32, action: i32, x: f64, y: f64) {
+    if let Ok(guard) = DL_HOST.lock() {
+        if let Some(ref st) = *guard {
+            let time_ms = elapsed_ms(st.start);
+            let cmd = match action {
+                0 => HostCommand::TouchDown { slot: id, x, y, time_ms },
+                1 => HostCommand::TouchUp { slot: id, time_ms },
+                3 => HostCommand::TouchCancel,
+                _ => HostCommand::TouchMotion { slot: id, x, y, time_ms },
+            };
+            let _ = st.handle.send(cmd);
+        }
+    }
+}
+
+pub fn commit_text(text: String) {
+    if let Ok(guard) = DL_HOST.lock() {
+        if let Some(ref st) = *guard {
+            let _ = st.handle.send(HostCommand::TextCommit { text });
+        }
+    }
+}
+
+pub fn set_clipboard(text: String) {
+    if let Ok(guard) = DL_HOST.lock() {
+        if let Some(ref st) = *guard {
+            let _ = st.handle.send(HostCommand::SetClipboard { text });
+        }
+    }
+}
+
+pub fn take_guest_clipboard() -> Option<String> {
+    DL_HOST.lock().ok().and_then(|g| {
+        g.as_ref().and_then(|st| st.guest_clipboard.lock().ok().and_then(|mut c| c.take()))
+    })
+}
+
+pub fn frame_count() -> i64 {
+    DL_HOST.lock().ok().and_then(|g| g.as_ref().map(|st| st.frames.load(Ordering::Relaxed) as i64)).unwrap_or(0)
+}
+
+pub fn client_count() -> i64 {
+    DL_HOST.lock().ok().and_then(|g| g.as_ref().map(|st| st.clients.load(Ordering::Relaxed) as i64)).unwrap_or(0)
+}

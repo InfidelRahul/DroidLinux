@@ -5,18 +5,25 @@
 //! - Bridges pointer, keyboard, touch, clipboard, IME text, external output mode,
 //!   and fast OverlayFS profile resets.
 
+#[cfg(feature = "dl-compositor")]
+mod dl_host;
 mod rootfs_extract;
 
 use std::ffi::{c_void, CStr, CString};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+#[cfg(not(feature = "dl-compositor"))]
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(not(feature = "dl-compositor"))]
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+#[cfg(not(feature = "dl-compositor"))]
 use wayland_bridge::audio_bridge::run_audio_bridge;
+#[cfg(not(feature = "dl-compositor"))]
 use wayland_bridge::vaapi_bridge::run_vaapi_bridge;
+#[cfg(not(feature = "dl-compositor"))]
 use wayland_bridge::{DisplayConfig, FramePayload, InputEvent, WaylandCompositor};
 
 // Minimal JNI types with verified table indices (`GetStringUTFChars=169`, `ReleaseStringUTFChars=170`).
@@ -31,6 +38,7 @@ const JNI_GET_STRING_UTF_CHARS: usize = 169;
 const JNI_RELEASE_STRING_UTF_CHARS: usize = 170;
 const JNI_NEW_STRING_UTF: usize = 167;
 const RTLD_LAZY: i32 = 1;
+#[cfg(not(feature = "dl-compositor"))]
 const WINDOW_FORMAT_RGBA_8888: i32 = 1;
 
 #[repr(C)]
@@ -48,9 +56,10 @@ extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
 }
 
-struct AndroidGfxApi {
-    from_surface: extern "C" fn(JNIEnv, JObject) -> *mut c_void,
-    release_window: extern "C" fn(*mut c_void),
+#[cfg_attr(feature = "dl-compositor", allow(dead_code))]
+pub(crate) struct AndroidGfxApi {
+    pub(crate) from_surface: extern "C" fn(JNIEnv, JObject) -> *mut c_void,
+    pub(crate) release_window: extern "C" fn(*mut c_void),
     set_geometry: extern "C" fn(*mut c_void, i32, i32, i32) -> i32,
     lock: extern "C" fn(*mut c_void, *mut ANativeWindowBuffer, *mut c_void) -> i32,
     unlock_and_post: extern "C" fn(*mut c_void) -> i32,
@@ -65,7 +74,7 @@ struct AndroidGfxApi {
 }
 
 impl AndroidGfxApi {
-    fn load() -> Option<Self> {
+    pub(crate) fn load() -> Option<Self> {
         unsafe {
             let h = dlopen(b"libandroid.so\0".as_ptr(), RTLD_LAZY);
             if h.is_null() {
@@ -109,15 +118,19 @@ impl AndroidGfxApi {
     }
 }
 
+#[cfg(not(feature = "dl-compositor"))]
 struct SurfaceTarget {
     api: AndroidGfxApi,
     window: *mut c_void,
     control: Mutex<*mut c_void>,
 }
 
+#[cfg(not(feature = "dl-compositor"))]
 unsafe impl Send for SurfaceTarget {}
+#[cfg(not(feature = "dl-compositor"))]
 unsafe impl Sync for SurfaceTarget {}
 
+#[cfg(not(feature = "dl-compositor"))]
 impl SurfaceTarget {
     fn from_surface(env: JNIEnv, surface: JObject) -> Option<Self> {
         let api = AndroidGfxApi::load()?;
@@ -258,6 +271,7 @@ impl SurfaceTarget {
     }
 }
 
+#[cfg(not(feature = "dl-compositor"))]
 impl Drop for SurfaceTarget {
     fn drop(&mut self) {
         let ctrl = *self.control.lock().unwrap();
@@ -272,6 +286,7 @@ impl Drop for SurfaceTarget {
     }
 }
 
+#[cfg(not(feature = "dl-compositor"))]
 struct LastShmFrame {
     width: u32,
     height: u32,
@@ -280,6 +295,7 @@ struct LastShmFrame {
     pixels: Vec<u8>,
 }
 
+#[cfg(not(feature = "dl-compositor"))]
 struct HostState {
     compositor: Option<Arc<WaylandCompositor>>,
     target: Arc<Mutex<Option<SurfaceTarget>>>,
@@ -288,12 +304,16 @@ struct HostState {
     log_path: String,
 }
 
+#[cfg(not(feature = "dl-compositor"))]
 static HOST: Mutex<Option<HostState>> = Mutex::new(None);
+#[cfg(not(feature = "dl-compositor"))]
 static PENDING_TARGET: Mutex<Option<SurfaceTarget>> = Mutex::new(None);
+#[cfg(not(feature = "dl-compositor"))]
 static BLIT_COUNT: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(feature = "dl-compositor"))]
 static BLIT_ERR_LOGGED: AtomicBool = AtomicBool::new(false);
 
-fn append_diag(log_path: Option<&str>, msg: &str) {
+pub(crate) fn append_diag(log_path: Option<&str>, msg: &str) {
     if let Some(p) = log_path {
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
             let _ = writeln!(f, "{msg}");
@@ -330,6 +350,7 @@ unsafe fn string_to_jstring(env: JNIEnv, s: &str) -> JString {
     new_utf(env, cs.as_ptr() as *const i8)
 }
 
+#[cfg(not(feature = "dl-compositor"))]
 fn push_input(ev: InputEvent) {
     if let Ok(guard) = HOST.lock() {
         if let Some(ref st) = *guard {
@@ -351,6 +372,18 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStartHost(
     seamless: JBoolean,
 ) -> JBoolean {
     let run_dir = jstring_to_string(env, run_dir_j);
+    #[cfg(feature = "dl-compositor")]
+    {
+        let _ = seamless;
+        return u8::from(dl_host::start(
+            &run_dir,
+            width.max(320) as u32,
+            height.max(240) as u32,
+            refresh_hz.max(30) as u32,
+        ));
+    }
+    #[cfg(not(feature = "dl-compositor"))]
+    {
     let cfg = DisplayConfig {
         width: width.max(320) as u32,
         height: height.max(240) as u32,
@@ -427,6 +460,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStartHost(
     });
     drop(host_guard);
     1
+    }
 }
 
 #[no_mangle]
@@ -434,6 +468,12 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStopHost(
     _env: JNIEnv,
     _cls: JObject,
 ) {
+    #[cfg(feature = "dl-compositor")]
+    {
+        dl_host::stop();
+        return;
+    }
+    #[cfg(not(feature = "dl-compositor"))]
     if let Ok(mut guard) = HOST.lock() {
         if let Some(old) = guard.take() {
             // Keep the live SurfaceView window so restarting without recreating the Activity still blits.
@@ -451,6 +491,12 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeAttachSurfac
     _cls: JObject,
     surface: JObject,
 ) {
+    #[cfg(feature = "dl-compositor")]
+    {
+        dl_host::attach_surface(env, surface);
+        return;
+    }
+    #[cfg(not(feature = "dl-compositor"))]
     if let Some(tgt) = SurfaceTarget::from_surface(env, surface) {
         let host_refs = HOST.lock().ok().and_then(|guard| {
             guard.as_ref().map(|st| {
@@ -489,6 +535,12 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeDetachSurfac
     _env: JNIEnv,
     _cls: JObject,
 ) {
+    #[cfg(feature = "dl-compositor")]
+    {
+        dl_host::detach_surface();
+        return;
+    }
+    #[cfg(not(feature = "dl-compositor"))]
     if let Ok(guard) = HOST.lock() {
         if let Some(ref st) = *guard {
             *st.target.lock().unwrap() = None;
@@ -505,6 +557,12 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeUpdateOutput
     height: JInt,
     refresh_hz: JInt,
 ) {
+    #[cfg(feature = "dl-compositor")]
+    {
+        dl_host::update_output(width.max(320) as u32, height.max(240) as u32, refresh_hz.max(30) as u32);
+        return;
+    }
+    #[cfg(not(feature = "dl-compositor"))]
     if let Ok(guard) = HOST.lock() {
         if let Some(ref st) = *guard {
             if let Some(ref comp) = st.compositor {
@@ -519,12 +577,38 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeUpdateOutput
 }
 
 #[no_mangle]
+pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeVsync(
+    _env: JNIEnv,
+    _cls: JObject,
+    frame_time_ms: i64,
+) {
+    #[cfg(feature = "dl-compositor")]
+    dl_host::vsync(frame_time_ms as u32);
+    #[cfg(not(feature = "dl-compositor"))]
+    let _ = frame_time_ms;
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeIsDlCompositor(
+    _env: JNIEnv,
+    _cls: JObject,
+) -> JBoolean {
+    u8::from(cfg!(feature = "dl-compositor"))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePointerMotion(
     _env: JNIEnv,
     _cls: JObject,
     x: JDouble,
     y: JDouble,
 ) {
+    #[cfg(feature = "dl-compositor")]
+    {
+        dl_host::pointer_motion(x, y);
+        return;
+    }
+    #[cfg(not(feature = "dl-compositor"))]
     push_input(InputEvent::PointerMotion { x, y });
 }
 
@@ -535,6 +619,12 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePointerButto
     button: JInt,
     pressed: JBoolean,
 ) {
+    #[cfg(feature = "dl-compositor")]
+    {
+        dl_host::pointer_button(button as u32, pressed != 0);
+        return;
+    }
+    #[cfg(not(feature = "dl-compositor"))]
     push_input(InputEvent::PointerButton { button: button as u32, pressed: pressed != 0 });
 }
 
@@ -545,6 +635,12 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePointerAxis(
     vertical: JDouble,
     horizontal: JDouble,
 ) {
+    #[cfg(feature = "dl-compositor")]
+    {
+        dl_host::pointer_axis(vertical, horizontal, 0, 0);
+        return;
+    }
+    #[cfg(not(feature = "dl-compositor"))]
     push_input(InputEvent::PointerAxis { vertical, horizontal });
 }
 
@@ -558,6 +654,13 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePointerAxisE
     discrete_v: JInt,
     discrete_h: JInt,
 ) {
+    #[cfg(feature = "dl-compositor")]
+    {
+        let _ = source;
+        dl_host::pointer_axis(vertical, horizontal, discrete_v, discrete_h);
+        return;
+    }
+    #[cfg(not(feature = "dl-compositor"))]
     push_input(InputEvent::PointerAxisEx {
         vertical,
         horizontal,
@@ -574,6 +677,12 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePointerAxisS
     vertical: JBoolean,
     horizontal: JBoolean,
 ) {
+    #[cfg(feature = "dl-compositor")]
+    {
+        dl_host::pointer_axis_stop(vertical != 0, horizontal != 0);
+        return;
+    }
+    #[cfg(not(feature = "dl-compositor"))]
     push_input(InputEvent::PointerAxisStop {
         vertical: vertical != 0,
         horizontal: horizontal != 0,
@@ -587,6 +696,12 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeKey(
     keycode: JInt,
     pressed: JBoolean,
 ) {
+    #[cfg(feature = "dl-compositor")]
+    {
+        dl_host::key(keycode as u32, pressed != 0);
+        return;
+    }
+    #[cfg(not(feature = "dl-compositor"))]
     push_input(InputEvent::Key { keycode: keycode as u32, pressed: pressed != 0 });
 }
 
@@ -599,6 +714,13 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeTouch(
     x: JDouble,
     y: JDouble,
 ) {
+    #[cfg(feature = "dl-compositor")]
+    {
+        dl_host::touch(id, action, x, y);
+        return;
+    }
+    #[cfg(not(feature = "dl-compositor"))]
+    {
     let ev = match action {
         0 => InputEvent::TouchDown { id, x, y },
         1 => InputEvent::TouchUp { id },
@@ -606,6 +728,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeTouch(
         _ => InputEvent::TouchMotion { id, x, y },
     };
     push_input(ev);
+    }
 }
 
 #[no_mangle]
@@ -614,7 +737,14 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeSetClipboard
     _cls: JObject,
     text_j: JString,
 ) {
-    push_input(InputEvent::ClipboardSet { text: jstring_to_string(env, text_j) });
+    let text = jstring_to_string(env, text_j);
+    #[cfg(feature = "dl-compositor")]
+    {
+        dl_host::set_clipboard(text);
+        return;
+    }
+    #[cfg(not(feature = "dl-compositor"))]
+    push_input(InputEvent::ClipboardSet { text });
 }
 
 #[no_mangle]
@@ -622,6 +752,9 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeTakeGuestCli
     env: JNIEnv,
     _cls: JObject,
 ) -> JString {
+    #[cfg(feature = "dl-compositor")]
+    let text = dl_host::take_guest_clipboard();
+    #[cfg(not(feature = "dl-compositor"))]
     let text = HOST.lock().ok().and_then(|guard| {
         guard.as_ref().and_then(|st| st.guest_clipboard.lock().ok().and_then(|mut c| c.take()))
     });
@@ -637,7 +770,14 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeCommitText(
     _cls: JObject,
     text_j: JString,
 ) {
-    push_input(InputEvent::TextCommit { text: jstring_to_string(env, text_j) });
+    let text = jstring_to_string(env, text_j);
+    #[cfg(feature = "dl-compositor")]
+    {
+        dl_host::commit_text(text);
+        return;
+    }
+    #[cfg(not(feature = "dl-compositor"))]
+    push_input(InputEvent::TextCommit { text });
 }
 
 /// Fast `< 2s` OverlayFS profile reset: wipes `upperDir` atomically and recreates it empty.
@@ -702,6 +842,9 @@ pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetFrameCount(
     _env: JNIEnv,
     _cls: JObject,
 ) -> i64 {
+    #[cfg(feature = "dl-compositor")]
+    return dl_host::frame_count();
+    #[cfg(not(feature = "dl-compositor"))]
     if let Ok(guard) = HOST.lock() {
         if let Some(ref st) = *guard {
             if let Some(ref comp) = st.compositor {
@@ -709,6 +852,7 @@ pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetFrameCount(
             }
         }
     }
+    #[cfg(not(feature = "dl-compositor"))]
     0
 }
 
@@ -717,6 +861,9 @@ pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetClientCount(
     _env: JNIEnv,
     _cls: JObject,
 ) -> i64 {
+    #[cfg(feature = "dl-compositor")]
+    return dl_host::client_count();
+    #[cfg(not(feature = "dl-compositor"))]
     if let Ok(guard) = HOST.lock() {
         if let Some(ref st) = *guard {
             if let Some(ref comp) = st.compositor {
@@ -724,5 +871,6 @@ pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetClientCount(
             }
         }
     }
+    #[cfg(not(feature = "dl-compositor"))]
     0
 }
