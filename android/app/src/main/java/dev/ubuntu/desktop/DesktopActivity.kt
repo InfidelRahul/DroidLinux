@@ -76,6 +76,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private var mouseChipActive = false
     private var importing = false
     private var sessionActive = false
+    private var useDlCompositor = false
+    private var surfaceAlive = false
+    private var vsyncRunning = false
     private var activeOsName = "Linux"
     private var startRequestedAtMs = 0L
     private var backCallback: Any? = null
@@ -87,6 +90,16 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private var lastPulledClip = ""
     private val displayPrefs by lazy { getSharedPreferences("droidlinux", MODE_PRIVATE) }
     private val relaxRefreshRunnable = Runnable { applySurfaceFrameRate(boost = false) }
+    private val vsyncCallback = object : android.view.Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!vsyncRunning || !sessionActive || !surfaceAlive || trackpadMode || !useDlCompositor) {
+                vsyncRunning = false
+                return
+            }
+            NativeBridge.nativeVsync(frameTimeNanos / 1_000_000L)
+            android.view.Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
     private val clipboardPollRunnable = object : Runnable {
         override fun run() {
             if (!sessionActive) return
@@ -143,6 +156,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         guestImeView.inputHandler = inputHandler
         guestImeView.accessoryBar = imeAccessoryBar
         inputHandler.onNonModifierKeySent = { imeAccessoryBar.consumeLatched() }
+        useDlCompositor = runCatching { NativeBridge.nativeIsDlCompositor() }.getOrDefault(false)
+        inputHandler.useNativeTouch = useDlCompositor
         startupOverlay = findViewById(R.id.startupOverlay)
         bootOverlay = findViewById(R.id.bootOverlay)
         bootSpinner = findViewById(R.id.bootSpinner)
@@ -253,12 +268,14 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
 
     override fun onPause() {
         DesktopService.onStateChanged = null
+        stopVsync()
         handler.removeCallbacks(clipboardPollRunnable)
         imeAccessoryBar.releaseAll()
         super.onPause()
     }
 
     override fun onDestroy() {
+        stopVsync()
         updateBackHandler(false)
         handler.removeCallbacks(bootPollRunnable)
         handler.removeCallbacks(clipboardPollRunnable)
@@ -300,9 +317,11 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        surfaceAlive = true
         if (!trackpadMode) {
             runCatching { NativeBridge.nativeAttachSurface(holder.surface) }
             applySurfaceFrameRate(boost = false)
+            startVsync()
         }
     }
 
@@ -319,6 +338,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        surfaceAlive = false
+        stopVsync()
         handler.removeCallbacks(relaxRefreshRunnable)
         if (!trackpadMode) {
             runCatching { NativeBridge.nativeDetachSurface() }
@@ -606,6 +627,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
 
         if (extDisplay != null && presentation == null) {
             trackpadMode = true
+            stopVsync()
             if (sessionActive) trackpadBanner.visibility = View.VISIBLE
             presentation = ExternalDisplayPresentation(this, extDisplay, inputHandler).also { it.show() }
         } else if (extDisplay == null && presentation != null) {
@@ -615,6 +637,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             trackpadBanner.visibility = View.GONE
             if (surfaceView.holder.surface.isValid) {
                 runCatching { NativeBridge.nativeAttachSurface(surfaceView.holder.surface) }
+                startVsync()
             }
         }
     }
@@ -824,8 +847,21 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
     }
 
+    private fun startVsync() {
+        if (!useDlCompositor || vsyncRunning || !sessionActive || !surfaceAlive || trackpadMode) return
+        vsyncRunning = true
+        android.view.Choreographer.getInstance().postFrameCallback(vsyncCallback)
+    }
+
+    private fun stopVsync() {
+        vsyncRunning = false
+        android.view.Choreographer.getInstance().removeFrameCallback(vsyncCallback)
+    }
+
     private fun restoreActiveSessionUi() {
         sessionActive = true
+        useDlCompositor = runCatching { NativeBridge.nativeIsDlCompositor() }.getOrDefault(false)
+        inputHandler.useNativeTouch = useDlCompositor
         activeOsName = DesktopService.activeOsName.ifBlank { rootfs.resolveBootConfig().name }
         seamlessMode = DesktopService.activeSeamless
         updateBackHandler(true)
@@ -844,12 +880,14 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             handler.removeCallbacks(bootPollRunnable)
             handler.postDelayed(bootPollRunnable, 300L)
         }
+        startVsync()
         handler.removeCallbacks(clipboardPollRunnable)
         ensureClipboardSessionSynced()
         handler.postDelayed(clipboardPollRunnable, 700L)
     }
 
     private fun restoreStartupUi() {
+        stopVsync()
         handler.removeCallbacks(bootPollRunnable)
         handler.removeCallbacks(clipboardPollRunnable)
         imeAccessoryBar.releaseAll()
@@ -880,6 +918,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         startForegroundService(intent)
         startRequestedAtMs = System.currentTimeMillis()
         sessionActive = true
+        useDlCompositor = runCatching { NativeBridge.nativeIsDlCompositor() }.getOrDefault(false)
+        inputHandler.useNativeTouch = useDlCompositor
         updateBackHandler(true)
         setImmersiveFullscreen(true)
         startupOverlay.visibility = View.GONE
@@ -892,6 +932,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         if (trackpadMode) {
             trackpadBanner.visibility = View.VISIBLE
         }
+        startVsync()
         handler.removeCallbacks(bootPollRunnable)
         handler.postDelayed(bootPollRunnable, 300L)
         lastPushedClip = ""

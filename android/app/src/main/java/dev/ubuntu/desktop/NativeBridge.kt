@@ -27,6 +27,10 @@ object NativeBridge {
 
     external fun nativeUpdateOutput(width: Int, height: Int, refreshHz: Int)
 
+    external fun nativeVsync(frameTimeMs: Long)
+
+    external fun nativeIsDlCompositor(): Boolean
+
     external fun nativePointerMotion(x: Double, y: Double)
 
     external fun nativePointerButton(button: Int, pressed: Boolean)

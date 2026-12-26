@@ -21,6 +21,10 @@ import kotlin.math.roundToInt
 class InputHandler {
     private val mainHandler = Handler(Looper.getMainLooper())
     var onNonModifierKeySent: (() -> Unit)? = null
+    /** When true (dl-compositor backend), forward real multi-touch `wl_touch` events. */
+    var useNativeTouch: Boolean = false
+    private val activeTouchIds = HashSet<Int>()
+    private var nativeTouchYielded = false
     private var cursorX = 640.0
     private var cursorY = 360.0
     private var maxW = 1920.0
@@ -83,6 +87,10 @@ class InputHandler {
     fun resetActiveState() {
         mainHandler.removeCallbacks(longPressRunnable)
         pendingLeftDown = false
+        if (activeTouchIds.isNotEmpty()) {
+            NativeBridge.nativeTouch(0, TOUCH_CANCEL, 0.0, 0.0)
+            activeTouchIds.clear()
+        }
         if (dragging) {
             NativeBridge.nativePointerButton(BTN_LEFT, false)
             dragging = false
@@ -135,11 +143,61 @@ class InputHandler {
         if ((event.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE && !trackpadMode) {
             return onMouseEvent(event)
         }
-        return if (trackpadMode) {
-            onTrackpadEvent(event)
-        } else {
-            onDirectTouchPointerEvent(event)
+        return when {
+            trackpadMode -> onTrackpadEvent(event)
+            useNativeTouch -> onNativeTouchEvent(event)
+            else -> onDirectTouchPointerEvent(event)
         }
+    }
+
+    private fun onNativeTouchEvent(event: MotionEvent): Boolean {
+        if (nativeTouchYielded) {
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                nativeTouchYielded = false
+            } else if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                nativeTouchYielded = false
+            } else {
+                return false
+            }
+        }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                nativeTouchYielded = false
+                val id = event.getPointerId(0)
+                activeTouchIds.add(id)
+                NativeBridge.nativeTouch(id, TOUCH_DOWN, mapX(event.getX(0)), mapY(event.getY(0)))
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (event.pointerCount >= 3) {
+                    // Yield 3+-finger gestures (e.g. OEM swipe-down screenshot) to Android.
+                    nativeTouchYielded = true
+                    resetActiveState()
+                    return false
+                }
+                val idx = event.actionIndex
+                val id = event.getPointerId(idx)
+                activeTouchIds.add(id)
+                NativeBridge.nativeTouch(id, TOUCH_DOWN, mapX(event.getX(idx)), mapY(event.getY(idx)))
+            }
+            MotionEvent.ACTION_MOVE -> {
+                for (i in 0 until event.pointerCount) {
+                    val id = event.getPointerId(i)
+                    NativeBridge.nativeTouch(id, TOUCH_MOTION, mapX(event.getX(i)), mapY(event.getY(i)))
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
+                val idx = event.actionIndex
+                val id = event.getPointerId(idx)
+                activeTouchIds.remove(id)
+                NativeBridge.nativeTouch(id, TOUCH_UP, mapX(event.getX(idx)), mapY(event.getY(idx)))
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                nativeTouchYielded = false
+                resetActiveState()
+            }
+            else -> return false
+        }
+        return true
     }
 
     private fun onDirectTouchPointerEvent(event: MotionEvent): Boolean {
@@ -270,7 +328,10 @@ class InputHandler {
                 twoFingerMoved = false
                 longPressFired = false
             }
-            MotionEvent.ACTION_CANCEL -> resetActiveState()
+            MotionEvent.ACTION_CANCEL -> {
+                nativeTouchYielded = false
+                resetActiveState()
+            }
             else -> return false
         }
         return true
@@ -405,7 +466,10 @@ class InputHandler {
                 twoFingerDown = false
                 twoFingerMoved = false
             }
-            MotionEvent.ACTION_CANCEL -> resetActiveState()
+            MotionEvent.ACTION_CANCEL -> {
+                nativeTouchYielded = false
+                resetActiveState()
+            }
         }
         return true
     }
@@ -534,6 +598,10 @@ class InputHandler {
         const val BTN_LEFT = 0x110
         const val BTN_RIGHT = 0x111
         const val BTN_MIDDLE = 0x112
+        private const val TOUCH_DOWN = 0
+        private const val TOUCH_UP = 1
+        private const val TOUCH_MOTION = 2
+        private const val TOUCH_CANCEL = 3
         private const val AXIS_SOURCE_WHEEL = 0
         private const val AXIS_SOURCE_FINGER = 1
         private const val WHEEL_STEP_PX = 15.0
