@@ -881,8 +881,10 @@ class RootfsManager(private val context: Context) {
             "dbus.service.d" to "[Service]\nType=simple\n",
             "polkit.service.d" to "[Service]\nType=dbus\n",
             "accounts-daemon.service.d" to "[Service]\nType=dbus\n",
-            "user-runtime-dir@.service.d" to "[Service]\nExecStart=\nExecStart=/bin/sh -c 'mkdir -p /run/user/%i && chmod 0700 /run/user/%i && (chown %i /run/user/%i 2>/dev/null || true)'\nExecStop=\n",
-            "user@.service.d" to "[Service]\nType=simple\nPAMName=\nDelegate=\n",
+            "user-runtime-dir@.service.d" to "[Service]\nExecStart=\nExecStart=/bin/sh -c 'mkdir -p /run/user/%i && chmod 0755 /run/user && chmod 0700 /run/user/%i && (chown %i /run/user/%i 2>/dev/null || true)'\nExecStop=\n",
+            // Clear DelegateSubgroup=init.scope (which exits 219/CGROUP without real kernel cgroup
+            // delegation) and set XDG_RUNTIME_DIR because PAMName= is cleared.
+            "user@.service.d" to "[Service]\nType=simple\nPAMName=\nDelegate=\nDelegateSubgroup=\nEnvironment=XDG_RUNTIME_DIR=/run/user/%i\n",
         )
         for ((dirName, body) in unitDropIns) {
             val d = File(sysDir, dirName).apply { mkdirs() }
