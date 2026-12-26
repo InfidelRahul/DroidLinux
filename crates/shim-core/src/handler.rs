@@ -226,26 +226,36 @@ fn default_unrecorded_owner(guest_path: Option<&[u8]>, state: &ShimState) -> (u3
 
 /// Derive a guest path (or direct `/run/user/<uid>` match) from an open fd via `/proc/self/fd`.
 #[inline]
+fn fmt_proc_self_fd(fd: i32, out: &mut [u8; 48]) -> Option<usize> {
+    if fd < 0 {
+        return None;
+    }
+    let mut nbuf = [0u8; 20];
+    let p1 = copy_slice(out, 0, b"/proc/self/fd/")?;
+    let p2 = copy_slice(out, p1, fmt_u64(fd as u64, &mut nbuf))?;
+    if p2 >= out.len() {
+        return None;
+    }
+    out[p2] = 0;
+    Some(p2)
+}
+
+#[inline]
+unsafe fn readlink_proc_fd(fd: i32, target: &mut [u8]) -> isize {
+    let mut link = [0u8; 48];
+    if fmt_proc_self_fd(fd, &mut link).is_none() {
+        return -1;
+    }
+    sc4(SYS_READLINKAT, AT_FDCWD as usize, link.as_ptr() as usize, target.as_mut_ptr() as usize, target.len())
+}
+
+#[inline]
 unsafe fn resolve_fd_guest_owner(fd: i32, state: &ShimState) -> (u32, u32) {
     if fd < 0 || state.creds.euid == 0 {
         return (0, 0);
     }
-    let mut link = [0u8; 48];
-    let mut nbuf = [0u8; 20];
-    let p1 = match copy_slice(&mut link, 0, b"/proc/self/fd/") {
-        Some(n) => n,
-        None => return (0, 0),
-    };
-    let p2 = match copy_slice(&mut link, p1, fmt_u64(fd as u64, &mut nbuf)) {
-        Some(n) => n,
-        None => return (0, 0),
-    };
-    if p2 >= link.len() {
-        return (0, 0);
-    }
-    link[p2] = 0;
     let mut target = [0u8; PATH_MAX_LEN];
-    let n = sc4(SYS_READLINKAT, AT_FDCWD as usize, link.as_ptr() as usize, target.as_mut_ptr() as usize, target.len());
+    let n = readlink_proc_fd(fd, &mut target);
     if n <= 0 {
         return (0, 0);
     }
@@ -592,26 +602,8 @@ fn do_openat(
             let is_maps = eq_bytes(&raw[..len], b"maps") || raw[..len].ends_with(b"/maps");
             let is_auxv = eq_bytes(&raw[..len], b"auxv") || raw[..len].ends_with(b"/auxv");
             if (is_maps || is_auxv) && dirfd >= 0 {
-                let mut fdp = [0u8; 64];
-                let mut nbuf = [0u8; 20];
-                let ds = fmt_u64(dirfd as u64, &mut nbuf);
-                let mut pos = 0usize;
-                let prefix = b"/proc/self/fd/";
-                fdp[..prefix.len()].copy_from_slice(prefix);
-                pos += prefix.len();
-                fdp[pos..pos + ds.len()].copy_from_slice(ds);
-                pos += ds.len();
-                fdp[pos] = 0;
                 let mut dtarget = [0u8; PATH_MAX_LEN];
-                let dn = unsafe {
-                    sc4(
-                        SYS_READLINKAT,
-                        AT_FDCWD as usize,
-                        fdp.as_ptr() as usize,
-                        dtarget.as_mut_ptr() as usize,
-                        dtarget.len(),
-                    )
-                };
+                let dn = unsafe { readlink_proc_fd(dirfd, &mut dtarget) };
                 if dn > 0 && starts_with(&dtarget[..dn as usize], b"/proc/") {
                     return if is_maps {
                         open_synthetic_proc_maps(&state.vfs)
@@ -1170,13 +1162,10 @@ unsafe fn link_copy_fallback(
         return -EPERM;
     }
     let src_fd = if empty_src {
-        let mut fdp = [0u8; 64];
-        let mut nbuf = [0u8; 20];
-        let ds = fmt_u64(d1 as u64, &mut nbuf);
-        let prefix = b"/proc/self/fd/";
-        fdp[..prefix.len()].copy_from_slice(prefix);
-        fdp[prefix.len()..prefix.len() + ds.len()].copy_from_slice(ds);
-        fdp[prefix.len() + ds.len()] = 0;
+        let mut fdp = [0u8; 48];
+        if fmt_proc_self_fd(d1, &mut fdp).is_none() {
+            return -EBADF;
+        }
         sc4(SYS_OPENAT, AT_FDCWD as usize, fdp.as_ptr() as usize, O_RDONLY | O_CLOEXEC, 0)
     } else {
         sc4(SYS_OPENAT, d1 as usize, h1.as_ptr() as usize, O_RDONLY | O_CLOEXEC, 0)
@@ -1437,25 +1426,8 @@ unsafe fn do_getdents64(state: &mut ShimState, fd: i32, dirp: *mut u8, count: us
         return sc3(SYS_GETDENTS64, fd as usize, dirp as usize, count);
     }
 
-    let mut fdp = [0u8; 64];
-    let mut nbuf = [0u8; 20];
-    let ds = fmt_u64(fd as u64, &mut nbuf);
-    let prefix = b"/proc/self/fd/";
-    let mut ppos = 0usize;
-    fdp[..prefix.len()].copy_from_slice(prefix);
-    ppos += prefix.len();
-    fdp[ppos..ppos + ds.len()].copy_from_slice(ds);
-    ppos += ds.len();
-    fdp[ppos] = 0;
-
     let mut fd_host = [0u8; PATH_MAX_LEN];
-    let hlen = sc4(
-        SYS_READLINKAT,
-        AT_FDCWD as usize,
-        fdp.as_ptr() as usize,
-        fd_host.as_mut_ptr() as usize,
-        fd_host.len() - 1,
-    );
+    let hlen = readlink_proc_fd(fd, &mut fd_host[..PATH_MAX_LEN - 1]);
     if hlen <= 0 {
         return sc3(SYS_GETDENTS64, fd as usize, dirp as usize, count);
     }
@@ -1761,14 +1733,8 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                 let rc = sc4(SYS_FACCESSAT2, a[0], a[1], a[2], flags);
                 if (rc == -ENOSYS || rc == -EINVAL) && (a[0] as i32) >= 0 {
                     // Fallback for older Android kernels lacking faccessat2(AT_EMPTY_PATH).
-                    let mut fdp = [0u8; 64];
-                    let mut nbuf = [0u8; 20];
-                    let ds = fmt_u64(a[0] as u64, &mut nbuf);
-                    const PFX: &[u8] = b"/proc/self/fd/";
-                    if PFX.len() + ds.len() < fdp.len() {
-                        fdp[..PFX.len()].copy_from_slice(PFX);
-                        fdp[PFX.len()..PFX.len() + ds.len()].copy_from_slice(ds);
-                        fdp[PFX.len() + ds.len()] = 0;
+                    let mut fdp = [0u8; 48];
+                    if fmt_proc_self_fd(a[0] as i32, &mut fdp).is_some() {
                         sc3(SYS_FACCESSAT, AT_FDCWD as usize, fdp.as_ptr() as usize, a[2])
                     } else {
                         rc
@@ -2234,14 +2200,8 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             // Android 15 SELinux denies fstatfs(pidfd) with -EACCES, causing systemd/pam_systemd
             // to abort session registration (PAM_SYSTEM_ERR) instead of falling back to no pidfs.
             if rc == -EACCES && (a[0] as i32) >= 0 {
-                let mut fdp = [0u8; 64];
-                let mut nbuf = [0u8; 20];
-                let ds = fmt_u64(a[0] as u64, &mut nbuf);
-                fdp[..14].copy_from_slice(b"/proc/self/fd/");
-                fdp[14..14 + ds.len()].copy_from_slice(ds);
-                fdp[14 + ds.len()] = 0;
                 let mut dtarget = [0u8; 64];
-                let dn = sc4(SYS_READLINKAT, AT_FDCWD as usize, fdp.as_ptr() as usize, dtarget.as_mut_ptr() as usize, dtarget.len());
+                let dn = readlink_proc_fd(a[0] as i32, &mut dtarget);
                 if dn > 0 && starts_with(&dtarget[..dn as usize], b"anon_inode:[pidfd]") {
                     return (-EOPNOTSUPP, false);
                 }
