@@ -10,13 +10,14 @@ Android runs a real `aarch64` Linux kernel. DroidLinux avoids CPU emulation (no 
 
 ```text
 DroidLinux/
-├── Cargo.toml                      # Workspace root (all 8 crates)
+├── Cargo.toml                      # Workspace root (all 9 crates)
 ├── .cargo/config.toml              # Cross-compile linkers (musl static + Android NDK/Termux)
 ├── crates/
 │   ├── host-probe/                 # Phase 0: kernel & SELinux capability probe
 │   ├── shim-core/                  # Phase 1–2: #![no_std] seccomp BPF + SIGSYS + VFS + OverlayFS + ELF64
 │   ├── fakeroot-shm/               # Phase 2: #![no_std] memfd shared arena + futex lock + fakeroot.bin
 │   ├── logind-shim/                # Phase 2: D-Bus v1 org.freedesktop.login1 service
+│   ├── gdm-shim/                   # Opt-in org.gnome.DisplayManager <-> greetd D-Bus adapter
 │   ├── wayland-bridge/             # Phase 3–5: Wayland compositor + AAudio + VA-API/AMediaCodec
 │   ├── android-jni/                # Phase 3–4: cdylib (libdesktop_host.so) JNI + ANativeWindow/AHB
 │   ├── gpu-host/                   # Phase 4: Vulkan capability proxy (Turnip/Zink, Venus/PanVK)
@@ -38,7 +39,7 @@ DroidLinux/
 ## Build & Verify
 
 ```bash
-# Build all 8 Rust crates and stage jniLibs/arm64-v8a/lib*.so
+# Build all 9 Rust crates and stage jniLibs/arm64-v8a/lib*.so
 ./tests/stage_jni_libs.sh aarch64-linux-android
 
 # Run live verification checks on an arm64 Android device
