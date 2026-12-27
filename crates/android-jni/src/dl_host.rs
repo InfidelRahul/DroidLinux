@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use dl_compositor::{CompositorHandle, DlCompositorServer, HostCommand, HostEvent};
 use dl_core::{
-    AccentColor, DisplayCapabilities, DisplayPreset, GraphicsCapabilities, InputCapabilities, Insets,
-    IntegrationCapabilities, OutputInfo, PlatformCapabilities, Rotation, Size, SystemCapabilities,
-    ThemeMode, UiStyle,
+    AccentColor, DisplayCapabilities, DisplayPreset, DisplayScaleOverride, GraphicsCapabilities,
+    InputCapabilities, Insets, IntegrationCapabilities, OutputInfo, PlatformCapabilities, Rotation,
+    Size, SystemCapabilities, ThemeMode, UiStyle,
 };
 use dl_shell::{AppearanceSnapshot, SessionClient};
 use wayland_bridge::audio_bridge::run_audio_bridge;
@@ -46,6 +46,7 @@ struct DlHostState {
     output: OutputInfo,
     phys_size: (u32, u32),
     resolution_preset: u8,
+    scale_override: u8,
     guest_clipboard: Arc<Mutex<Option<String>>>,
     frames: Arc<AtomicU64>,
     clients: Arc<AtomicU64>,
@@ -140,16 +141,18 @@ fn phys_notch_to_logical(phys: Option<(u32, u32, u32, u32)>, scale_120: u32) -> 
 }
 
 pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
-    let (logical_size, scale_120) = compute_output_geometry_for_preset(width, height, 0);
     let phys_safe = *DL_PENDING_SAFE_AREA.lock().unwrap_or_else(|e| e.into_inner());
-    let output = OutputInfo {
-        id: 1,
-        logical_size,
-        scale_120,
-        refresh_mhz: refresh_hz.max(30) * 1000,
-        rotation: Rotation::Normal,
-        safe_area: phys_insets_to_logical(phys_safe, scale_120),
-    };
+    let (sl, st, sr, sb) = phys_safe;
+    let output = DisplayPreset::Standard720.output_info(
+        1,
+        width,
+        height,
+        DisplayScaleOverride::Auto,
+        refresh_hz.max(30) * 1000,
+        Rotation::Normal,
+        Insets::new(st, sr, sb, sl),
+    );
+    let scale_120 = output.scale_120;
     let caps = PlatformCapabilities {
         graphics: GraphicsCapabilities {
             hardware_acceleration: true,
@@ -233,6 +236,20 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
         }
         HostEvent::FrameCommitted { count } => {
             ev_frames.store(count, Ordering::Relaxed);
+        }
+        HostEvent::GpuCapsReported {
+            dmabuf_import,
+            dmabuf_modifiers,
+            ahb_interop,
+            explicit_sync,
+            format_count,
+        } => {
+            append_diag(
+                Some(&ev_log),
+                &format!(
+                    "dl.gpu dmabuf_import={dmabuf_import} modifiers={dmabuf_modifiers} ahb_interop={ahb_interop} explicit_sync={explicit_sync} formats={format_count}"
+                ),
+            );
         }
         HostEvent::Error(err) => {
             append_diag(Some(&ev_log), &format!("dl.ERROR {err}"));
@@ -341,18 +358,20 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
                         let _ = sync_handle.send(HostCommand::SetReducedMotion(app.reduced_motion));
                         let _ = sync_handle.send(HostCommand::SetHighContrast(app.high_contrast));
                         let preset = app.resolution_preset.min(DisplayPreset::MAX_ID);
-                        set_resolution_preset(preset);
+                        let scale_ov = app.scale_override.min(DisplayScaleOverride::MAX_ID);
+                        set_display_profile(preset, scale_ov);
                         append_diag(
                             Some(&sync_log),
                             &format!(
-                                "dl.appearance ui_style={} theme={} accent={} blur={} opacity={} wp={} res_preset={}",
+                                "dl.appearance ui_style={} theme={} accent={} blur={} opacity={} wp={} res_preset={} scale_ov={}",
                                 if app.ui_style_mobile { "mobile" } else { "desktop" },
                                 if app.theme_dark { "dark" } else { "light" },
                                 AccentColor::from_id(app.accent).as_str(),
                                 app.blur_enabled,
                                 app.glass_opacity_pct,
                                 app.wallpaper_id,
-                                preset
+                                preset,
+                                scale_ov
                             ),
                         );
                         last_appearance = Some(app);
@@ -384,6 +403,7 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
         output,
         phys_size: (width.max(320), height.max(240)),
         resolution_preset: 0,
+        scale_override: 0,
         guest_clipboard,
         frames,
         clients,
@@ -446,67 +466,78 @@ pub fn update_output(width: u32, height: u32, refresh_hz: u32) {
     if let Ok(mut guard) = DL_HOST.lock() {
         if let Some(ref mut st) = *guard {
             st.phys_size = (width.max(320), height.max(240));
-            let (logical_size, scale_120) =
-                compute_output_geometry_for_preset(st.phys_size.0, st.phys_size.1, st.resolution_preset);
-            let phys_safe = *DL_PENDING_SAFE_AREA.lock().unwrap_or_else(|e| e.into_inner());
-            st.output.logical_size = logical_size;
-            st.output.scale_120 = scale_120;
-            st.output.refresh_mhz = refresh_hz.max(30) * 1000;
-            st.output.safe_area = phys_insets_to_logical(phys_safe, scale_120);
+            let (sl, top, sr, sb) = *DL_PENDING_SAFE_AREA.lock().unwrap_or_else(|e| e.into_inner());
+            let next = DisplayPreset::from_id(st.resolution_preset).output_info(
+                st.output.id,
+                st.phys_size.0,
+                st.phys_size.1,
+                DisplayScaleOverride::from_id(st.scale_override),
+                refresh_hz.max(30) * 1000,
+                st.output.rotation,
+                Insets::new(top, sr, sb, sl),
+            );
+            st.output = next;
             let _ = st.handle.send(HostCommand::SetTargetShortEdge(
                 DisplayPreset::from_id(st.resolution_preset).target_short_edge(),
             ));
             let _ = st.handle.send(HostCommand::UpdateOutput {
-                size: st.output.logical_size,
-                scale_120: st.output.scale_120,
-                refresh_mhz: st.output.refresh_mhz,
-                rotation: st.output.rotation,
-                safe_area: st.output.safe_area,
+                physical_size: next.physical_size,
+                size: next.logical_size,
+                scale_120: next.scale_120,
+                refresh_mhz: next.refresh_mhz,
+                rotation: next.rotation,
+                safe_area: next.safe_area,
             });
-            let notch = phys_notch_to_logical(*DL_PENDING_NOTCH.lock().unwrap_or_else(|e| e.into_inner()), scale_120);
+            let notch = phys_notch_to_logical(*DL_PENDING_NOTCH.lock().unwrap_or_else(|e| e.into_inner()), next.scale_120);
             let _ = st.handle.send(HostCommand::SetNotchRect(notch));
             append_diag(
                 Some(&st.log_path),
                 &format!(
-                    "dl.output phys={}x{} logical={}x{} scale_120={scale_120} preset={}",
-                    st.phys_size.0, st.phys_size.1, logical_size.width, logical_size.height, st.resolution_preset
+                    "dl.output phys={}x{} logical={}x{} scale_120={} preset={} scale_ov={}",
+                    next.physical_size.width, next.physical_size.height, next.logical_size.width, next.logical_size.height, next.scale_120, st.resolution_preset, st.scale_override
                 ),
             );
         }
     }
 }
 
-pub fn set_resolution_preset(preset: u8) {
+pub fn set_display_profile(preset: u8, scale_override: u8) {
     let preset = preset.min(DisplayPreset::MAX_ID);
+    let scale_override = scale_override.min(DisplayScaleOverride::MAX_ID);
     if let Ok(mut guard) = DL_HOST.lock() {
         if let Some(ref mut st) = *guard {
-            if st.resolution_preset == preset {
+            if st.resolution_preset == preset && st.scale_override == scale_override {
                 return;
             }
             st.resolution_preset = preset;
-            let (logical_size, scale_120) =
-                compute_output_geometry_for_preset(st.phys_size.0, st.phys_size.1, preset);
-            let phys_safe = *DL_PENDING_SAFE_AREA.lock().unwrap_or_else(|e| e.into_inner());
-            st.output.logical_size = logical_size;
-            st.output.scale_120 = scale_120;
-            st.output.safe_area = phys_insets_to_logical(phys_safe, scale_120);
-            let _ = st.handle.send(HostCommand::SetTargetShortEdge(
-                DisplayPreset::from_id(preset).target_short_edge(),
-            ));
+            st.scale_override = scale_override;
+            let (sl, top, sr, sb) = *DL_PENDING_SAFE_AREA.lock().unwrap_or_else(|e| e.into_inner());
+            let next = DisplayPreset::from_id(preset).output_info(
+                st.output.id,
+                st.phys_size.0,
+                st.phys_size.1,
+                DisplayScaleOverride::from_id(scale_override),
+                st.output.refresh_mhz,
+                st.output.rotation,
+                Insets::new(top, sr, sb, sl),
+            );
+            st.output = next;
+            let _ = st.handle.send(HostCommand::SetDisplayProfile { preset, scale_override });
             let _ = st.handle.send(HostCommand::UpdateOutput {
-                size: st.output.logical_size,
-                scale_120: st.output.scale_120,
-                refresh_mhz: st.output.refresh_mhz,
-                rotation: st.output.rotation,
-                safe_area: st.output.safe_area,
+                physical_size: next.physical_size,
+                size: next.logical_size,
+                scale_120: next.scale_120,
+                refresh_mhz: next.refresh_mhz,
+                rotation: next.rotation,
+                safe_area: next.safe_area,
             });
-            let notch = phys_notch_to_logical(*DL_PENDING_NOTCH.lock().unwrap_or_else(|e| e.into_inner()), scale_120);
+            let notch = phys_notch_to_logical(*DL_PENDING_NOTCH.lock().unwrap_or_else(|e| e.into_inner()), next.scale_120);
             let _ = st.handle.send(HostCommand::SetNotchRect(notch));
             append_diag(
                 Some(&st.log_path),
                 &format!(
-                    "dl.output preset={preset} phys={}x{} logical={}x{} scale_120={scale_120}",
-                    st.phys_size.0, st.phys_size.1, logical_size.width, logical_size.height
+                    "dl.output preset={preset} scale_ov={scale_override} phys={}x{} logical={}x{} scale_120={}",
+                    next.physical_size.width, next.physical_size.height, next.logical_size.width, next.logical_size.height, next.scale_120
                 ),
             );
         }
@@ -532,6 +563,7 @@ pub fn set_safe_area(left: u32, top: u32, right: u32, bottom: u32) {
             if st.output.safe_area != safe {
                 st.output.safe_area = safe;
                 let _ = st.handle.send(HostCommand::UpdateOutput {
+                    physical_size: st.output.physical_size,
                     size: st.output.logical_size,
                     scale_120: st.output.scale_120,
                     refresh_mhz: st.output.refresh_mhz,

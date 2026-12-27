@@ -1,9 +1,10 @@
 //! JNI bridge (`libdesktop_host.so`) for DroidLinux Kotlin Android shell.
 //!
-//! - Phase 3: blits committed `wl_shm` frames to `SurfaceView` via `ANativeWindow_lock`.
-//! - Phase 4: submits `AHardwareBuffer` + acquire fence via `ASurfaceTransaction_setBuffer`.
-//! - Bridges pointer, keyboard, touch, clipboard, IME text, external output mode,
-//!   and fast OverlayFS profile resets.
+//! - Production backend (`--features android-jni/dl-compositor`): hosts `DLDesktop`'s
+//!   authoritative Smithay `dl-compositor` with `ANativeWindow` EGL/GLES2 native-resolution
+//!   rendering, live `AHardwareBuffer`/DMA-BUF/fence probing, `aaudio.sock`, and `vaapi.sock`.
+//! - Legacy fallback (`--no-default-features`): retains `wayland-bridge` software/AHB paths
+//!   strictly until full hardware compatibility validation completes.
 
 #[cfg(feature = "dl-compositor")]
 mod dl_host;
