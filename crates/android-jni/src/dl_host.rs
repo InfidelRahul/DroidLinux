@@ -55,6 +55,7 @@ struct DlHostState {
 static DL_HOST: Mutex<Option<DlHostState>> = Mutex::new(None);
 static DL_PENDING_WINDOW: Mutex<Option<RawWindowOwner>> = Mutex::new(None);
 static DL_PENDING_SAFE_AREA: Mutex<(u32, u32, u32, u32)> = Mutex::new((0, 0, 0, 0));
+static DL_PENDING_NOTCH: Mutex<Option<(u32, u32, u32, u32)>> = Mutex::new(None);
 static DL_PENDING_WP_DARK: Mutex<Option<(u32, u32, Vec<u8>)>> = Mutex::new(None);
 static DL_PENDING_WP_LIGHT: Mutex<Option<(u32, u32, Vec<u8>)>> = Mutex::new(None);
 
@@ -127,6 +128,19 @@ fn phys_insets_to_logical(phys: (u32, u32, u32, u32), scale_120: u32) -> Insets 
         (b as f32 * inv).round() as u32,
         (l as f32 * inv).round() as u32,
     )
+}
+
+fn phys_notch_to_logical(phys: Option<(u32, u32, u32, u32)>, scale_120: u32) -> Option<dl_core::Rect> {
+    let (l, t, r, b) = phys?;
+    if r <= l || b <= t {
+        return None;
+    }
+    let inv = 120.0 / scale_120.max(90) as f32;
+    let x = (l as f32 * inv).floor() as i32;
+    let y = (t as f32 * inv).floor() as i32;
+    let right = (r as f32 * inv).ceil() as i32;
+    let bottom = (b as f32 * inv).ceil() as i32;
+    Some(dl_core::Rect::new(x, y, (right - x).max(1) as u32, (bottom - y).max(1) as u32))
 }
 
 pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
@@ -268,6 +282,8 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
     if let Some((w, h, rgba)) = DL_PENDING_WP_LIGHT.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         let _ = handle.send(HostCommand::SetWallpaper { dark: false, width: w, height: h, rgba });
     }
+    let init_notch = phys_notch_to_logical(*DL_PENDING_NOTCH.lock().unwrap_or_else(|e| e.into_inner()), scale_120);
+    let _ = handle.send(HostCommand::SetNotchRect(init_notch));
     let sync_sock = PathBuf::from(format!("{run_dir}/dl-launcher.sock"));
     let sync_log = log_path.clone();
     thread::spawn(move || {
@@ -441,6 +457,19 @@ pub fn update_output(width: u32, height: u32, refresh_hz: u32) {
                 rotation: st.output.rotation,
                 safe_area: st.output.safe_area,
             });
+            let notch = phys_notch_to_logical(*DL_PENDING_NOTCH.lock().unwrap_or_else(|e| e.into_inner()), scale_120);
+            let _ = st.handle.send(HostCommand::SetNotchRect(notch));
+        }
+    }
+}
+
+pub fn set_notch(left: u32, top: u32, right: u32, bottom: u32) {
+    let val = (right > left && bottom > top).then_some((left, top, right, bottom));
+    *DL_PENDING_NOTCH.lock().unwrap_or_else(|e| e.into_inner()) = val;
+    if let Ok(guard) = DL_HOST.lock() {
+        if let Some(ref st) = *guard {
+            let notch = phys_notch_to_logical(val, st.output.scale_120);
+            let _ = st.handle.send(HostCommand::SetNotchRect(notch));
         }
     }
 }

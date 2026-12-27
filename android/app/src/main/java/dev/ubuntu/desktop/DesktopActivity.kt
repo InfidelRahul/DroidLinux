@@ -331,10 +331,13 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         lastBaseH = height.coerceAtLeast(240)
         inputHandler.setViewBounds(lastBaseW, lastBaseH)
         if (!trackpadMode) {
-            val (outW, outH) = resolveSelectedOutputSize(lastBaseW, lastBaseH)
+            // In dl-compositor mode, lock output dimensions directly to the live Surface size
+            // so rotation never stretches against a stale/downscaled resolution preference.
+            val (outW, outH) = if (useDlCompositor) lastBaseW to lastBaseH else resolveSelectedOutputSize(lastBaseW, lastBaseH)
             inputHandler.setOutputBounds(outW, outH)
             runCatching { NativeBridge.nativeUpdateOutput(outW, outH, targetGuestHz()) }
             applySurfaceFrameRate(boost = false)
+            surfaceContainer.requestApplyInsets()
         }
     }
 
@@ -1421,7 +1424,15 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             val (left, top, right, bottom) = safeAreaInsets(insets)
             if (useDlCompositor) {
                 v.setPadding(0, 0, 0, 0)
-                runCatching { NativeBridge.nativeSetSafeArea(left, top, right, bottom) }
+                val notch = topCenterNotchRect(insets, v.width, v.height)
+                if (notch != null) {
+                    runCatching { NativeBridge.nativeSetNotch(notch[0], notch[1], notch[2], notch[3]) }
+                    // Top Bar starts at y=0 and wraps around the punch-hole (macOS-style).
+                    runCatching { NativeBridge.nativeSetSafeArea(left, 0, right, bottom) }
+                } else {
+                    runCatching { NativeBridge.nativeSetNotch(0, 0, 0, 0) }
+                    runCatching { NativeBridge.nativeSetSafeArea(left, top, right, bottom) }
+                }
             } else {
                 v.setPadding(left, top, right, bottom)
             }
@@ -1484,6 +1495,22 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 floatingChip.visibility = View.VISIBLE
             }
         }
+    }
+
+    /** Finds a top-edge punch-hole cutout rect so the Top Bar flanks it symmetrically. */
+    private fun topCenterNotchRect(insets: WindowInsets, viewW: Int, viewH: Int): IntArray? {
+        val cutout = insets.displayCutout ?: return null
+        val w = if (viewW > 0) viewW else resources.displayMetrics.widthPixels
+        val h = if (viewH > 0) viewH else resources.displayMetrics.heightPixels
+        val maxTop = (48 * resources.displayMetrics.density).toInt()
+        for (r in cutout.boundingRects) {
+            if (r.width() > 0 && r.height() > 0 && r.top <= maxTop && r.bottom <= h / 6) {
+                if (r.left > w / 8 && r.right < (w * 7) / 8) {
+                    return intArrayOf(r.left, r.top, r.right, r.bottom)
+                }
+            }
+        }
+        return null
     }
 
     /** Hardware cutout + rounded-corner safe area (active even when system bars are hidden). */

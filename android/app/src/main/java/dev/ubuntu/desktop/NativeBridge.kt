@@ -29,6 +29,8 @@ object NativeBridge {
 
     external fun nativeSetSafeArea(left: Int, top: Int, right: Int, bottom: Int)
 
+    external fun nativeSetNotch(left: Int, top: Int, right: Int, bottom: Int)
+
     external fun nativeVsync(frameTimeMs: Long)
 
     external fun nativeIsDlCompositor(): Boolean

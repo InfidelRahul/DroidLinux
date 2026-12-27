@@ -600,6 +600,26 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeSetSafeArea(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeSetNotch(
+    _env: JNIEnv,
+    _cls: JObject,
+    left: JInt,
+    top: JInt,
+    right: JInt,
+    bottom: JInt,
+) {
+    #[cfg(feature = "dl-compositor")]
+    dl_host::set_notch(
+        left.max(0) as u32,
+        top.max(0) as u32,
+        right.max(0) as u32,
+        bottom.max(0) as u32,
+    );
+    #[cfg(not(feature = "dl-compositor"))]
+    let _ = (left, top, right, bottom);
+}
+
+#[no_mangle]
 pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeVsync(
     _env: JNIEnv,
     _cls: JObject,
