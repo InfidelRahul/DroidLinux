@@ -619,8 +619,10 @@ class RootfsManager(private val context: Context) {
         val sessionBin: File?,
         val binDir: File?,
         val fontDir: File?,
+        val iconDir: File?,
         val binCount: Int,
         val fontCount: Int,
+        val iconCount: Int,
     )
 
     /**
@@ -720,17 +722,59 @@ class RootfsManager(private val context: Context) {
             fontDir.deleteRecursively()
         }
 
+        val iconDir = File(dlDir, "icons")
+        val iconAssets = runCatching {
+            context.assets.list("dl/icons")?.toList().orEmpty()
+        }.getOrDefault(emptyList())
+        var iconCount = 0
+        if (iconAssets.isNotEmpty()) {
+            iconDir.mkdirs()
+            runCatching { Os.chmod(iconDir.absolutePath, 0x1ed) } // 0755
+            val keep = iconAssets.toSet()
+            iconDir.listFiles()?.forEach { f -> if (f.name !in keep) f.delete() }
+            for (name in iconAssets) {
+                if (!name.endsWith(".dlia") || name.contains('/') || name.contains("..")) continue
+                val dest = File(iconDir, name)
+                val tmp = File(iconDir, "$name.tmp")
+                val ok = runCatching {
+                    val bytes = context.assets.open("dl/icons/$name").use { it.readBytes() }
+                    if (bytes.size < 8 || bytes.copyOfRange(0, 4).decodeToString() != "DLIA") {
+                        log("[service] WARN: skipping invalid assets/dl/icons/$name")
+                        return@runCatching false
+                    }
+                    if (!dest.isFile || !dest.readBytes().contentEquals(bytes)) {
+                        FileOutputStream(tmp).use { it.write(bytes) }
+                        Os.chmod(tmp.absolutePath, 0x1a4) // 0644
+                        if (!tmp.renameTo(dest)) {
+                            tmp.copyTo(dest, overwrite = true)
+                            tmp.delete()
+                        }
+                        Os.chmod(dest.absolutePath, 0x1a4) // 0644
+                    }
+                    true
+                }.onFailure { err ->
+                    tmp.delete()
+                    log("[service] WARN: failed to extract assets/dl/icons/$name: ${err.message}")
+                }.getOrDefault(false)
+                if (ok) iconCount++
+            }
+        } else if (iconDir.exists()) {
+            iconDir.deleteRecursively()
+        }
+
         val sessionOverride = File(binDir, "dl-session").takeIf { it.isFile }
             ?: prepareDlSessionRuntime(log)
-        if (binCount > 0 || fontCount > 0) {
-            log("[service] Hot-swap dev overlay ready (bins=$binCount, fonts=$fontCount)")
+        if (binCount > 0 || fontCount > 0 || iconCount > 0) {
+            log("[service] Hot-swap dev overlay ready (bins=$binCount, fonts=$fontCount, icons=$iconCount)")
         }
         return DlDevRuntime(
             sessionBin = sessionOverride,
             binDir = binDir.takeIf { binCount > 0 },
             fontDir = fontDir.takeIf { fontCount > 0 },
+            iconDir = iconDir.takeIf { iconCount > 0 },
             binCount = binCount,
             fontCount = fontCount,
+            iconCount = iconCount,
         )
     }
 

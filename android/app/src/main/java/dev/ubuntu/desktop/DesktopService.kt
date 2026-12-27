@@ -296,6 +296,9 @@ class DesktopService : Service() {
             if (devRuntime.fontDir != null) {
                 sessionEnv["DL_FONT_DIR"] = "/run/android-bridge/dl/fonts"
             }
+            if (devRuntime.iconDir != null) {
+                sessionEnv["DL_ICON_DIR"] = "/run/android-bridge/dl/icons"
+            }
             val sessionScript = File(rootfs.runDir, "dl-session.sh")
             val effectiveGuestCmd = if (seamless && !appCmd.isNullOrBlank()) {
                 listOf(boot.shell, "-lc", appCmd)
