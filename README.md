@@ -6,7 +6,7 @@ Unrooted, native `arm64` **Hybrid Linux runtime** on Android, built in **Rust** 
 
 Android runs a real `aarch64` Linux kernel. DroidLinux avoids CPU emulation (no QEMU) and avoids `ptrace` (no `proot`). Non-trapped Linux syscalls run natively on the host kernel while `shim-core` (`#![no_std]` seccomp-BPF + `SIGSYS` on a `512 KiB` `sigaltstack`) and optional `preload-fastpath` (`LD_PRELOAD`) handle virtual rootfs translation, direct RW filesystem access (optional OverlayFS retained), userland ELF64 execution, virtual credentials (`fakeroot-shm`), and Wayland/GPU/AAudio/VA-API host bridging.
 
-`DL/` is being kept strictly **distro-agnostic and DE-agnostic**. The planned custom cross-platform **`dl`** desktop environment (`dl-core`, `dl-ipc`, `dl-compositor`, `dl-shell`, `dl-session`, and built-in Linux apps) will live in a separate workspace repository at `../dl-desktop/`, targeting a clean minimal **Debian `arm64`** guest first.
+`DL/` is kept strictly **distro-agnostic and DE-agnostic**. The standalone cross-platform **`dl`** desktop environment (`dl-core`, `dl-ipc`, `dl-compositor`, `dl-shell`, `dl-session`, and built-in Linux apps) lives in the sibling repository at `../dl-desktop/` (GitHub: `DLDesktop` — clone it into a sibling folder named `dl-desktop` next to `DL`), targeting a clean minimal **Debian `arm64`** guest first.
 
 > [!NOTE]
 > The older Ubuntu + GNOME + `systemd` PID 1 + `gdm3` / `gdm-shim` prototype is preserved on git tag `archive/ubuntu-systemd-gdm3`.
@@ -16,7 +16,7 @@ Android runs a real `aarch64` Linux kernel. DroidLinux avoids CPU emulation (no 
 ```text
 DL/
 ├── Cargo.toml                      # Workspace root (8 crates)
-├── .cargo/config.toml              # Cross-compile linkers (musl static + Android NDK/Termux)
+├── .cargo/config.toml              # Cross-compile linkers (full glibc + Android NDK/Termux)
 ├── crates/
 │   ├── host-probe/                 # Kernel & SELinux capability probe
 │   ├── shim-core/                  # #![no_std] seccomp BPF + SIGSYS + VFS + ELF64 + SysV fallback

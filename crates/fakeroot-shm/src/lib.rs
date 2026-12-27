@@ -116,7 +116,8 @@ pub struct SharedArena {
     pub capacity: u32,
     pub default_uid: u32,
     pub default_gid: u32,
-    pub pid1_host_pid: AtomicU32,
+    /// Reserved slot preserving `#[repr(C)]` layout compatibility with existing `fakeroot.bin`.
+    pub _reserved_pid1: u32,
     pub entries: [MetaEntry; TABLE_CAPACITY],
     pub pid_creds: [PidCredEntry; PID_CRED_CAPACITY],
 }
@@ -158,7 +159,7 @@ impl SharedArena {
         self.capacity = TABLE_CAPACITY as u32;
         self.default_uid = default_uid;
         self.default_gid = default_gid;
-        self.pid1_host_pid = AtomicU32::new(0);
+        self._reserved_pid1 = 0;
         let mut i = 0;
         while i < TABLE_CAPACITY {
             self.entries[i] = EMPTY_ENTRY;
@@ -220,16 +221,6 @@ impl SharedArena {
                 );
             }
         }
-    }
-
-    #[inline]
-    pub fn set_pid1_host_pid(&self, pid: u32) {
-        self.pid1_host_pid.store(pid, Ordering::Release);
-    }
-
-    #[inline]
-    pub fn pid1_host_pid(&self) -> u32 {
-        self.pid1_host_pid.load(Ordering::Acquire)
     }
 
     pub fn set_pid_cred(&mut self, pid: u32, uid: u32, gid: u32) {

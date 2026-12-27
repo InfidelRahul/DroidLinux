@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Minimal org.freedesktop.login1 D-Bus service for DroidLinux GNOME sessions"
+description = "Minimal org.freedesktop.login1 D-Bus service for DroidLinux sessions"
 
 [[bin]]
 name = "logind-shim"

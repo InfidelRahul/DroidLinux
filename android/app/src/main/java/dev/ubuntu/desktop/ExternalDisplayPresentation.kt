@@ -10,7 +10,7 @@ import android.view.SurfaceView
 import android.view.WindowManager
 
 /**
- * Phase 5 external USB-C/HDMI GNOME Desktop Mode using Android's `Presentation` API.
+ * Phase 5 external USB-C/HDMI DroidLinux Desktop Mode using Android's `Presentation` API.
  * Moves the desktop `SurfaceView` to the external display at its native 1080p/4K mode
  * while `DesktopActivity` turns the phone touchscreen into a multi-touch trackpad.
  */
