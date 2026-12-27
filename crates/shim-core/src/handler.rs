@@ -3,6 +3,7 @@
 //! Runs on a dedicated 64 KiB `sigaltstack` installed before seccomp activation.
 
 use core::cell::UnsafeCell;
+use core::sync::atomic::{fence, AtomicI32, AtomicU32, Ordering};
 
 use crate::abi::*;
 use crate::bpf::install_seccomp;
@@ -96,9 +97,106 @@ unsafe impl Sync for SyncShim {}
 
 static SHIM: SyncShim = SyncShim(UnsafeCell::new(ShimState::new()));
 
+/// Per-TID re-entrant futex lock serializing concurrent `CLONE_THREAD` workers
+/// entering `sigsys_handler()` while allowing safe same-thread signal re-entry.
+/// Runs exclusively over the whitelisted `sc6(SYS_FUTEX, ...)` instruction so
+/// seccomp never recurses on lock acquisition.
+struct ReentrantSigsysLock {
+    owner_tid: AtomicI32,
+    depth: AtomicU32,
+    waiters: AtomicU32,
+}
+
+impl ReentrantSigsysLock {
+    const SYS_FUTEX: usize = 98;
+    const FUTEX_WAIT_PRIVATE: usize = 128;
+    const FUTEX_WAKE_PRIVATE: usize = 129;
+
+    const fn new() -> Self {
+        Self {
+            owner_tid: AtomicI32::new(0),
+            depth: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    unsafe fn acquire(&self, tid: i32) {
+        if self.owner_tid.load(Ordering::Relaxed) == tid {
+            self.depth.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let mut spins = 0u32;
+        loop {
+            if self
+                .owner_tid
+                .compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.depth.store(1, Ordering::Relaxed);
+                return;
+            }
+            spins += 1;
+            if spins > 32 {
+                self.waiters.fetch_add(1, Ordering::SeqCst);
+                let cur = self.owner_tid.load(Ordering::Acquire);
+                if cur != 0 && cur != tid {
+                    let _ = sc6(
+                        Self::SYS_FUTEX,
+                        &self.owner_tid as *const AtomicI32 as usize,
+                        Self::FUTEX_WAIT_PRIVATE,
+                        cur as u32 as usize,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+                self.waiters.fetch_sub(1, Ordering::Relaxed);
+                spins = 0;
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn release(&self) {
+        let d = self.depth.load(Ordering::Relaxed);
+        if d > 1 {
+            self.depth.store(d - 1, Ordering::Relaxed);
+            return;
+        }
+        self.depth.store(0, Ordering::Relaxed);
+        self.owner_tid.store(0, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            let _ = sc6(
+                Self::SYS_FUTEX,
+                &self.owner_tid as *const AtomicI32 as usize,
+                Self::FUTEX_WAKE_PRIVATE,
+                1,
+                0,
+                0,
+                0,
+            );
+        }
+    }
+
+    /// Re-initializes the COW copy of the lock in a forked child (`!CLONE_VM`) so the
+    /// child owns its own copy (which `release()` unlocks when `sigsys_handler` returns).
+    #[inline]
+    unsafe fn reset_in_fork_child(&self, child_tid: i32) {
+        self.waiters.store(0, Ordering::Relaxed);
+        self.depth.store(1, Ordering::Relaxed);
+        self.owner_tid.store(child_tid, Ordering::Release);
+    }
+}
+
+static SIGSYS_LOCK: ReentrantSigsysLock = ReentrantSigsysLock::new();
+
 /// Mutable access to global shim state.
-/// Safety: initialized single-threaded before seccomp activation; inside `SIGSYS` handler
-/// signals are masked synchronously per trapped syscall.
+/// Safety: initialized single-threaded before seccomp activation, and serialized inside
+/// `sigsys_handler` by `SIGSYS_LOCK`.
 #[inline]
 pub unsafe fn state_mut() -> &'static mut ShimState {
     &mut *SHIM.0.get()
@@ -2774,6 +2872,8 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                     log_sandbox_call(state, b"clone_new", flags, child_stack, rc);
                 }
                 if rc == 0 {
+                    let ctid = sc0(SYS_GETTID) as i32;
+                    SIGSYS_LOCK.reset_in_fork_child(if ctid > 0 { ctid } else { 1 });
                     publish_self_cred(state);
                     // Worker threads created via pthread_create bypass SIGSYS (CLONE_THREAD)
                     // and therefore inherit no sigaltstack. Without one, a subsequent SYS_EXECVE
@@ -2798,6 +2898,8 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                 let rc = sc5(SYS_CLONE, flags, child_stack, a[2], a[3], a[4]);
                 if (flags & CLONE_THREAD) == 0 {
                     if rc == 0 {
+                        let ctid = sc0(SYS_GETTID) as i32;
+                        SIGSYS_LOCK.reset_in_fork_child(if ctid > 0 { ctid } else { 1 });
                         publish_self_cred(state);
                     } else if rc > 0 {
                         crate::fakeroot_bridge::set_shared_pid_cred(
@@ -2813,7 +2915,6 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                 rc
             }
         }
-        SYS_CLONE3 => -ENOSYS,
         SYS_EXECVE => {
             let rc = do_execve(
                 state,
@@ -2862,6 +2963,10 @@ extern "C" fn sigsys_handler(_sig: i32, info: *mut u8, uctx: *mut u8) {
             return;
         }
 
+        let self_tid = sc0(SYS_GETTID) as i32;
+        let lock_tid = if self_tid > 0 { self_tid } else { 1 };
+        SIGSYS_LOCK.acquire(lock_tid);
+
         let st = state_mut();
         if st.trace_syscalls || st.trace_boot_remaining > 0 {
             if st.trace_boot_remaining > 0 {
@@ -2888,6 +2993,7 @@ extern "C" fn sigsys_handler(_sig: i32, info: *mut u8, uctx: *mut u8) {
                 log_syscall_to_file(st, nr, ret, None);
             }
         }
+        SIGSYS_LOCK.release();
         if !replaced_image {
             core::ptr::write_unaligned(uctx.add(UCONTEXT_OFF_REGS) as *mut u64, ret as u64);
         }
