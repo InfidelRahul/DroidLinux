@@ -244,18 +244,10 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
 
     let run_log = log_path.clone();
     thread::spawn(move || {
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.run()));
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => append_diag(Some(&run_log), &format!("dl.ERROR loop exited: {err}")),
-            Err(payload) => {
-                let msg = payload
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("unknown panic");
-                append_diag(Some(&run_log), &format!("dl.ERROR compositor panic: {msg}"));
-            }
+        // Workspace compiles with `panic = "abort"` (for `#![no_std]` shim-core), so
+        // `catch_unwind` is unreachable here; run directly without a misleading catch.
+        if let Err(err) = server.run() {
+            append_diag(Some(&run_log), &format!("dl.ERROR loop exited: {err}"));
         }
     });
     let a_dir = run_dir.to_owned();
@@ -266,19 +258,6 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
     thread::spawn(move || {
         let _ = run_vaapi_bridge(&v_dir);
     });
-
-    let pending = DL_PENDING_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(ref owner) = pending {
-        // SAFETY: `owner` stays stored inside `DlHostState.active_window` until detached.
-        match unsafe { handle.attach_native_window(owner.window) } {
-            Ok(()) => append_diag(Some(&log_path), "dl.start surface_attached=true"),
-            Err(err) => {
-                append_diag(Some(&log_path), &format!("dl.ERROR start attach_surface: {err}"));
-            }
-        }
-    } else {
-        append_diag(Some(&log_path), "dl.start surface_attached=false");
-    }
 
     let sync_stop = Arc::new(AtomicBool::new(false));
     let sync_flag = Arc::clone(&sync_stop);
@@ -292,7 +271,8 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
     let sync_sock = PathBuf::from(format!("{run_dir}/dl-launcher.sock"));
     let sync_log = log_path.clone();
     thread::spawn(move || {
-        let mut apps_synced = false;
+        let mut last_apps = None;
+        let mut ticks_since_apps: u32 = 10;
         let mut last_clock = String::new();
         let mut last_date = String::new();
         let mut last_appearance: Option<AppearanceSnapshot> = None;
@@ -306,20 +286,27 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
                 last_date = date.clone();
                 let _ = sync_handle.send(HostCommand::SetDate(date));
             }
-            if !apps_synced && sync_sock.exists() {
-                match SessionClient::new(&sync_sock).list_apps() {
-                    Ok(apps) => {
-                        let count = apps.len();
-                        let _ = sync_handle.send(HostCommand::SetApps(apps));
-                        append_diag(Some(&sync_log), &format!("dl.apps synced count={count}"));
-                        apps_synced = true;
-                    }
-                    Err(err) => {
-                        append_diag(Some(&sync_log), &format!("dl.WARN list_apps: {err}"));
+            if sync_sock.exists() {
+                ticks_since_apps = ticks_since_apps.saturating_add(1);
+                if last_apps.is_none() || ticks_since_apps >= 10 {
+                    ticks_since_apps = 0;
+                    match SessionClient::new(&sync_sock).list_apps() {
+                        Ok(apps) => {
+                            if last_apps.as_ref() != Some(&apps) {
+                                let count = apps.len();
+                                let _ = sync_handle.send(HostCommand::SetApps(apps.clone()));
+                                append_diag(Some(&sync_log), &format!("dl.apps synced count={count}"));
+                                last_apps = Some(apps);
+                            }
+                        }
+                        Err(err) => {
+                            append_diag(Some(&sync_log), &format!("dl.WARN list_apps: {err}"));
+                        }
                     }
                 }
-            } else if !sync_sock.exists() {
-                apps_synced = false;
+            } else {
+                last_apps = None;
+                ticks_since_apps = 10;
                 last_appearance = None;
             }
             if sync_sock.exists() {
@@ -361,7 +348,22 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
         }
     });
 
-    *DL_HOST.lock().unwrap_or_else(|e| e.into_inner()) = Some(DlHostState {
+    // Hold `DL_HOST` lock across taking `DL_PENDING_WINDOW` and installing host state so a
+    // concurrent `attach_surface()` cannot orphan a surface in the gap (lock order: DL_HOST -> DL_PENDING_WINDOW).
+    let mut host_guard = DL_HOST.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = DL_PENDING_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(ref owner) = pending {
+        // SAFETY: `owner` stays stored inside `DlHostState.active_window` until detached.
+        match unsafe { handle.attach_native_window(owner.window) } {
+            Ok(()) => append_diag(Some(&log_path), "dl.start surface_attached=true"),
+            Err(err) => {
+                append_diag(Some(&log_path), &format!("dl.ERROR start attach_surface: {err}"));
+            }
+        }
+    } else {
+        append_diag(Some(&log_path), "dl.start surface_attached=false");
+    }
+    *host_guard = Some(DlHostState {
         handle,
         active_window: pending,
         output,
