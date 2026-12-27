@@ -459,6 +459,13 @@ pub fn update_output(width: u32, height: u32, refresh_hz: u32) {
             });
             let notch = phys_notch_to_logical(*DL_PENDING_NOTCH.lock().unwrap_or_else(|e| e.into_inner()), scale_120);
             let _ = st.handle.send(HostCommand::SetNotchRect(notch));
+            append_diag(
+                Some(&st.log_path),
+                &format!(
+                    "dl.output phys={}x{} logical={}x{} scale_120={scale_120}",
+                    width, height, logical_size.width, logical_size.height
+                ),
+            );
         }
     }
 }
@@ -517,6 +524,11 @@ mod tests {
             assert_eq!((sz, sc), (exp_size, exp_scale), "{pw}x{ph}");
         }
         assert_eq!(phys_insets_to_logical((150, 0, 100, 0), 240), Insets::new(0, 50, 0, 75));
+        // Touch coordinates at live Surface bounds map accurately into logical 720-unit space.
+        let (lsz, sc) = compute_output_geometry(1440, 3168);
+        let inv = 120.0 / sc as f64;
+        assert_eq!((720.0 * inv, 3080.0 * inv), (360.0, 1540.0));
+        assert!(3080.0 * inv < lsz.height as f64);
     }
 }
 
@@ -584,12 +596,22 @@ pub fn key(keycode: u32, pressed: bool) {
 }
 
 pub fn touch(id: i32, action: i32, x: f64, y: f64) {
+    static TOUCH_LOG_COUNT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     if let Ok(guard) = DL_HOST.lock() {
         if let Some(ref st) = *guard {
             let time_ms = elapsed_ms(st.start);
             let inv = 120.0 / st.output.scale_120.max(120) as f64;
             let lx = x * inv;
             let ly = y * inv;
+            if action == 0 && TOUCH_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 5 {
+                append_diag(
+                    Some(&st.log_path),
+                    &format!(
+                        "dl.touch down slot={id} raw=({x:.0},{y:.0}) logical=({lx:.0},{ly:.0}) scale_120={}",
+                        st.output.scale_120
+                    ),
+                );
+            }
             let cmd = match action {
                 0 => HostCommand::TouchDown { slot: id, x: lx, y: ly, time_ms },
                 1 => HostCommand::TouchUp { slot: id, time_ms },

@@ -794,7 +794,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                     .putInt(KEY_OUT_W, if (pct == 0) w else 0)
                     .putInt(KEY_OUT_H, if (pct == 0) h else 0)
                     .apply()
-                if (sessionActive && !trackpadMode) {
+                if (sessionActive && !trackpadMode && !useDlCompositor) {
                     inputHandler.setOutputBounds(w, h)
                     runCatching { NativeBridge.nativeUpdateOutput(w, h, targetGuestHz()) }
                 }
@@ -885,6 +885,12 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             handler.postDelayed(bootPollRunnable, 300L)
         }
         startVsync()
+        if (useDlCompositor && lastBaseW >= 320 && lastBaseH >= 240) {
+            inputHandler.setViewBounds(lastBaseW, lastBaseH)
+            inputHandler.setOutputBounds(lastBaseW, lastBaseH)
+            runCatching { NativeBridge.nativeUpdateOutput(lastBaseW, lastBaseH, targetGuestHz()) }
+            surfaceContainer.requestApplyInsets()
+        }
         handler.removeCallbacks(clipboardPollRunnable)
         ensureClipboardSessionSynced()
         handler.postDelayed(clipboardPollRunnable, 700L)
@@ -910,7 +916,13 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     }
 
     private fun startDesktopService() {
-        val (outWidth, outHeight) = currentOutputSize()
+        useDlCompositor = runCatching { NativeBridge.nativeIsDlCompositor() }.getOrDefault(false)
+        inputHandler.useNativeTouch = useDlCompositor
+        // Always pass real live Surface dimensions to dl-compositor so touch mapping,
+        // notch cutout math, and rendering share the exact same scale_120 from frame 1.
+        val (outWidth, outHeight) = if (useDlCompositor) rawDisplayBounds() else currentOutputSize()
+        inputHandler.setViewBounds(outWidth, outHeight)
+        inputHandler.setOutputBounds(outWidth, outHeight)
         val refreshHz = currentRefreshHz()
         val intent = Intent(this, DesktopService::class.java).apply {
             action = DesktopService.ACTION_START
@@ -922,10 +934,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         startForegroundService(intent)
         startRequestedAtMs = System.currentTimeMillis()
         sessionActive = true
-        useDlCompositor = runCatching { NativeBridge.nativeIsDlCompositor() }.getOrDefault(false)
-        inputHandler.useNativeTouch = useDlCompositor
         updateBackHandler(true)
         setImmersiveFullscreen(true)
+        surfaceContainer.requestApplyInsets()
         startupOverlay.visibility = View.GONE
         activeOsName = rootfs.resolveBootConfig().name
         bootSpinner.visibility = View.VISIBLE
