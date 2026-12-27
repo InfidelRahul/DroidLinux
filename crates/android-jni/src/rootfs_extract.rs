@@ -62,9 +62,42 @@ fn clean_rel_path(path: &Path) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-/// Resolve an extraction path relative to `dest`, re-anchoring any merged-`/usr`
-/// symlink ancestors back inside `dest` so host paths are never touched.
-fn safe_target_path(dest: &Path, rel: &Path) -> PathBuf {
+/// Lexically normalize `link` relative to `base` while strictly rejecting any `..`
+/// traversal that would escape `dest`.
+fn normalize_inside(dest: &Path, base: &Path, link: &Path) -> Result<PathBuf, String> {
+    let mut parts = Vec::new();
+    let start_rel = if link.is_absolute() {
+        Path::new("")
+    } else {
+        base.strip_prefix(dest)
+            .map_err(|_| format!("blocked path outside destination root: {}", base.display()))?
+    };
+    for comp in start_rel.components().chain(link.components()) {
+        match comp {
+            Component::Normal(name) => parts.push(name),
+            Component::CurDir | Component::RootDir => {}
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    return Err(format!("blocked symlink escape: {}", link.display()));
+                }
+            }
+            Component::Prefix(_) => {
+                return Err(format!("unsupported path prefix in symlink: {}", link.display()));
+            }
+        }
+    }
+    let mut out = dest.to_path_buf();
+    for part in parts {
+        out.push(part);
+    }
+    Ok(out)
+}
+
+/// Resolve an extraction path relative to `dest`, re-anchoring merged-`/usr`
+/// symlink ancestors back inside `dest` and rejecting any relative/absolute `..`
+/// escape or excessive symlink chain depth.
+fn safe_target_path(dest: &Path, rel: &Path) -> Result<PathBuf, String> {
+    const MAX_SYMLINK_HOPS: usize = 16;
     let mut cur = dest.to_path_buf();
     let comps: Vec<_> = rel.components().collect();
     for (idx, comp) in comps.iter().enumerate() {
@@ -72,23 +105,24 @@ fn safe_target_path(dest: &Path, rel: &Path) -> PathBuf {
         cur.push(name);
         // Only follow symlinks for ancestor directories (not the final leaf entry).
         if idx + 1 < comps.len() {
-            if let Ok(meta) = fs::symlink_metadata(&cur) {
-                if meta.file_type().is_symlink() {
-                    if let Ok(link) = fs::read_link(&cur) {
-                        let resolved = if link.is_absolute() {
-                            dest.join(clean_rel_path(&link).unwrap_or_default())
-                        } else {
-                            cur.parent().unwrap_or(dest).join(link)
-                        };
-                        if resolved.starts_with(dest) {
-                            cur = resolved;
-                        }
-                    }
+            let mut hops = 0usize;
+            while hops < MAX_SYMLINK_HOPS {
+                let Ok(meta) = fs::symlink_metadata(&cur) else { break };
+                if !meta.file_type().is_symlink() {
+                    break;
                 }
+                let link = fs::read_link(&cur)
+                    .map_err(|e| format!("read_link {} failed: {e}", cur.display()))?;
+                let parent = cur.parent().unwrap_or(dest);
+                cur = normalize_inside(dest, parent, &link)?;
+                hops += 1;
+            }
+            if hops >= MAX_SYMLINK_HOPS {
+                return Err(format!("too many symlink hops resolving {}", rel.display()));
             }
         }
     }
-    cur
+    Ok(cur)
 }
 
 fn write_progress(progress_path: Option<&Path>, files: u64, bytes: u64) {
@@ -124,7 +158,7 @@ fn extract_tar_stream<R: Read>(
         if rel.as_os_str().is_empty() {
             continue;
         }
-        let target = safe_target_path(dest, &rel);
+        let target = safe_target_path(dest, &rel)?;
         let etype = entry.header().entry_type();
         let mode = entry.header().mode().unwrap_or(0o644) & 0o7777;
 
@@ -168,7 +202,7 @@ fn extract_tar_stream<R: Read>(
             EntryType::Link => {
                 if let Ok(Some(link_name)) = entry.link_name() {
                     let link_rel = clean_rel_path(link_name.as_ref())?;
-                    let src = safe_target_path(dest, &link_rel);
+                    let src = safe_target_path(dest, &link_rel)?;
                     if let Some(parent) = target.parent() {
                         fs::create_dir_all(parent)
                             .map_err(|e| format!("mkdir parent {} failed: {e}", parent.display()))?;
@@ -350,6 +384,38 @@ mod tests {
         let suid_mode = fs::symlink_metadata(dst.join("usr/bin/sudo.ws")).unwrap().permissions().mode() & 0o7777;
         assert_eq!(tmp_mode, 0o1777);
         assert_eq!(suid_mode, 0o4755);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn blocks_relative_symlink_escape_and_allows_in_root_link() {
+        let tmp = make_temp_dir("symesc");
+        let tar_path = tmp.join("evil.tar");
+        let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+
+        let mut h_sym = tar::Header::new_gnu();
+        h_sym.set_entry_type(EntryType::Symlink);
+        h_sym.set_size(0);
+        h_sym.set_mode(0o777);
+        h_sym.set_cksum();
+        builder.append_link(&mut h_sym, "a", "../../outside").unwrap();
+
+        let payload = b"escape!";
+        let mut h_file = tar::Header::new_gnu();
+        h_file.set_size(payload.len() as u64);
+        h_file.set_mode(0o644);
+        h_file.set_cksum();
+        builder.append_data(&mut h_file, "a/pwned", &payload[..]).unwrap();
+        builder.finish().unwrap();
+
+        let dst = tmp.join("dst");
+        let res = extract_rootfs_archive(&tar_path, &dst, None);
+        assert!(res.is_err(), "expected relative symlink escape to be blocked");
+        assert!(!tmp.join("outside/pwned").exists());
+
+        // In-root relative symlink (e.g. a/b -> ../usr/bin) must still work cleanly.
+        let safe_resolved = normalize_inside(&dst, &dst.join("a/b"), Path::new("../usr/bin")).unwrap();
+        assert_eq!(safe_resolved, dst.join("a/usr/bin"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }
