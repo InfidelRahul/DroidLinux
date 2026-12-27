@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use dl_compositor::{CompositorHandle, DlCompositorServer, HostCommand, HostEvent};
 use dl_core::{
     DisplayCapabilities, GraphicsCapabilities, InputCapabilities, Insets, IntegrationCapabilities,
-    OutputInfo, PlatformCapabilities, Rotation, Size, SystemCapabilities,
+    OutputInfo, PlatformCapabilities, Rotation, Size, SystemCapabilities, ThemeMode, UiStyle,
 };
-use dl_shell::SessionClient;
+use dl_shell::{AppearanceSnapshot, SessionClient};
 use wayland_bridge::audio_bridge::run_audio_bridge;
 use wayland_bridge::vaapi_bridge::run_vaapi_bridge;
 
@@ -276,6 +276,7 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
         let mut apps_synced = false;
         let mut last_clock = String::new();
         let mut last_date = String::new();
+        let mut last_appearance: Option<AppearanceSnapshot> = None;
         while !sync_flag.load(Ordering::Acquire) {
             let (clock, date) = format_local_clock_and_date();
             if clock != last_clock {
@@ -300,8 +301,36 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
                 }
             } else if !sync_sock.exists() {
                 apps_synced = false;
+                last_appearance = None;
             }
-            thread::sleep(Duration::from_secs(2));
+            if sync_sock.exists() {
+                if let Ok(app) = SessionClient::new(&sync_sock).get_appearance() {
+                    if last_appearance != Some(app) {
+                        let _ = sync_handle.send(HostCommand::SetThemeMode(if app.theme_dark {
+                            ThemeMode::Dark
+                        } else {
+                            ThemeMode::Light
+                        }));
+                        let _ = sync_handle.send(HostCommand::SetUiStyle(if app.ui_style_mobile {
+                            UiStyle::Mobile
+                        } else {
+                            UiStyle::Desktop
+                        }));
+                        let _ = sync_handle.send(HostCommand::SetReducedMotion(app.reduced_motion));
+                        let _ = sync_handle.send(HostCommand::SetHighContrast(app.high_contrast));
+                        append_diag(
+                            Some(&sync_log),
+                            &format!(
+                                "dl.appearance ui_style={} theme={}",
+                                if app.ui_style_mobile { "mobile" } else { "desktop" },
+                                if app.theme_dark { "dark" } else { "light" }
+                            ),
+                        );
+                        last_appearance = Some(app);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_secs(1));
         }
     });
 
