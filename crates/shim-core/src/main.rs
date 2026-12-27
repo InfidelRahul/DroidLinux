@@ -157,10 +157,24 @@ pub extern "C" fn main(
             root_mode = true;
         } else if eq_bytes(arg, b"--uid") && (i + 1) < argc as usize {
             i += 1;
-            uid_arg = parse_u32(cstr_slice(unsafe { *argv.add(i) }));
+            let raw = cstr_slice(unsafe { *argv.add(i) });
+            match parse_u32(raw) {
+                Some(v) => uid_arg = Some(v),
+                None => {
+                    log_stderr(b"linuxshim: invalid --uid value\n");
+                    return 2;
+                }
+            }
         } else if eq_bytes(arg, b"--gid") && (i + 1) < argc as usize {
             i += 1;
-            gid_arg = parse_u32(cstr_slice(unsafe { *argv.add(i) }));
+            let raw = cstr_slice(unsafe { *argv.add(i) });
+            match parse_u32(raw) {
+                Some(v) => gid_arg = Some(v),
+                None => {
+                    log_stderr(b"linuxshim: invalid --gid value\n");
+                    return 2;
+                }
+            }
         } else if eq_bytes(arg, b"--user") && (i + 1) < argc as usize {
             i += 1;
             user_arg = Some(cstr_slice(unsafe { *argv.add(i) }));
@@ -213,13 +227,13 @@ pub extern "C" fn main(
         } else if eq_bytes(arg, b"--fakeroot-fd") && (i + 1) < argc as usize {
             i += 1;
             let raw_fd = cstr_slice(unsafe { *argv.add(i) });
-            let mut val: i32 = 0;
-            for &b in raw_fd {
-                if b.is_ascii_digit() {
-                    val = val.saturating_mul(10).saturating_add((b - b'0') as i32);
+            match parse_u32(raw_fd) {
+                Some(v) if v <= i32::MAX as u32 => fakeroot_fd = Some(v as i32),
+                _ => {
+                    log_stderr(b"linuxshim: invalid --fakeroot-fd value\n");
+                    return 2;
                 }
             }
-            fakeroot_fd = Some(val);
         } else if eq_bytes(arg, b"-h") || eq_bytes(arg, b"--help") {
             print_usage();
             return 0;

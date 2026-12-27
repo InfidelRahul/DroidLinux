@@ -1106,11 +1106,23 @@ fn main() {
             }
             "--uid" if i + 1 < args.len() => {
                 i += 1;
-                default_uid = args[i].parse().unwrap_or(1000);
+                default_uid = match args[i].parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        eprintln!("logind-shim: invalid --uid value: {}", args[i]);
+                        std::process::exit(2);
+                    }
+                };
             }
             "--auth-uid" if i + 1 < args.len() => {
                 i += 1;
-                auth_uid = Some(args[i].parse().unwrap_or(0));
+                auth_uid = Some(match args[i].parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        eprintln!("logind-shim: invalid --auth-uid value: {}", args[i]);
+                        std::process::exit(2);
+                    }
+                });
             }
             "--user" if i + 1 < args.len() => {
                 i += 1;
