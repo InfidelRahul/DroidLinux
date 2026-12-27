@@ -193,13 +193,15 @@
         </ScrollView>
     </LinearLayout>
 
-    <!-- Minimal floating chip shown only while desktop session is running -->
+    <!-- Minimal floating chip positioned clear above the Dock; freely draggable -->
     <LinearLayout
         android:id="@+id/floatingChip"
         android:layout_width="wrap_content"
-        android:layout_height="36dp"
+        android:layout_height="32dp"
         android:layout_gravity="bottom|end"
-        android:layout_margin="12dp"
+        android:layout_marginEnd="12dp"
+        android:layout_marginBottom="96dp"
+        android:alpha="0.88"
         android:background="@drawable/bg_fab_chip"
         android:gravity="center_vertical"
         android:orientation="horizontal"
