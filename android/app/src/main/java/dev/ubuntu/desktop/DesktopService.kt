@@ -270,9 +270,15 @@ class DesktopService : Service() {
 
             // 3. Launch Linux guest inside linuxshim — OS owns packages, login, session, and desktop.
             val shimBin = File(nativeDir, "liblinuxshim.so")
-            val dlSessionBin = rootfs.prepareDlSessionRuntime(::appendLog)
+            val devRuntime = rootfs.prepareDlDevRuntime(::appendLog)
+            val dlSessionBin = devRuntime.sessionBin
+            val guestPath = if (devRuntime.binDir != null) {
+                "/run/android-bridge/dl/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            } else {
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            }
             val sessionEnv = linkedMapOf(
-                "PATH" to "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "PATH" to guestPath,
                 "XDG_RUNTIME_DIR" to "/run/user/$launchUid",
                 "WAYLAND_DISPLAY" to "/run/android-bridge/wayland-0",
                 "XDG_SESSION_TYPE" to "wayland",
@@ -284,13 +290,24 @@ class DesktopService : Service() {
                 "DBUS_SYSTEM_BUS_ADDRESS" to "unix:path=/run/android-bridge/system_bus_socket",
                 "DBUS_SESSION_BUS_ADDRESS" to "unix:path=/run/user/$launchUid/bus",
             )
+            if (devRuntime.binDir != null) {
+                sessionEnv["DL_OVERRIDE_BIN_DIR"] = "/run/android-bridge/dl/bin"
+            }
+            if (devRuntime.fontDir != null) {
+                sessionEnv["DL_FONT_DIR"] = "/run/android-bridge/dl/fonts"
+            }
             val sessionScript = File(rootfs.runDir, "dl-session.sh")
             val effectiveGuestCmd = if (seamless && !appCmd.isNullOrBlank()) {
                 listOf(boot.shell, "-lc", appCmd)
             } else if (dlSessionBin != null) {
-                appendLog("[service] Using Rust dl-session daemon (/run/android-bridge/dl/dl-session)")
+                val guestSessionPath = if (dlSessionBin.parentFile?.name == "bin") {
+                    "/run/android-bridge/dl/bin/dl-session"
+                } else {
+                    "/run/android-bridge/dl/dl-session"
+                }
+                appendLog("[service] Using Rust dl-session daemon ($guestSessionPath)")
                 listOf(
-                    "/run/android-bridge/dl/dl-session",
+                    guestSessionPath,
                     "--run-dir", "/run/android-bridge",
                     "--no-shell",
                 )

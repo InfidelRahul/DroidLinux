@@ -615,6 +615,125 @@ class RootfsManager(private val context: Context) {
         return config
     }
 
+    data class DlDevRuntime(
+        val sessionBin: File?,
+        val binDir: File?,
+        val fontDir: File?,
+        val binCount: Int,
+        val fontCount: Int,
+    )
+
+    /**
+     * Extracts optional hot-swap dev runtime assets from `assets/dl/bin/` and
+     * `assets/dl/fonts/` into `files/run/dl/{bin,fonts}/` without mutating the
+     * guest rootfs or `dpkg` database. Stale entries are removed so downgrading
+     * the APK rolls back cleanly.
+     */
+    fun prepareDlDevRuntime(log: (String) -> Unit): DlDevRuntime {
+        val dlDir = File(runDir, "dl").apply { mkdirs() }
+        runCatching { Os.chmod(dlDir.absolutePath, 0x1ed) } // 0755
+
+        val binDir = File(dlDir, "bin")
+        val fontDir = File(dlDir, "fonts")
+
+        val binAssets = runCatching {
+            context.assets.list("dl/bin")?.toList().orEmpty()
+        }.getOrDefault(emptyList())
+        val fontAssets = runCatching {
+            context.assets.list("dl/fonts")?.toList().orEmpty()
+        }.getOrDefault(emptyList())
+
+        var binCount = 0
+        if (binAssets.isNotEmpty()) {
+            binDir.mkdirs()
+            runCatching { Os.chmod(binDir.absolutePath, 0x1ed) } // 0755
+            val keep = binAssets.toSet()
+            binDir.listFiles()?.forEach { f -> if (f.name !in keep) f.delete() }
+            for (name in binAssets) {
+                if (name.contains('/') || name.contains("..") || name.isBlank()) continue
+                val dest = File(binDir, name)
+                val tmp = File(binDir, "$name.tmp")
+                val ok = runCatching {
+                    val bytes = context.assets.open("dl/bin/$name").use { it.readBytes() }
+                    val isElf = bytes.size >= 4 &&
+                        bytes[0] == 0x7f.toByte() &&
+                        bytes[1] == 'E'.code.toByte() &&
+                        bytes[2] == 'L'.code.toByte() &&
+                        bytes[3] == 'F'.code.toByte()
+                    if (!isElf) {
+                        log("[service] WARN: skipping non-ELF assets/dl/bin/$name")
+                        return@runCatching false
+                    }
+                    if (!dest.isFile || !dest.readBytes().contentEquals(bytes)) {
+                        FileOutputStream(tmp).use { it.write(bytes) }
+                        Os.chmod(tmp.absolutePath, 0x1ed) // 0755
+                        if (!tmp.renameTo(dest)) {
+                            tmp.copyTo(dest, overwrite = true)
+                            tmp.delete()
+                        }
+                        Os.chmod(dest.absolutePath, 0x1ed) // 0755
+                    }
+                    true
+                }.onFailure { err ->
+                    tmp.delete()
+                    log("[service] WARN: failed to extract assets/dl/bin/$name: ${err.message}")
+                }.getOrDefault(false)
+                if (ok) binCount++
+            }
+        } else if (binDir.exists()) {
+            binDir.deleteRecursively()
+        }
+
+        var fontCount = 0
+        if (fontAssets.isNotEmpty()) {
+            fontDir.mkdirs()
+            runCatching { Os.chmod(fontDir.absolutePath, 0x1ed) } // 0755
+            val keep = fontAssets.toSet()
+            fontDir.listFiles()?.forEach { f -> if (f.name !in keep) f.delete() }
+            for (name in fontAssets) {
+                if (!name.endsWith(".dlfa") || name.contains('/') || name.contains("..")) continue
+                val dest = File(fontDir, name)
+                val tmp = File(fontDir, "$name.tmp")
+                val ok = runCatching {
+                    val bytes = context.assets.open("dl/fonts/$name").use { it.readBytes() }
+                    if (bytes.size < 12 || bytes.copyOfRange(0, 4).decodeToString() != "DLFA") {
+                        log("[service] WARN: skipping invalid assets/dl/fonts/$name")
+                        return@runCatching false
+                    }
+                    if (!dest.isFile || !dest.readBytes().contentEquals(bytes)) {
+                        FileOutputStream(tmp).use { it.write(bytes) }
+                        Os.chmod(tmp.absolutePath, 0x1a4) // 0644
+                        if (!tmp.renameTo(dest)) {
+                            tmp.copyTo(dest, overwrite = true)
+                            tmp.delete()
+                        }
+                        Os.chmod(dest.absolutePath, 0x1a4) // 0644
+                    }
+                    true
+                }.onFailure { err ->
+                    tmp.delete()
+                    log("[service] WARN: failed to extract assets/dl/fonts/$name: ${err.message}")
+                }.getOrDefault(false)
+                if (ok) fontCount++
+            }
+        } else if (fontDir.exists()) {
+            fontDir.deleteRecursively()
+        }
+
+        val sessionOverride = File(binDir, "dl-session").takeIf { it.isFile }
+            ?: prepareDlSessionRuntime(log)
+        if (binCount > 0 || fontCount > 0) {
+            log("[service] Hot-swap dev overlay ready (bins=$binCount, fonts=$fontCount)")
+        }
+        return DlDevRuntime(
+            sessionBin = sessionOverride,
+            binDir = binDir.takeIf { binCount > 0 },
+            fontDir = fontDir.takeIf { fontCount > 0 },
+            binCount = binCount,
+            fontCount = fontCount,
+        )
+    }
+
     /**
      * Extracts the optional Linux-ABI `dl/dl-session` APK asset into `files/run/dl/dl-session`
      * without modifying the guest rootfs. Returns `null` when the asset is absent or invalid.
