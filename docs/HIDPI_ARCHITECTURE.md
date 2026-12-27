@@ -37,12 +37,14 @@ Required invariant with `DisplayPreset::Standard720` (`Auto` scale):
   - `ahb_interop = true` (`EGL_ANDROID_image_native_buffer`, `EGL_ANDROID_get_native_client_buffer`, `AHardwareBuffer_recvHandleFromUnixSocket`, `AHardwareBuffer_release`, `AHardwareBuffer_describe`, `glEGLImageTargetTexture2DOES`)
   - `explicit_sync = true` (`EGL_KHR_fence_sync`, `EGL_ANDROID_native_fence_sync`, `eglCreateSyncKHR`, `eglWaitSyncKHR`, `eglDupNativeFenceFDANDROID`)
   - `dmabuf_import = false`, `modifiers = false`, `formats = 0` (Android vendor `libEGL.so` does not expose `EGL_EXT_image_dma_buf_import` directly; Android zero-copy uses `AHardwareBuffer` instead).
-- **Implemented:**
+- **Implemented & live-verified on Adreno 830 (`dl-compositor` tests):**
   - Smithay `DmabufState` / `DmabufHandler` (v4 feedback) advertised automatically on Linux/Android hosts that expose `EGL_EXT_image_dma_buf_import`.
-  - Zero-copy `EGLImageKHR` texture binding (`import_dmabuf_into_texture` + `import_ahb_from_socket`), GPU-side `eglWaitSyncKHR` acquire fence waits, `eglDupNativeFenceFDANDROID` release fence export, and `buffer_destroyed` GPU image/texture reclamation.
+  - `$run_dir/ahb-bridge.sock` (`0600`, `SO_PEERCRED` verified, persistent `calloop` client connections on the GL thread) speaking the 24-byte `DLAH` v1 framing protocol (`AhbFrameHeader` + `AHardwareBuffer_sendHandleToUnixSocket` + optional trailing acquire `sync_file` FD via `SCM_RIGHTS` → `[status, has_release_fence, 0, 0]` + optional native release fence FD via `SCM_RIGHTS`).
+  - `AhbProducer` (`allocate`, `write_rgba_and_unlock`, `send_frame`, `Drop` release) and compositor-side `RawAhbTex` (`import_ahb_frame_from_socket`, priority-1 zero-copy rendering in `CachedLayer::WindowSlot`, cleanup on window close and `detach_surface()`).
+  - Live Adreno 830 E2E (`ahb_zero_copy_round_trip_with_native_fences_on_device`): `stride=128`, exact zero-copy pixel readback `rgba=(34,204,255,255)` matching `(0x22,0xCC,0xFF,0xFF)`, `release_fence=Some(true)` (native `sync_file` fence signaled within 2000ms), `acquire_fd=false` (CPU-write `AHardwareBuffer_unlock` flushes synchronously on Adreno 830 and returns `-1`; GPU producers supplying an acquire fence FD automatically trigger non-blocking GPU-side `eglWaitSyncKHR`).
+  - Filesystem socket lifecycle verified (`ahb_bridge_socket_lifecycle_and_peer_check`): `0600` perms, same-UID accept, clean `[0,0,0,0]` reply without an active EGL surface, and removal on shutdown.
   - Automatic graceful fallback to `wl_shm` when a device or client does not submit DMA-BUF / `AHardwareBuffer` handles.
-- **Remaining work for full guest-to-host zero-copy on Adreno 830:**
-  - Guest `dl-*` apps currently render via `wl_shm` (CPU raster → GPU texture composite).
-  - Linux Turnip/Zink Vulkan apps inside `liblinuxshim.so` still need a guest-to-host `AHardwareBuffer` handle transport (`AHardwareBuffer_sendHandleToUnixSocket` / `dma-heap` bridge) wired into `dl-compositor` before third-party 3D apps bypass `wl_shm`.
+- **Rootless Android `glibc`/Bionic boundary & remaining work:**
+  - Pure `glibc` (`aarch64-unknown-linux-gnu`) guest binaries running under `liblinuxshim.so` cannot directly `dlopen` Android Bionic `libandroid.so`, so first-party `dl-files`, `dl-terminal`, `dl-settings`, and `dl-monitor` remain on `wl_shm` unless routed through a Bionic helper daemon. Native Android/companion GPU producers (e.g. MediaCodec/VA-API or a future Turnip/Zink Bionic bridge) can connect directly to `ahb-bridge.sock` for zero-copy GPU sharing.
   - Conventional Linux `wp_linux_drm_syncobj_manager_v1` requires a DRM render node (`DrmDeviceFd`), so it is unavailable inside an unprivileged Android app sandbox.
-  - Live on-device verification of APK install, `3168×1440 ↔ 2376×1080` switching, `AHardwareBuffer` transport under load, and external HDMI display transitions remains to be tested on hardware.
+  - Live on-device verification of APK install, `3168×1440 ↔ 2376×1080` switching, sustained `ahb-bridge.sock` producer traffic under load, and external HDMI display transitions remains to be tested interactively.
