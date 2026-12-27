@@ -24,10 +24,11 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Persistent Foreground Service supervising DroidLinux's native runtime processes:
- *  - `wayland-bridge` + `aaudio.sock` + `vaapi.sock` (hosted via `NativeBridge`)
+ *  - Authoritative `dl-compositor` (`DLDesktop`) + `aaudio.sock` + `vaapi.sock` via `NativeBridge`
+ *    (`wayland-bridge` retained only as non-default fallback + shared audio/VA-API bridges)
  *  - `liblogindshim.so` (`org.freedesktop.login1`)
- *  - `libgpuhost.so` (Vulkan Venus/PanVK proxy & GPU selector)
- *  - `liblinuxshim.so` (`--clean-env`, runs guest `/etc/droidlinux/boot.conf` `INIT` or detected entrypoint)
+ *  - `libgpuhost.so` (Vulkan Path A/B capability probe)
+ *  - `liblinuxshim.so` (`--clean-env`, runs guest `dl-session` or configured entrypoint)
  *
  * Streams all stdout/stderr into `files/run/session.log` so boot issues are immediately visible.
  */
