@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use dl_compositor::{CompositorHandle, DlCompositorServer, HostCommand, HostEvent};
 use dl_core::{
@@ -58,21 +58,55 @@ fn elapsed_ms(start: Instant) -> u32 {
     start.elapsed().as_millis() as u32
 }
 
-fn format_utc_hhmm() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let hh = (secs / 3600) % 24;
-    let mm = (secs / 60) % 60;
-    format!("{hh:02}:{mm:02}")
+#[repr(C)]
+struct Tm {
+    tm_sec: i32,
+    tm_min: i32,
+    tm_hour: i32,
+    tm_mday: i32,
+    tm_mon: i32,
+    tm_year: i32,
+    tm_wday: i32,
+    tm_yday: i32,
+    tm_isdst: i32,
+    tm_gmtoff: isize,
+    tm_zone: *const core::ffi::c_char,
+}
+
+extern "C" {
+    fn time(tloc: *mut i64) -> i64;
+    fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+}
+
+fn format_local_hhmm() -> String {
+    // SAFETY: `time` and `localtime_r` write only to valid stack structs.
+    unsafe {
+        let now = time(core::ptr::null_mut());
+        let mut tm = core::mem::zeroed::<Tm>();
+        if !localtime_r(&now, &mut tm).is_null() {
+            return format!("{:02}:{:02}", tm.tm_hour.rem_euclid(24), tm.tm_min.rem_euclid(60));
+        }
+        let secs = now.max(0) as u64;
+        format!("{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60)
+    }
+}
+
+fn compute_output_geometry(phys_w: u32, phys_h: u32) -> (Size, u32) {
+    let w = phys_w.max(320);
+    let h = phys_h.max(240);
+    let scale_120 = if w.min(h) >= 600 { 240 } else { 120 };
+    let scale = scale_120 as f32 / 120.0;
+    let lw = ((w as f32) / scale).round().max(320.0) as u32;
+    let lh = ((h as f32) / scale).round().max(240.0) as u32;
+    (Size::new(lw, lh), scale_120)
 }
 
 pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
+    let (logical_size, scale_120) = compute_output_geometry(width, height);
     let output = OutputInfo {
         id: 1,
-        logical_size: Size::new(width.max(320), height.max(240)),
-        scale_120: 120,
+        logical_size,
+        scale_120,
         refresh_mhz: refresh_hz.max(30) * 1000,
         rotation: Rotation::Normal,
         safe_area: Insets::zero(),
@@ -221,19 +255,27 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
     let sync_flag = Arc::clone(&sync_stop);
     let sync_handle = handle.clone();
     let sync_sock = PathBuf::from(format!("{run_dir}/dl-launcher.sock"));
+    let sync_log = log_path.clone();
     thread::spawn(move || {
         let mut apps_synced = false;
         let mut last_clock = String::new();
         while !sync_flag.load(Ordering::Acquire) {
-            let clock = format_utc_hhmm();
+            let clock = format_local_hhmm();
             if clock != last_clock {
                 last_clock = clock.clone();
                 let _ = sync_handle.send(HostCommand::SetClock(clock));
             }
             if !apps_synced && sync_sock.exists() {
-                if let Ok(apps) = SessionClient::new(&sync_sock).list_apps() {
-                    let _ = sync_handle.send(HostCommand::SetApps(apps));
-                    apps_synced = true;
+                match SessionClient::new(&sync_sock).list_apps() {
+                    Ok(apps) => {
+                        let count = apps.len();
+                        let _ = sync_handle.send(HostCommand::SetApps(apps));
+                        append_diag(Some(&sync_log), &format!("dl.apps synced count={count}"));
+                        apps_synced = true;
+                    }
+                    Err(err) => {
+                        append_diag(Some(&sync_log), &format!("dl.WARN list_apps: {err}"));
+                    }
                 }
             } else if !sync_sock.exists() {
                 apps_synced = false;
@@ -307,7 +349,9 @@ pub fn detach_surface() {
 pub fn update_output(width: u32, height: u32, refresh_hz: u32) {
     if let Ok(mut guard) = DL_HOST.lock() {
         if let Some(ref mut st) = *guard {
-            st.output.logical_size = Size::new(width.max(320), height.max(240));
+            let (logical_size, scale_120) = compute_output_geometry(width, height);
+            st.output.logical_size = logical_size;
+            st.output.scale_120 = scale_120;
             st.output.refresh_mhz = refresh_hz.max(30) * 1000;
             let _ = st.handle.send(HostCommand::UpdateOutput {
                 size: st.output.logical_size,
@@ -331,7 +375,12 @@ pub fn vsync(frame_time_ms: u32) {
 pub fn pointer_motion(x: f64, y: f64) {
     if let Ok(guard) = DL_HOST.lock() {
         if let Some(ref st) = *guard {
-            let _ = st.handle.send(HostCommand::PointerMotion { x, y, time_ms: elapsed_ms(st.start) });
+            let inv = 120.0 / st.output.scale_120.max(120) as f64;
+            let _ = st.handle.send(HostCommand::PointerMotion {
+                x: x * inv,
+                y: y * inv,
+                time_ms: elapsed_ms(st.start),
+            });
         }
     }
 }
@@ -382,11 +431,14 @@ pub fn touch(id: i32, action: i32, x: f64, y: f64) {
     if let Ok(guard) = DL_HOST.lock() {
         if let Some(ref st) = *guard {
             let time_ms = elapsed_ms(st.start);
+            let inv = 120.0 / st.output.scale_120.max(120) as f64;
+            let lx = x * inv;
+            let ly = y * inv;
             let cmd = match action {
-                0 => HostCommand::TouchDown { slot: id, x, y, time_ms },
+                0 => HostCommand::TouchDown { slot: id, x: lx, y: ly, time_ms },
                 1 => HostCommand::TouchUp { slot: id, time_ms },
                 3 => HostCommand::TouchCancel,
-                _ => HostCommand::TouchMotion { slot: id, x, y, time_ms },
+                _ => HostCommand::TouchMotion { slot: id, x: lx, y: ly, time_ms },
             };
             let _ = st.handle.send(cmd);
         }
