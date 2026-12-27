@@ -112,11 +112,11 @@ fn compute_output_geometry_for_preset(phys_w: u32, phys_h: u32, preset: u8) -> (
 
 #[cfg(test)]
 fn compute_output_geometry(phys_w: u32, phys_h: u32) -> (Size, u32) {
-    compute_output_geometry_for_preset(phys_w, phys_h, DisplayPreset::Standard1080.id())
+    compute_output_geometry_for_preset(phys_w, phys_h, DisplayPreset::Standard720.id())
 }
 
 fn phys_insets_to_logical(phys: (u32, u32, u32, u32), scale_120: u32) -> Insets {
-    let inv = 120.0 / scale_120.max(90) as f32;
+    let inv = 120.0 / scale_120.max(60) as f32;
     let (l, t, r, b) = phys;
     Insets::new(
         (t as f32 * inv).round() as u32,
@@ -131,7 +131,7 @@ fn phys_notch_to_logical(phys: Option<(u32, u32, u32, u32)>, scale_120: u32) -> 
     if r <= l || b <= t {
         return None;
     }
-    let inv = 120.0 / scale_120.max(90) as f32;
+    let inv = 120.0 / scale_120.max(60) as f32;
     let x = (l as f32 * inv).floor() as i32;
     let y = (t as f32 * inv).floor() as i32;
     let right = (r as f32 * inv).ceil() as i32;
@@ -454,7 +454,7 @@ pub fn update_output(width: u32, height: u32, refresh_hz: u32) {
             st.output.refresh_mhz = refresh_hz.max(30) * 1000;
             st.output.safe_area = phys_insets_to_logical(phys_safe, scale_120);
             let _ = st.handle.send(HostCommand::SetTargetShortEdge(
-                DisplayPreset::from_id(st.resolution_preset).logical_short_edge(),
+                DisplayPreset::from_id(st.resolution_preset).target_short_edge(),
             ));
             let _ = st.handle.send(HostCommand::UpdateOutput {
                 size: st.output.logical_size,
@@ -491,7 +491,7 @@ pub fn set_resolution_preset(preset: u8) {
             st.output.scale_120 = scale_120;
             st.output.safe_area = phys_insets_to_logical(phys_safe, scale_120);
             let _ = st.handle.send(HostCommand::SetTargetShortEdge(
-                DisplayPreset::from_id(preset).logical_short_edge(),
+                DisplayPreset::from_id(preset).target_short_edge(),
             ));
             let _ = st.handle.send(HostCommand::UpdateOutput {
                 size: st.output.logical_size,
@@ -548,35 +548,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn responsive_640_standard_ladder_matches_all_ratios_and_presets() {
+    fn responsive_720_baseline_and_distinct_presets_match_all_ratios() {
         let cases = [
-            (3168, 1440, Size::new(1408, 640), 270), // 2K @ 2.25x
-            (2376, 1080, Size::new(1405, 638), 203), // 1080p @ ~1.69x (640 look!)
-            (1584, 720, Size::new(1408, 640), 135),  // 720p @ 1.125x
-            (1440, 3168, Size::new(640, 1408), 270), // 2K portrait
-            (1080, 2376, Size::new(638, 1405), 203), // 1080p portrait (640 look!)
-            (720, 1584, Size::new(640, 1408), 135),  // 720p portrait
-            (1920, 1080, Size::new(1135, 638), 203), // FHD 16:9 @ ~1.69x
-            (2560, 1440, Size::new(1138, 640), 270), // QHD 16:9 @ 2.25x
-            (3840, 2160, Size::new(1138, 640), 405), // 4K 16:9 @ 3.375x
-            (1800, 1800, Size::new(639, 639), 338),  // 1:1
+            (3168, 1440, Size::new(1584, 720), 240),
+            (2376, 1080, Size::new(1584, 720), 180),
+            (1584, 720, Size::new(1584, 720), 120),
+            (1440, 3168, Size::new(720, 1584), 240),
+            (1080, 2376, Size::new(720, 1584), 180),
+            (720, 1584, Size::new(720, 1584), 120),
+            (1920, 1080, Size::new(1280, 720), 180),
+            (2560, 1440, Size::new(1280, 720), 240),
+            (2048, 1536, Size::new(960, 720), 256),
+            (1800, 1800, Size::new(720, 720), 300),
+            (3440, 1440, Size::new(1720, 720), 240),
         ];
         for (pw, ph, exp_size, exp_scale) in cases {
             let (sz, sc) = compute_output_geometry(pw, ph);
             assert_eq!((sz, sc), (exp_size, exp_scale), "{pw}x{ph}");
         }
-        // Compact 540p keeps original 540 short edge.
-        let (sz540, sc540) = compute_output_geometry_for_preset(1440, 3168, DisplayPreset::Compact540.id());
-        assert_eq!((sz540, sc540), (Size::new(540, 1188), 320));
-        // Native 1:1 keeps exact physical bounds.
-        let (sznat, scnat) = compute_output_geometry_for_preset(1440, 3168, DisplayPreset::Native.id());
-        assert_eq!((sznat, scnat), (Size::new(1440, 3168), 120));
+        // Real distinct preset progression on 1440x3168 (not constant).
+        assert_eq!(compute_output_geometry_for_preset(1440, 3168, DisplayPreset::Compact540.id()), (Size::new(540, 1188), 320));
+        assert_eq!(compute_output_geometry_for_preset(1440, 3168, DisplayPreset::Fhd1080.id()), (Size::new(1080, 2376), 160));
+        assert_eq!(compute_output_geometry_for_preset(1440, 3168, DisplayPreset::Res2K.id()), (Size::new(1440, 3168), 120));
+        assert_eq!(compute_output_geometry_for_preset(1440, 3168, DisplayPreset::Res4K.id()), (Size::new(2160, 4752), 80));
+        assert_eq!(compute_output_geometry_for_preset(1440, 3168, DisplayPreset::Native.id()), (Size::new(1440, 3168), 120));
 
         assert_eq!(phys_insets_to_logical((150, 0, 100, 0), 240), Insets::new(0, 50, 0, 75));
-        // Touch coordinates at live Surface bounds map accurately into logical 640-standard space.
         let (lsz, sc) = compute_output_geometry(1440, 3168);
         let inv = 120.0 / sc as f64;
-        assert!((720.0 * inv - 320.0).abs() < 0.01);
+        assert_eq!((720.0 * inv, 3080.0 * inv), (360.0, 1540.0));
         assert!(3080.0 * inv < lsz.height as f64);
     }
 }
@@ -592,7 +592,7 @@ pub fn vsync(frame_time_ms: u32) {
 pub fn pointer_motion(x: f64, y: f64) {
     if let Ok(guard) = DL_HOST.lock() {
         if let Some(ref st) = *guard {
-            let inv = 120.0 / st.output.scale_120.max(90) as f64;
+            let inv = 120.0 / st.output.scale_120.max(60) as f64;
             let _ = st.handle.send(HostCommand::PointerMotion {
                 x: x * inv,
                 y: y * inv,
@@ -649,7 +649,7 @@ pub fn touch(id: i32, action: i32, x: f64, y: f64) {
     if let Ok(guard) = DL_HOST.lock() {
         if let Some(ref st) = *guard {
             let time_ms = elapsed_ms(st.start);
-            let inv = 120.0 / st.output.scale_120.max(90) as f64;
+            let inv = 120.0 / st.output.scale_120.max(60) as f64;
             let lx = x * inv;
             let ly = y * inv;
             if action == 0 && TOUCH_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 5 {
