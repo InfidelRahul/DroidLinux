@@ -162,6 +162,11 @@ class InputHandler {
         }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (activeTouchIds.isNotEmpty()) {
+                    // Guarantee any missed up/cancel from a prior gesture is cleared before starting anew.
+                    NativeBridge.nativeTouch(0, TOUCH_CANCEL, 0.0, 0.0)
+                    activeTouchIds.clear()
+                }
                 nativeTouchYielded = false
                 val id = event.getPointerId(0)
                 activeTouchIds.add(id)
@@ -185,11 +190,21 @@ class InputHandler {
                     NativeBridge.nativeTouch(id, TOUCH_MOTION, mapX(event.getX(i)), mapY(event.getY(i)))
                 }
             }
-            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
+            MotionEvent.ACTION_POINTER_UP -> {
                 val idx = event.actionIndex
                 val id = event.getPointerId(idx)
                 activeTouchIds.remove(id)
                 NativeBridge.nativeTouch(id, TOUCH_UP, mapX(event.getX(idx)), mapY(event.getY(idx)))
+            }
+            MotionEvent.ACTION_UP -> {
+                val idx = event.actionIndex
+                val id = event.getPointerId(idx)
+                activeTouchIds.remove(id)
+                NativeBridge.nativeTouch(id, TOUCH_UP, mapX(event.getX(idx)), mapY(event.getY(idx)))
+                if (activeTouchIds.isNotEmpty()) {
+                    NativeBridge.nativeTouch(0, TOUCH_CANCEL, 0.0, 0.0)
+                    activeTouchIds.clear()
+                }
             }
             MotionEvent.ACTION_CANCEL -> {
                 nativeTouchYielded = false
