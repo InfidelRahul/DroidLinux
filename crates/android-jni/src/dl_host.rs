@@ -337,16 +337,20 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
                             UiStyle::Desktop
                         }));
                         let _ = sync_handle.send(HostCommand::SetBlurEnabled(app.blur_enabled));
+                        let _ = sync_handle.send(HostCommand::SetGlassOpacity(app.glass_opacity_pct));
+                        let _ = sync_handle.send(HostCommand::SetWallpaperVariant(app.wallpaper_id));
                         let _ = sync_handle.send(HostCommand::SetReducedMotion(app.reduced_motion));
                         let _ = sync_handle.send(HostCommand::SetHighContrast(app.high_contrast));
                         append_diag(
                             Some(&sync_log),
                             &format!(
-                                "dl.appearance ui_style={} theme={} accent={} blur={}",
+                                "dl.appearance ui_style={} theme={} accent={} blur={} opacity={} wp={}",
                                 if app.ui_style_mobile { "mobile" } else { "desktop" },
                                 if app.theme_dark { "dark" } else { "light" },
                                 AccentColor::from_id(app.accent).as_str(),
-                                app.blur_enabled
+                                app.blur_enabled,
+                                app.glass_opacity_pct,
+                                app.wallpaper_id
                             ),
                         );
                         last_appearance = Some(app);
