@@ -15,8 +15,10 @@ use dl_compositor::{CompositorHandle, DlCompositorServer, HostCommand, HostEvent
 use dl_core::{
     AccentColor, DisplayCapabilities, DisplayPreset, DisplayScaleOverride, GraphicsCapabilities,
     InputCapabilities, Insets, IntegrationCapabilities, OutputInfo, PlatformCapabilities, Rotation,
-    Size, SystemCapabilities, ThemeMode, UiStyle,
+    SystemCapabilities, ThemeMode, UiStyle,
 };
+#[cfg(test)]
+use dl_core::Size;
 use dl_shell::{AppearanceSnapshot, SessionClient};
 use wayland_bridge::audio_bridge::run_audio_bridge;
 use wayland_bridge::vaapi_bridge::run_vaapi_bridge;
@@ -107,6 +109,7 @@ fn format_local_clock_and_date() -> (String, String) {
     }
 }
 
+#[cfg(test)]
 fn compute_output_geometry_for_preset(phys_w: u32, phys_h: u32, preset: u8) -> (Size, u32) {
     DisplayPreset::from_id(preset).output_geometry(phys_w, phys_h)
 }
