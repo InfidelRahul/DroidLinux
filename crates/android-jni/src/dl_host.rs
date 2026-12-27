@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use dl_compositor::{CompositorHandle, DlCompositorServer, HostCommand, HostEvent};
 use dl_core::{
-    AccentColor, DisplayCapabilities, GraphicsCapabilities, InputCapabilities, Insets,
+    AccentColor, DisplayCapabilities, DisplayPreset, GraphicsCapabilities, InputCapabilities, Insets,
     IntegrationCapabilities, OutputInfo, PlatformCapabilities, Rotation, Size, SystemCapabilities,
     ThemeMode, UiStyle,
 };
@@ -106,36 +106,13 @@ fn format_local_clock_and_date() -> (String, String) {
     }
 }
 
-fn preset_short_edge(preset: u8) -> u32 {
-    match preset {
-        1 => 540,
-        2 => 900,
-        3 => 1080,
-        4 => 0, // Native 1:1 physical pixels
-        _ => 720,
-    }
-}
-
 fn compute_output_geometry_for_preset(phys_w: u32, phys_h: u32, preset: u8) -> (Size, u32) {
-    let w = phys_w.max(320);
-    let h = phys_h.max(240);
-    let target = preset_short_edge(preset);
-    let scale_f = if target == 0 {
-        1.0
-    } else {
-        let short_px = w.min(h).max(320) as f32;
-        (short_px / target as f32).clamp(0.75, 4.0)
-    };
-    let scale_120 = (scale_f * 120.0).round().max(90.0) as u32;
-    let exact_scale = scale_120 as f32 / 120.0;
-    let lw = ((w as f32) / exact_scale).round().max(320.0) as u32;
-    let lh = ((h as f32) / exact_scale).round().max(240.0) as u32;
-    (Size::new(lw, lh), scale_120)
+    DisplayPreset::from_id(preset).output_geometry(phys_w, phys_h)
 }
 
 #[cfg(test)]
 fn compute_output_geometry(phys_w: u32, phys_h: u32) -> (Size, u32) {
-    compute_output_geometry_for_preset(phys_w, phys_h, 0)
+    compute_output_geometry_for_preset(phys_w, phys_h, DisplayPreset::Standard1080.id())
 }
 
 fn phys_insets_to_logical(phys: (u32, u32, u32, u32), scale_120: u32) -> Insets {
@@ -363,7 +340,7 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
                         let _ = sync_handle.send(HostCommand::SetWallpaperVariant(app.wallpaper_id));
                         let _ = sync_handle.send(HostCommand::SetReducedMotion(app.reduced_motion));
                         let _ = sync_handle.send(HostCommand::SetHighContrast(app.high_contrast));
-                        let preset = app.resolution_preset.min(4);
+                        let preset = app.resolution_preset.min(DisplayPreset::MAX_ID);
                         set_resolution_preset(preset);
                         append_diag(
                             Some(&sync_log),
@@ -476,7 +453,9 @@ pub fn update_output(width: u32, height: u32, refresh_hz: u32) {
             st.output.scale_120 = scale_120;
             st.output.refresh_mhz = refresh_hz.max(30) * 1000;
             st.output.safe_area = phys_insets_to_logical(phys_safe, scale_120);
-            let _ = st.handle.send(HostCommand::SetTargetShortEdge(preset_short_edge(st.resolution_preset)));
+            let _ = st.handle.send(HostCommand::SetTargetShortEdge(
+                DisplayPreset::from_id(st.resolution_preset).logical_short_edge(),
+            ));
             let _ = st.handle.send(HostCommand::UpdateOutput {
                 size: st.output.logical_size,
                 scale_120: st.output.scale_120,
@@ -498,7 +477,7 @@ pub fn update_output(width: u32, height: u32, refresh_hz: u32) {
 }
 
 pub fn set_resolution_preset(preset: u8) {
-    let preset = preset.min(4);
+    let preset = preset.min(DisplayPreset::MAX_ID);
     if let Ok(mut guard) = DL_HOST.lock() {
         if let Some(ref mut st) = *guard {
             if st.resolution_preset == preset {
@@ -511,7 +490,9 @@ pub fn set_resolution_preset(preset: u8) {
             st.output.logical_size = logical_size;
             st.output.scale_120 = scale_120;
             st.output.safe_area = phys_insets_to_logical(phys_safe, scale_120);
-            let _ = st.handle.send(HostCommand::SetTargetShortEdge(preset_short_edge(preset)));
+            let _ = st.handle.send(HostCommand::SetTargetShortEdge(
+                DisplayPreset::from_id(preset).logical_short_edge(),
+            ));
             let _ = st.handle.send(HostCommand::UpdateOutput {
                 size: st.output.logical_size,
                 scale_120: st.output.scale_120,
@@ -567,29 +548,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn responsive_720_baseline_ladder_matches_all_ratios() {
+    fn responsive_640_standard_ladder_matches_all_ratios_and_presets() {
         let cases = [
-            (3168, 1440, Size::new(1584, 720), 240),
-            (2376, 1080, Size::new(1584, 720), 180),
-            (1584, 720, Size::new(1584, 720), 120),
-            (1440, 3168, Size::new(720, 1584), 240),
-            (1080, 2376, Size::new(720, 1584), 180),
-            (720, 1584, Size::new(720, 1584), 120),
-            (1920, 1080, Size::new(1280, 720), 180),
-            (2560, 1440, Size::new(1280, 720), 240),
-            (2048, 1536, Size::new(960, 720), 256),
-            (1800, 1800, Size::new(720, 720), 300),
-            (3440, 1440, Size::new(1720, 720), 240),
+            (3168, 1440, Size::new(1408, 640), 270), // 2K @ 2.25x
+            (2376, 1080, Size::new(1405, 638), 203), // 1080p @ ~1.69x (640 look!)
+            (1584, 720, Size::new(1408, 640), 135),  // 720p @ 1.125x
+            (1440, 3168, Size::new(640, 1408), 270), // 2K portrait
+            (1080, 2376, Size::new(638, 1405), 203), // 1080p portrait (640 look!)
+            (720, 1584, Size::new(640, 1408), 135),  // 720p portrait
+            (1920, 1080, Size::new(1135, 638), 203), // FHD 16:9 @ ~1.69x
+            (2560, 1440, Size::new(1138, 640), 270), // QHD 16:9 @ 2.25x
+            (3840, 2160, Size::new(1138, 640), 405), // 4K 16:9 @ 3.375x
+            (1800, 1800, Size::new(639, 639), 338),  // 1:1
         ];
         for (pw, ph, exp_size, exp_scale) in cases {
             let (sz, sc) = compute_output_geometry(pw, ph);
             assert_eq!((sz, sc), (exp_size, exp_scale), "{pw}x{ph}");
         }
+        // Compact 540p keeps original 540 short edge.
+        let (sz540, sc540) = compute_output_geometry_for_preset(1440, 3168, DisplayPreset::Compact540.id());
+        assert_eq!((sz540, sc540), (Size::new(540, 1188), 320));
+        // Native 1:1 keeps exact physical bounds.
+        let (sznat, scnat) = compute_output_geometry_for_preset(1440, 3168, DisplayPreset::Native.id());
+        assert_eq!((sznat, scnat), (Size::new(1440, 3168), 120));
+
         assert_eq!(phys_insets_to_logical((150, 0, 100, 0), 240), Insets::new(0, 50, 0, 75));
-        // Touch coordinates at live Surface bounds map accurately into logical 720-unit space.
+        // Touch coordinates at live Surface bounds map accurately into logical 640-standard space.
         let (lsz, sc) = compute_output_geometry(1440, 3168);
         let inv = 120.0 / sc as f64;
-        assert_eq!((720.0 * inv, 3080.0 * inv), (360.0, 1540.0));
+        assert!((720.0 * inv - 320.0).abs() < 0.01);
         assert!(3080.0 * inv < lsz.height as f64);
     }
 }
