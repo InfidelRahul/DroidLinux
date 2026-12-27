@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use dl_compositor::{CompositorHandle, DlCompositorServer, HostCommand, HostEvent};
 use dl_core::{
-    DisplayCapabilities, GraphicsCapabilities, InputCapabilities, Insets, IntegrationCapabilities,
-    OutputInfo, PlatformCapabilities, Rotation, Size, SystemCapabilities, ThemeMode, UiStyle,
+    AccentColor, DisplayCapabilities, GraphicsCapabilities, InputCapabilities, Insets,
+    IntegrationCapabilities, OutputInfo, PlatformCapabilities, Rotation, Size, SystemCapabilities,
+    ThemeMode, UiStyle,
 };
 use dl_shell::{AppearanceSnapshot, SessionClient};
 use wayland_bridge::audio_bridge::run_audio_bridge;
@@ -317,19 +318,23 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
                         } else {
                             ThemeMode::Light
                         }));
+                        let _ = sync_handle.send(HostCommand::SetAccentColor(AccentColor::from_id(app.accent)));
                         let _ = sync_handle.send(HostCommand::SetUiStyle(if app.ui_style_mobile {
                             UiStyle::Mobile
                         } else {
                             UiStyle::Desktop
                         }));
+                        let _ = sync_handle.send(HostCommand::SetBlurEnabled(app.blur_enabled));
                         let _ = sync_handle.send(HostCommand::SetReducedMotion(app.reduced_motion));
                         let _ = sync_handle.send(HostCommand::SetHighContrast(app.high_contrast));
                         append_diag(
                             Some(&sync_log),
                             &format!(
-                                "dl.appearance ui_style={} theme={}",
+                                "dl.appearance ui_style={} theme={} accent={} blur={}",
                                 if app.ui_style_mobile { "mobile" } else { "desktop" },
-                                if app.theme_dark { "dark" } else { "light" }
+                                if app.theme_dark { "dark" } else { "light" },
+                                AccentColor::from_id(app.accent).as_str(),
+                                app.blur_enabled
                             ),
                         );
                         last_appearance = Some(app);
