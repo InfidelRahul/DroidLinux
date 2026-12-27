@@ -37,6 +37,9 @@ pub type JDouble = f64;
 const JNI_GET_STRING_UTF_CHARS: usize = 169;
 const JNI_RELEASE_STRING_UTF_CHARS: usize = 170;
 const JNI_NEW_STRING_UTF: usize = 167;
+const JNI_GET_ARRAY_LENGTH: usize = 171;
+const JNI_GET_BYTE_ARRAY_ELEMENTS: usize = 184;
+const JNI_RELEASE_BYTE_ARRAY_ELEMENTS: usize = 192;
 const RTLD_LAZY: i32 = 1;
 #[cfg(not(feature = "dl-compositor"))]
 const WINDOW_FORMAT_RGBA_8888: i32 = 1;
@@ -728,6 +731,53 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeTouch(
         _ => InputEvent::TouchMotion { id, x, y },
     };
     push_input(ev);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeSetWallpaper(
+    env: JNIEnv,
+    _cls: JObject,
+    dark: JBoolean,
+    width: JInt,
+    height: JInt,
+    rgba_arr: JObject,
+) {
+    #[cfg(feature = "dl-compositor")]
+    {
+        if env.is_null() || rgba_arr.is_null() || width <= 0 || height <= 0 {
+            return;
+        }
+        let Some(expected) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|p| p.checked_mul(4))
+        else {
+            return;
+        };
+        let table = *env;
+        let get_len: extern "C" fn(JNIEnv, JObject) -> JInt =
+            core::mem::transmute(*table.add(JNI_GET_ARRAY_LENGTH));
+        let get_elems: extern "C" fn(JNIEnv, JObject, *mut JBoolean) -> *mut i8 =
+            core::mem::transmute(*table.add(JNI_GET_BYTE_ARRAY_ELEMENTS));
+        let rel_elems: extern "C" fn(JNIEnv, JObject, *mut i8, JInt) =
+            core::mem::transmute(*table.add(JNI_RELEASE_BYTE_ARRAY_ELEMENTS));
+        let len = get_len(env, rgba_arr);
+        if len < 0 || (len as usize) < expected {
+            return;
+        }
+        let ptr = get_elems(env, rgba_arr, core::ptr::null_mut());
+        if ptr.is_null() {
+            return;
+        }
+        let slice = core::slice::from_raw_parts(ptr as *const u8, expected);
+        let vec = slice.to_vec();
+        // JNI_ABORT (2): read-only borrow, no write-back copy.
+        rel_elems(env, rgba_arr, ptr, 2);
+        dl_host::set_wallpaper(dark != 0, width as u32, height as u32, vec);
+    }
+    #[cfg(not(feature = "dl-compositor"))]
+    {
+        let _ = (env, dark, width, height, rgba_arr);
     }
 }
 

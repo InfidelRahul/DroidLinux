@@ -229,6 +229,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
 
         applyEdgeToEdgeInsets()
         syncClipboardToGuest()
+        preloadWallpapers()
         refreshExternalDisplay()
         displayManager.registerDisplayListener(this, null)
         if (DesktopService.isRunning) {
@@ -1570,6 +1571,41 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("DroidLinux", text))
         if (showToast) Toast.makeText(this, "Copied Linux clipboard to Android", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun preloadWallpapers() {
+        io.execute {
+            for ((dark, asset) in listOf(true to "dl/wallpaper_dark.jpg", false to "dl/wallpaper_light.jpg")) {
+                runCatching {
+                    assets.open(asset).use { stream ->
+                        val opts = android.graphics.BitmapFactory.Options().apply {
+                            inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+                        }
+                        val raw = android.graphics.BitmapFactory.decodeStream(stream, null, opts) ?: return@use
+                        val maxDim = 1280
+                        val bmp = if (raw.width > maxDim || raw.height > maxDim) {
+                            val scale = maxDim.toFloat() / maxOf(raw.width, raw.height).toFloat()
+                            val tw = (raw.width * scale).toInt().coerceAtLeast(1)
+                            val th = (raw.height * scale).toInt().coerceAtLeast(1)
+                            android.graphics.Bitmap.createScaledBitmap(raw, tw, th, true).also {
+                                if (it !== raw) raw.recycle()
+                            }
+                        } else {
+                            raw
+                        }
+                        val buf = java.nio.ByteBuffer.allocateDirect(bmp.byteCount)
+                        bmp.copyPixelsToBuffer(buf)
+                        val bytes = ByteArray(bmp.width * bmp.height * 4)
+                        buf.rewind()
+                        buf.get(bytes)
+                        val w = bmp.width
+                        val h = bmp.height
+                        bmp.recycle()
+                        NativeBridge.nativeSetWallpaper(dark, w, h, bytes)
+                    }
+                }
+            }
+        }
     }
 
     private fun syncClipboardToGuest() {

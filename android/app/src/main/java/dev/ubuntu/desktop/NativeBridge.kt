@@ -53,6 +53,8 @@ object NativeBridge {
 
     external fun nativeSetClipboard(text: String)
 
+    external fun nativeSetWallpaper(dark: Boolean, width: Int, height: Int, rgba: ByteArray)
+
     external fun nativeTakeGuestClipboard(): String
 
     external fun nativeCommitText(text: String)

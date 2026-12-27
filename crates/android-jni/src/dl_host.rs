@@ -53,6 +53,8 @@ struct DlHostState {
 
 static DL_HOST: Mutex<Option<DlHostState>> = Mutex::new(None);
 static DL_PENDING_WINDOW: Mutex<Option<RawWindowOwner>> = Mutex::new(None);
+static DL_PENDING_WP_DARK: Mutex<Option<(u32, u32, Vec<u8>)>> = Mutex::new(None);
+static DL_PENDING_WP_LIGHT: Mutex<Option<(u32, u32, Vec<u8>)>> = Mutex::new(None);
 
 fn elapsed_ms(start: Instant) -> u32 {
     start.elapsed().as_millis() as u32
@@ -78,16 +80,24 @@ extern "C" {
     fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
 }
 
-fn format_local_hhmm() -> String {
+fn format_local_clock_and_date() -> (String, String) {
+    const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
     // SAFETY: `time` and `localtime_r` write only to valid stack structs.
     unsafe {
         let now = time(core::ptr::null_mut());
         let mut tm = core::mem::zeroed::<Tm>();
         if !localtime_r(&now, &mut tm).is_null() {
-            return format!("{:02}:{:02}", tm.tm_hour.rem_euclid(24), tm.tm_min.rem_euclid(60));
+            let clock = format!("{:02}:{:02}", tm.tm_hour.rem_euclid(24), tm.tm_min.rem_euclid(60));
+            let wd = WDAYS[tm.tm_wday.rem_euclid(7) as usize];
+            let mo = MONTHS[tm.tm_mon.rem_euclid(12) as usize];
+            let date = format!("{wd}, {mo} {}", tm.tm_mday.max(1));
+            return (clock, date);
         }
         let secs = now.max(0) as u64;
-        format!("{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60)
+        (format!("{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60), String::new())
     }
 }
 
@@ -116,7 +126,7 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
             hardware_acceleration: true,
             dmabuf_import: false,
             explicit_sync: false,
-            blur_supported: false,
+            blur_supported: true,
         },
         display: DisplayCapabilities {
             rotation: true,
@@ -254,16 +264,27 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
     let sync_stop = Arc::new(AtomicBool::new(false));
     let sync_flag = Arc::clone(&sync_stop);
     let sync_handle = handle.clone();
+    if let Some((w, h, rgba)) = DL_PENDING_WP_DARK.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        let _ = handle.send(HostCommand::SetWallpaper { dark: true, width: w, height: h, rgba });
+    }
+    if let Some((w, h, rgba)) = DL_PENDING_WP_LIGHT.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        let _ = handle.send(HostCommand::SetWallpaper { dark: false, width: w, height: h, rgba });
+    }
     let sync_sock = PathBuf::from(format!("{run_dir}/dl-launcher.sock"));
     let sync_log = log_path.clone();
     thread::spawn(move || {
         let mut apps_synced = false;
         let mut last_clock = String::new();
+        let mut last_date = String::new();
         while !sync_flag.load(Ordering::Acquire) {
-            let clock = format_local_hhmm();
+            let (clock, date) = format_local_clock_and_date();
             if clock != last_clock {
                 last_clock = clock.clone();
                 let _ = sync_handle.send(HostCommand::SetClock(clock));
+            }
+            if !date.is_empty() && date != last_date {
+                last_date = date.clone();
+                let _ = sync_handle.send(HostCommand::SetDate(date));
             }
             if !apps_synced && sync_sock.exists() {
                 match SessionClient::new(&sync_sock).list_apps() {
@@ -457,6 +478,16 @@ pub fn set_clipboard(text: String) {
     if let Ok(guard) = DL_HOST.lock() {
         if let Some(ref st) = *guard {
             let _ = st.handle.send(HostCommand::SetClipboard { text });
+        }
+    }
+}
+
+pub fn set_wallpaper(dark: bool, width: u32, height: u32, rgba: Vec<u8>) {
+    let slot = if dark { &DL_PENDING_WP_DARK } else { &DL_PENDING_WP_LIGHT };
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((width, height, rgba.clone()));
+    if let Ok(guard) = DL_HOST.lock() {
+        if let Some(ref st) = *guard {
+            let _ = st.handle.send(HostCommand::SetWallpaper { dark, width, height, rgba });
         }
     }
 }
