@@ -54,6 +54,7 @@ struct DlHostState {
 
 static DL_HOST: Mutex<Option<DlHostState>> = Mutex::new(None);
 static DL_PENDING_WINDOW: Mutex<Option<RawWindowOwner>> = Mutex::new(None);
+static DL_PENDING_SAFE_AREA: Mutex<(u32, u32, u32, u32)> = Mutex::new((0, 0, 0, 0));
 static DL_PENDING_WP_DARK: Mutex<Option<(u32, u32, Vec<u8>)>> = Mutex::new(None);
 static DL_PENDING_WP_LIGHT: Mutex<Option<(u32, u32, Vec<u8>)>> = Mutex::new(None);
 
@@ -105,28 +106,39 @@ fn format_local_clock_and_date() -> (String, String) {
 fn compute_output_geometry(phys_w: u32, phys_h: u32) -> (Size, u32) {
     let w = phys_w.max(320);
     let h = phys_h.max(240);
-    let scale_120 = if w.min(h) >= 1000 {
-        360
-    } else if w.min(h) >= 600 {
-        240
-    } else {
-        120
-    };
-    let scale = scale_120 as f32 / 120.0;
-    let lw = ((w as f32) / scale).round().max(320.0) as u32;
-    let lh = ((h as f32) / scale).round().max(240.0) as u32;
+    // Universal short-edge 720-unit baseline:
+    // 3168x1440 -> 240 (2.0x) -> 1584x720, 2376x1080 -> 180 (1.5x) -> 1584x720,
+    // 1584x720 -> 120 (1.0x) -> 1584x720, and exact portrait twins 720x1584.
+    let short_px = w.min(h).max(320) as f32;
+    let scale_f = (short_px / 720.0).clamp(0.75, 4.0);
+    let scale_120 = (scale_f * 120.0).round().max(90.0) as u32;
+    let exact_scale = scale_120 as f32 / 120.0;
+    let lw = ((w as f32) / exact_scale).round().max(320.0) as u32;
+    let lh = ((h as f32) / exact_scale).round().max(240.0) as u32;
     (Size::new(lw, lh), scale_120)
+}
+
+fn phys_insets_to_logical(phys: (u32, u32, u32, u32), scale_120: u32) -> Insets {
+    let inv = 120.0 / scale_120.max(90) as f32;
+    let (l, t, r, b) = phys;
+    Insets::new(
+        (t as f32 * inv).round() as u32,
+        (r as f32 * inv).round() as u32,
+        (b as f32 * inv).round() as u32,
+        (l as f32 * inv).round() as u32,
+    )
 }
 
 pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
     let (logical_size, scale_120) = compute_output_geometry(width, height);
+    let phys_safe = *DL_PENDING_SAFE_AREA.lock().unwrap_or_else(|e| e.into_inner());
     let output = OutputInfo {
         id: 1,
         logical_size,
         scale_120,
         refresh_mhz: refresh_hz.max(30) * 1000,
         rotation: Rotation::Normal,
-        safe_area: Insets::zero(),
+        safe_area: phys_insets_to_logical(phys_safe, scale_120),
     };
     let caps = PlatformCapabilities {
         graphics: GraphicsCapabilities {
@@ -411,9 +423,11 @@ pub fn update_output(width: u32, height: u32, refresh_hz: u32) {
     if let Ok(mut guard) = DL_HOST.lock() {
         if let Some(ref mut st) = *guard {
             let (logical_size, scale_120) = compute_output_geometry(width, height);
+            let phys_safe = *DL_PENDING_SAFE_AREA.lock().unwrap_or_else(|e| e.into_inner());
             st.output.logical_size = logical_size;
             st.output.scale_120 = scale_120;
             st.output.refresh_mhz = refresh_hz.max(30) * 1000;
+            st.output.safe_area = phys_insets_to_logical(phys_safe, scale_120);
             let _ = st.handle.send(HostCommand::UpdateOutput {
                 size: st.output.logical_size,
                 scale_120: st.output.scale_120,
@@ -422,6 +436,52 @@ pub fn update_output(width: u32, height: u32, refresh_hz: u32) {
                 safe_area: st.output.safe_area,
             });
         }
+    }
+}
+
+pub fn set_safe_area(left: u32, top: u32, right: u32, bottom: u32) {
+    *DL_PENDING_SAFE_AREA.lock().unwrap_or_else(|e| e.into_inner()) = (left, top, right, bottom);
+    if let Ok(mut guard) = DL_HOST.lock() {
+        if let Some(ref mut st) = *guard {
+            let safe = phys_insets_to_logical((left, top, right, bottom), st.output.scale_120);
+            if st.output.safe_area != safe {
+                st.output.safe_area = safe;
+                let _ = st.handle.send(HostCommand::UpdateOutput {
+                    size: st.output.logical_size,
+                    scale_120: st.output.scale_120,
+                    refresh_mhz: st.output.refresh_mhz,
+                    rotation: st.output.rotation,
+                    safe_area: st.output.safe_area,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responsive_720_baseline_ladder_matches_all_ratios() {
+        let cases = [
+            (3168, 1440, Size::new(1584, 720), 240),
+            (2376, 1080, Size::new(1584, 720), 180),
+            (1584, 720, Size::new(1584, 720), 120),
+            (1440, 3168, Size::new(720, 1584), 240),
+            (1080, 2376, Size::new(720, 1584), 180),
+            (720, 1584, Size::new(720, 1584), 120),
+            (1920, 1080, Size::new(1280, 720), 180),
+            (2560, 1440, Size::new(1280, 720), 240),
+            (2048, 1536, Size::new(960, 720), 256),
+            (1800, 1800, Size::new(720, 720), 300),
+            (3440, 1440, Size::new(1720, 720), 240),
+        ];
+        for (pw, ph, exp_size, exp_scale) in cases {
+            let (sz, sc) = compute_output_geometry(pw, ph);
+            assert_eq!((sz, sc), (exp_size, exp_scale), "{pw}x{ph}");
+        }
+        assert_eq!(phys_insets_to_logical((150, 0, 100, 0), 240), Insets::new(0, 50, 0, 75));
     }
 }
 

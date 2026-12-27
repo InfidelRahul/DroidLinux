@@ -1377,11 +1377,13 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 maxOf(sb[3], sa[3]),
             )
             if (!prefs.contains("chip_x_frac") && !prefs.contains("chip_y_frac")) {
-                val m = (12 * resources.displayMetrics.density).toInt()
+                val density = resources.displayMetrics.density
+                val isLandscape = resources.displayMetrics.widthPixels > resources.displayMetrics.heightPixels
+                val bottomDp = if (isLandscape) 14f else 96f
                 val lp = floatingChip.layoutParams as? FrameLayout.LayoutParams
                 if (lp != null) {
-                    lp.bottomMargin = m + activeBounds[3]
-                    lp.rightMargin = m + activeBounds[2]
+                    lp.bottomMargin = (bottomDp * density).toInt() + activeBounds[3]
+                    lp.rightMargin = (12f * density).toInt() + activeBounds[2]
                     floatingChip.layoutParams = lp
                 }
             }
@@ -1413,11 +1415,16 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
         val density = resources.displayMetrics.density
         val basePad = (32 * density).toInt()
-        // Flutter-style SafeArea around the desktop surface so GNOME's top bar and dock
-        // never clip under camera punch-holes or rounded screen corners.
+        // Full-bleed Wayland wallpaper for the dl compositor; forward cutout/corner safe areas
+        // to Rust so only interactive chrome avoids punch-holes without black pillarbox bars.
         surfaceContainer.setOnApplyWindowInsetsListener { v, insets ->
             val (left, top, right, bottom) = safeAreaInsets(insets)
-            v.setPadding(left, top, right, bottom)
+            if (useDlCompositor) {
+                v.setPadding(0, 0, 0, 0)
+                runCatching { NativeBridge.nativeSetSafeArea(left, top, right, bottom) }
+            } else {
+                v.setPadding(left, top, right, bottom)
+            }
             updateImeAccessoryInsets(insets, left, right)
             insets
         }
