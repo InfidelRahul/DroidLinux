@@ -44,6 +44,8 @@ struct DlHostState {
     handle: CompositorHandle,
     active_window: Option<RawWindowOwner>,
     output: OutputInfo,
+    phys_size: (u32, u32),
+    resolution_preset: u8,
     guest_clipboard: Arc<Mutex<Option<String>>>,
     frames: Arc<AtomicU64>,
     clients: Arc<AtomicU64>,
@@ -104,19 +106,36 @@ fn format_local_clock_and_date() -> (String, String) {
     }
 }
 
-fn compute_output_geometry(phys_w: u32, phys_h: u32) -> (Size, u32) {
+fn preset_short_edge(preset: u8) -> u32 {
+    match preset {
+        1 => 540,
+        2 => 900,
+        3 => 1080,
+        4 => 0, // Native 1:1 physical pixels
+        _ => 720,
+    }
+}
+
+fn compute_output_geometry_for_preset(phys_w: u32, phys_h: u32, preset: u8) -> (Size, u32) {
     let w = phys_w.max(320);
     let h = phys_h.max(240);
-    // Universal short-edge 720-unit baseline:
-    // 3168x1440 -> 240 (2.0x) -> 1584x720, 2376x1080 -> 180 (1.5x) -> 1584x720,
-    // 1584x720 -> 120 (1.0x) -> 1584x720, and exact portrait twins 720x1584.
-    let short_px = w.min(h).max(320) as f32;
-    let scale_f = (short_px / 720.0).clamp(0.75, 4.0);
+    let target = preset_short_edge(preset);
+    let scale_f = if target == 0 {
+        1.0
+    } else {
+        let short_px = w.min(h).max(320) as f32;
+        (short_px / target as f32).clamp(0.75, 4.0)
+    };
     let scale_120 = (scale_f * 120.0).round().max(90.0) as u32;
     let exact_scale = scale_120 as f32 / 120.0;
     let lw = ((w as f32) / exact_scale).round().max(320.0) as u32;
     let lh = ((h as f32) / exact_scale).round().max(240.0) as u32;
     (Size::new(lw, lh), scale_120)
+}
+
+#[cfg(test)]
+fn compute_output_geometry(phys_w: u32, phys_h: u32) -> (Size, u32) {
+    compute_output_geometry_for_preset(phys_w, phys_h, 0)
 }
 
 fn phys_insets_to_logical(phys: (u32, u32, u32, u32), scale_120: u32) -> Insets {
@@ -144,7 +163,7 @@ fn phys_notch_to_logical(phys: Option<(u32, u32, u32, u32)>, scale_120: u32) -> 
 }
 
 pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
-    let (logical_size, scale_120) = compute_output_geometry(width, height);
+    let (logical_size, scale_120) = compute_output_geometry_for_preset(width, height, 0);
     let phys_safe = *DL_PENDING_SAFE_AREA.lock().unwrap_or_else(|e| e.into_inner());
     let output = OutputInfo {
         id: 1,
@@ -344,16 +363,19 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
                         let _ = sync_handle.send(HostCommand::SetWallpaperVariant(app.wallpaper_id));
                         let _ = sync_handle.send(HostCommand::SetReducedMotion(app.reduced_motion));
                         let _ = sync_handle.send(HostCommand::SetHighContrast(app.high_contrast));
+                        let preset = app.resolution_preset.min(4);
+                        set_resolution_preset(preset);
                         append_diag(
                             Some(&sync_log),
                             &format!(
-                                "dl.appearance ui_style={} theme={} accent={} blur={} opacity={} wp={}",
+                                "dl.appearance ui_style={} theme={} accent={} blur={} opacity={} wp={} res_preset={}",
                                 if app.ui_style_mobile { "mobile" } else { "desktop" },
                                 if app.theme_dark { "dark" } else { "light" },
                                 AccentColor::from_id(app.accent).as_str(),
                                 app.blur_enabled,
                                 app.glass_opacity_pct,
-                                app.wallpaper_id
+                                app.wallpaper_id,
+                                preset
                             ),
                         );
                         last_appearance = Some(app);
@@ -383,6 +405,8 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
         handle,
         active_window: pending,
         output,
+        phys_size: (width.max(320), height.max(240)),
+        resolution_preset: 0,
         guest_clipboard,
         frames,
         clients,
@@ -444,12 +468,15 @@ pub fn detach_surface() {
 pub fn update_output(width: u32, height: u32, refresh_hz: u32) {
     if let Ok(mut guard) = DL_HOST.lock() {
         if let Some(ref mut st) = *guard {
-            let (logical_size, scale_120) = compute_output_geometry(width, height);
+            st.phys_size = (width.max(320), height.max(240));
+            let (logical_size, scale_120) =
+                compute_output_geometry_for_preset(st.phys_size.0, st.phys_size.1, st.resolution_preset);
             let phys_safe = *DL_PENDING_SAFE_AREA.lock().unwrap_or_else(|e| e.into_inner());
             st.output.logical_size = logical_size;
             st.output.scale_120 = scale_120;
             st.output.refresh_mhz = refresh_hz.max(30) * 1000;
             st.output.safe_area = phys_insets_to_logical(phys_safe, scale_120);
+            let _ = st.handle.send(HostCommand::SetTargetShortEdge(preset_short_edge(st.resolution_preset)));
             let _ = st.handle.send(HostCommand::UpdateOutput {
                 size: st.output.logical_size,
                 scale_120: st.output.scale_120,
@@ -462,8 +489,43 @@ pub fn update_output(width: u32, height: u32, refresh_hz: u32) {
             append_diag(
                 Some(&st.log_path),
                 &format!(
-                    "dl.output phys={}x{} logical={}x{} scale_120={scale_120}",
-                    width, height, logical_size.width, logical_size.height
+                    "dl.output phys={}x{} logical={}x{} scale_120={scale_120} preset={}",
+                    st.phys_size.0, st.phys_size.1, logical_size.width, logical_size.height, st.resolution_preset
+                ),
+            );
+        }
+    }
+}
+
+pub fn set_resolution_preset(preset: u8) {
+    let preset = preset.min(4);
+    if let Ok(mut guard) = DL_HOST.lock() {
+        if let Some(ref mut st) = *guard {
+            if st.resolution_preset == preset {
+                return;
+            }
+            st.resolution_preset = preset;
+            let (logical_size, scale_120) =
+                compute_output_geometry_for_preset(st.phys_size.0, st.phys_size.1, preset);
+            let phys_safe = *DL_PENDING_SAFE_AREA.lock().unwrap_or_else(|e| e.into_inner());
+            st.output.logical_size = logical_size;
+            st.output.scale_120 = scale_120;
+            st.output.safe_area = phys_insets_to_logical(phys_safe, scale_120);
+            let _ = st.handle.send(HostCommand::SetTargetShortEdge(preset_short_edge(preset)));
+            let _ = st.handle.send(HostCommand::UpdateOutput {
+                size: st.output.logical_size,
+                scale_120: st.output.scale_120,
+                refresh_mhz: st.output.refresh_mhz,
+                rotation: st.output.rotation,
+                safe_area: st.output.safe_area,
+            });
+            let notch = phys_notch_to_logical(*DL_PENDING_NOTCH.lock().unwrap_or_else(|e| e.into_inner()), scale_120);
+            let _ = st.handle.send(HostCommand::SetNotchRect(notch));
+            append_diag(
+                Some(&st.log_path),
+                &format!(
+                    "dl.output preset={preset} phys={}x{} logical={}x{} scale_120={scale_120}",
+                    st.phys_size.0, st.phys_size.1, logical_size.width, logical_size.height
                 ),
             );
         }
@@ -543,7 +605,7 @@ pub fn vsync(frame_time_ms: u32) {
 pub fn pointer_motion(x: f64, y: f64) {
     if let Ok(guard) = DL_HOST.lock() {
         if let Some(ref st) = *guard {
-            let inv = 120.0 / st.output.scale_120.max(120) as f64;
+            let inv = 120.0 / st.output.scale_120.max(90) as f64;
             let _ = st.handle.send(HostCommand::PointerMotion {
                 x: x * inv,
                 y: y * inv,
@@ -600,7 +662,7 @@ pub fn touch(id: i32, action: i32, x: f64, y: f64) {
     if let Ok(guard) = DL_HOST.lock() {
         if let Some(ref st) = *guard {
             let time_ms = elapsed_ms(st.start);
-            let inv = 120.0 / st.output.scale_120.max(120) as f64;
+            let inv = 120.0 / st.output.scale_120.max(90) as f64;
             let lx = x * inv;
             let ly = y * inv;
             if action == 0 && TOUCH_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 5 {
