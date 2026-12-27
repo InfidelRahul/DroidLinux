@@ -294,6 +294,13 @@ class DesktopService : Service() {
                     "--run-dir", "/run/android-bridge",
                     "--no-shell",
                 )
+            } else if (rootfs.guestPathExists("/usr/bin/dl-session")) {
+                appendLog("[service] Using rootfs dl-session daemon (/usr/bin/dl-session)")
+                listOf(
+                    "/usr/bin/dl-session",
+                    "--run-dir", "/run/android-bridge",
+                    "--no-shell",
+                )
             } else {
                 appendLog("[service] dl-session asset not bundled; using fallback dl-session.sh")
                 sessionScript.writeText(
