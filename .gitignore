@@ -17,6 +17,7 @@ android/app/src/main/assets/gpu/*.so
 android/app/src/main/assets/dl/dl-session
 android/app/src/main/assets/dl/bin/
 android/app/src/main/assets/dl/fonts/
+android/app/src/main/assets/dl/icons/
 
 # Rootfs images, runtime sockets, and persisted state
 *.tar
