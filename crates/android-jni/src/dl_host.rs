@@ -104,7 +104,13 @@ fn format_local_clock_and_date() -> (String, String) {
 fn compute_output_geometry(phys_w: u32, phys_h: u32) -> (Size, u32) {
     let w = phys_w.max(320);
     let h = phys_h.max(240);
-    let scale_120 = if w.min(h) >= 600 { 240 } else { 120 };
+    let scale_120 = if w.min(h) >= 1000 {
+        360
+    } else if w.min(h) >= 600 {
+        240
+    } else {
+        120
+    };
     let scale = scale_120 as f32 / 120.0;
     let lw = ((w as f32) / scale).round().max(320.0) as u32;
     let lh = ((h as f32) / scale).round().max(240.0) as u32;
