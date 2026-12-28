@@ -7,7 +7,7 @@ on:
   pull_request:
 
 env:
-  DLDESKTOP_REF: 3d89cd8d0f8cb4614dbf5aeebcc5be57031ce3e06b7f2db82d08f028b3cac3b9
+  DLDESKTOP_REF: 0817c2a5539816c73212774fd485b07bace56d6c7e8caef624ac00e28dfab834
 
 jobs:
   host-checks:
