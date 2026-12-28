@@ -31,13 +31,13 @@ Required invariant with `DisplayPreset::Standard720` (`Auto` scale):
 
 ## 4. Android Zero-Copy Buffer Sharing & Live Adreno 830 Probe
 
-`crates/dl-compositor/src/dmabuf_android.rs` dynamically probes `libEGL.so`, `libGLESv2.so`, and `libandroid.so` on the active EGL context and reports real capabilities (`HostEvent::GpuCapsReported` → `wayland.log`):
+`crates/dl-platform-android/src/dmabuf_android.rs` dynamically probes `libEGL.so`, `libGLESv2.so`, and `libandroid.so` on the active EGL context and reports real capabilities (`HostEvent::GpuCapsReported` → `wayland.log`):
 
 - **Live probe on Termux Adreno 830:**
   - `ahb_interop = true` (`EGL_ANDROID_image_native_buffer`, `EGL_ANDROID_get_native_client_buffer`, `AHardwareBuffer_recvHandleFromUnixSocket`, `AHardwareBuffer_release`, `AHardwareBuffer_describe`, `glEGLImageTargetTexture2DOES`)
   - `explicit_sync = true` (`EGL_KHR_fence_sync`, `EGL_ANDROID_native_fence_sync`, `eglCreateSyncKHR`, `eglWaitSyncKHR`, `eglDupNativeFenceFDANDROID`)
   - `dmabuf_import = false`, `modifiers = false`, `formats = 0` (Android vendor `libEGL.so` does not expose `EGL_EXT_image_dma_buf_import` directly; Android zero-copy uses `AHardwareBuffer` instead).
-- **Implemented & live-verified on Adreno 830 (`dl-compositor` tests):**
+- **Implemented & live-verified on Adreno 830 (`dl-platform-android` tests):**
   - Smithay `DmabufState` / `DmabufHandler` (v4 feedback) advertised automatically on Linux/Android hosts that expose `EGL_EXT_image_dma_buf_import`.
   - `$run_dir/ahb-bridge.sock` (`0600`, `SO_PEERCRED` verified, persistent `calloop` client connections on the GL thread) speaking the 24-byte `DLAH` v1 framing protocol (`AhbFrameHeader` + `AHardwareBuffer_sendHandleToUnixSocket` + optional trailing acquire `sync_file` FD via `SCM_RIGHTS` → `[status, has_release_fence, 0, 0]` + optional native release fence FD via `SCM_RIGHTS`).
   - `AhbProducer` (`allocate`, `write_rgba_and_unlock`, `send_frame`, `Drop` release) and compositor-side `RawAhbTex` (`import_ahb_frame_from_socket`, priority-1 zero-copy rendering in `CachedLayer::WindowSlot`, cleanup on window close and `detach_surface()`).
