@@ -247,10 +247,15 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
             explicit_sync,
             format_count,
         } => {
+            let path_class = if external_gpu_interop || dmabuf_import {
+                "gpu-import-available(wl_shm-for-glibc-2d)"
+            } else {
+                "cpu-copy-shm-only"
+            };
             append_diag(
                 Some(&ev_log),
                 &format!(
-                    "dl.gpu dmabuf_import={dmabuf_import} modifiers={dmabuf_modifiers} ahb_interop={external_gpu_interop} explicit_sync={explicit_sync} formats={format_count}"
+                    "dl.gpu dmabuf_import={dmabuf_import} modifiers={dmabuf_modifiers} ahb_interop={external_gpu_interop} explicit_sync={explicit_sync} formats={format_count} path_class={path_class}"
                 ),
             );
         }
