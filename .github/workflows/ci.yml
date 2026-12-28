@@ -6,23 +6,28 @@ on:
     branches: [main, feat/droidlinux-de]
   pull_request:
 
+env:
+  DLDESKTOP_REF: 1226558951f179afb33ece1c9590d9417cbd73963b459a6da6f0406f372aecef
+
 jobs:
-  rust-check-and-test:
+  host-checks:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout DroidLinux
         uses: actions/checkout@v4
         with:
           path: DL
-      - name: Checkout sibling DLDesktop
+          fetch-depth: 1
+      - name: Checkout pinned sibling DLDesktop
         uses: actions/checkout@v4
         with:
           repository: InfidelRahul/DLDesktop
-          ref: main
+          ref: ${{ env.DLDESKTOP_REF }}
           path: dl-desktop
+          fetch-depth: 1
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-unknown-linux-gnu,aarch64-linux-android
+          targets: aarch64-unknown-linux-gnu
       - name: Install cross-compile dependencies
         run: |
           sudo apt-get update
@@ -33,17 +38,43 @@ jobs:
       - name: Cross-check preload-fastpath full glibc
         working-directory: DL
         run: cargo build --release -p preload-fastpath --target aarch64-unknown-linux-gnu
-      - name: Verify DLDesktop compliance checks
+      - name: Verify DLDesktop compliance checks and SBOM
         working-directory: dl-desktop
         run: ./scripts/compliance-check.sh --sbom
-      - name: Verify Android target with NDK (when ANDROID_NDK_HOME is available)
+
+  android-ndk-check:
+    needs: host-checks
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout DroidLinux
+        uses: actions/checkout@v4
+        with:
+          path: DL
+          fetch-depth: 1
+      - name: Checkout pinned sibling DLDesktop
+        uses: actions/checkout@v4
+        with:
+          repository: InfidelRahul/DLDesktop
+          ref: ${{ env.DLDESKTOP_REF }}
+          path: dl-desktop
+          fetch-depth: 1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install host build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config bison
+      - name: Build libxkbcommon.a and check Android JNI + compositor integration
         working-directory: DL
         run: |
-          if [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
-            CC="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" \
-              ./scripts/build-libxkbcommon-android.sh
-            export DL_XKBCOMMON_LIB_DIR="$PWD/../dl-desktop/target/android-deps/lib"
-            cargo check -p dl-platform-android -p android-jni --features android-jni/dl-compositor --target aarch64-linux-android
-          else
-            echo "ANDROID_NDK_HOME not configured on runner; skipping NDK target link check"
+          NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          if [[ -z "$NDK" || ! -d "$NDK" ]]; then
+            echo "::error::Android NDK not found (ANDROID_NDK_HOME / ANDROID_NDK_LATEST_HOME unset); cannot claim Android validation passed."
+            exit 1
           fi
+          CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" \
+            ./scripts/build-libxkbcommon-android.sh
+          export DL_XKBCOMMON_LIB_DIR="$PWD/../dl-desktop/target/android-deps/lib"
+          cargo check -p dl-platform-android -p android-jni --features android-jni/dl-compositor --target aarch64-linux-android
+          cargo build --release -p shim-core --target aarch64-linux-android
