@@ -314,15 +314,71 @@ class DesktopService : Service() {
             // 2. Skip resident gpu-host daemon until Path B Vulkan proxy is implemented;
             //    --probe already runs above to detect Path A/B capabilities.
 
-            // 3. Launch Linux guest inside linuxshim — OS owns packages, login, session, and desktop.
+            // 3. Launch Linux guest inside linuxshim — packages are installed cleanly via dpkg on first start / upgrade.
             val shimBin = File(nativeDir, "liblinuxshim.so")
-            val devRuntime = rootfs.prepareDlDevRuntime(::appendLog)
-            val dlSessionBin = devRuntime.sessionBin
-            val guestPath = if (devRuntime.binDir != null) {
-                "/run/android-bridge/dl/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-            } else {
-                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            rootfs.repairLegacySetuidModes(::appendLog)
+            rootfs.ensureAdminSudoers(::appendLog)
+            // Remove any leftover legacy hot-swap directory from prior APKs.
+            File(rootfs.runDir, "dl").takeIf { it.exists() }?.deleteRecursively()
+
+            val debPack = rootfs.prepareBundledDebs(::appendLog)
+            if (shimBin.exists() && rootfs.isRootfsReady() && debPack != null && rootfs.needsDebInstall(debPack)) {
+                appendLog("[service] Installing ${debPack.debFiles.size} bundled .deb package(s) into guest rootfs...")
+                val installScript = File(rootfs.runDir, "dl-install-debs.sh")
+                installScript.writeText(
+                    """
+                    #!/bin/bash
+                    set -euo pipefail
+                    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+                    export DEBIAN_FRONTEND=noninteractive
+                    if command -v dpkg >/dev/null 2>&1; then
+                        dpkg -i --force-confnew /run/android-bridge/debs/*.deb || {
+                            command -v apt-get >/dev/null 2>&1 && apt-get install -f -y --no-install-recommends || true
+                            dpkg --configure -a || true
+                        }
+                    fi
+                    if id admin >/dev/null 2>&1; then
+                        mkdir -p /etc/sudoers.d
+                        printf 'admin ALL=(ALL:ALL) ALL\n' > /etc/sudoers.d/admin
+                        chmod 0440 /etc/sudoers.d/admin
+                    fi
+                    mkdir -p /etc/dl
+                    cp /run/android-bridge/debs/debs.sha256 /etc/dl/debs-stamp
+                    chmod 0644 /etc/dl/debs-stamp
+                    echo "[deb-install] Completed package installation"
+                    """.trimIndent() + "\n",
+                )
+                runCatching { Os.chmod(installScript.absolutePath, 0x1ed) } // 0755
+                val installCmd = listOf(
+                    shimBin.absolutePath,
+                    "--uid", "0",
+                    "--gid", "0",
+                    "--user", "root",
+                    "--home", "/root",
+                    "--shell", "/bin/bash",
+                    "--env", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                    "--env", "DEBIAN_FRONTEND=noninteractive",
+                    "--rootfs", rootfs.rootfsDir.absolutePath,
+                    "--run-dir", runDir,
+                    "--android-dir", rootfs.savedAndroidFolderPath(),
+                    "--fakeroot-file", rootfs.fakerootFile.absolutePath,
+                    "--clean-env",
+                    "--",
+                    "/bin/bash", "/run/android-bridge/dl-install-debs.sh",
+                )
+                val code = runCatching {
+                    val pb = ProcessBuilder(installCmd).redirectErrorStream(true)
+                    pb.environment()["DROIDLINUX_ROOTFS"] = rootfs.lowerDir.absolutePath
+                    pb.environment()["DROIDLINUX_RUN_DIR"] = rootfs.runDir.absolutePath
+                    val p = pb.start()
+                    p.inputStream.bufferedReader().forEachLine { appendLog("[deb-install] $it") }
+                    p.waitFor()
+                }.getOrDefault(-1)
+                appendLog("[service] Bundled .deb install finished (exit=$code)")
+                installScript.delete()
             }
+
+            val guestPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
             val sessionEnv = linkedMapOf(
                 "PATH" to guestPath,
                 "XDG_RUNTIME_DIR" to "/run/user/$launchUid",
@@ -337,32 +393,11 @@ class DesktopService : Service() {
                 "DBUS_SESSION_BUS_ADDRESS" to "unix:path=/run/user/$launchUid/bus",
                 "DL_DISPLAY_BRIDGE_DIR" to "/run/android-bridge",
             )
-            if (devRuntime.binDir != null) {
-                sessionEnv["DL_OVERRIDE_BIN_DIR"] = "/run/android-bridge/dl/bin"
-            }
-            if (devRuntime.fontDir != null) {
-                sessionEnv["DL_FONT_DIR"] = "/run/android-bridge/dl/fonts"
-            }
-            if (devRuntime.iconDir != null) {
-                sessionEnv["DL_ICON_DIR"] = "/run/android-bridge/dl/icons"
-            }
             val sessionScript = File(rootfs.runDir, "dl-session.sh")
             val effectiveGuestCmd = if (seamless && !appCmd.isNullOrBlank()) {
                 listOf(boot.shell, "-lc", appCmd)
-            } else if (dlSessionBin != null) {
-                val guestSessionPath = if (dlSessionBin.parentFile?.name == "bin") {
-                    "/run/android-bridge/dl/bin/dl-session"
-                } else {
-                    "/run/android-bridge/dl/dl-session"
-                }
-                appendLog("[service] Using Rust dl-session daemon ($guestSessionPath)")
-                listOf(
-                    guestSessionPath,
-                    "--run-dir", "/run/android-bridge",
-                    "--no-shell",
-                )
             } else if (rootfs.guestPathExists("/usr/bin/dl-session")) {
-                appendLog("[service] Using rootfs dl-session daemon (/usr/bin/dl-session)")
+                appendLog("[service] Using installed rootfs dl-session daemon (/usr/bin/dl-session)")
                 listOf(
                     "/usr/bin/dl-session",
                     "--run-dir", "/run/android-bridge",
@@ -447,7 +482,6 @@ class DesktopService : Service() {
             }
 
             if (shimBin.exists() && rootfs.isRootfsReady()) {
-                rootfs.repairLegacySetuidModes(::appendLog)
                 val cmd = buildList {
                     add(shimBin.absolutePath)
                     add("--uid"); add(launchUid.toString())

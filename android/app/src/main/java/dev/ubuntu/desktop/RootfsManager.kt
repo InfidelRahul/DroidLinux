@@ -615,212 +615,116 @@ class RootfsManager(private val context: Context) {
         return config
     }
 
-    data class DlDevRuntime(
-        val sessionBin: File?,
-        val binDir: File?,
-        val fontDir: File?,
-        val iconDir: File?,
-        val binCount: Int,
-        val fontCount: Int,
-        val iconCount: Int,
+    data class BundledDebPack(
+        val debDir: File,
+        val stampSha256: String,
+        val debFiles: List<File>,
     )
 
     /**
-     * Extracts optional hot-swap dev runtime assets from `assets/dl/bin/` and
-     * `assets/dl/fonts/` into `files/run/dl/{bin,fonts}/` without mutating the
-     * guest rootfs or `dpkg` database. Stale entries are removed so downgrading
-     * the APK rolls back cleanly.
+     * Extracts bundled Debian ARM64 `.deb` packages from `assets/dl/debs/` into
+     * `files/run/debs/` so they can be installed cleanly via `dpkg -i` inside the
+     * guest rootfs on first start or whenever the APK package stamp changes.
      */
-    fun prepareDlDevRuntime(log: (String) -> Unit): DlDevRuntime {
-        val dlDir = File(runDir, "dl").apply { mkdirs() }
-        runCatching { Os.chmod(dlDir.absolutePath, 0x1ed) } // 0755
-
-        val binDir = File(dlDir, "bin")
-        val fontDir = File(dlDir, "fonts")
-
-        val binAssets = runCatching {
-            context.assets.list("dl/bin")?.toList().orEmpty()
+    fun prepareBundledDebs(log: (String) -> Unit): BundledDebPack? {
+        val entries = runCatching {
+            context.assets.list("dl/debs")?.toList().orEmpty()
         }.getOrDefault(emptyList())
-        val fontAssets = runCatching {
-            context.assets.list("dl/fonts")?.toList().orEmpty()
-        }.getOrDefault(emptyList())
-
-        var binCount = 0
-        if (binAssets.isNotEmpty()) {
-            binDir.mkdirs()
-            runCatching { Os.chmod(binDir.absolutePath, 0x1ed) } // 0755
-            val keep = binAssets.toSet()
-            binDir.listFiles()?.forEach { f -> if (f.name !in keep) f.delete() }
-            for (name in binAssets) {
-                if (name.contains('/') || name.contains("..") || name.isBlank()) continue
-                val dest = File(binDir, name)
-                val tmp = File(binDir, "$name.tmp")
-                val ok = runCatching {
-                    val bytes = context.assets.open("dl/bin/$name").use { it.readBytes() }
-                    val isElf = bytes.size >= 4 &&
-                        bytes[0] == 0x7f.toByte() &&
-                        bytes[1] == 'E'.code.toByte() &&
-                        bytes[2] == 'L'.code.toByte() &&
-                        bytes[3] == 'F'.code.toByte()
-                    if (!isElf) {
-                        log("[service] WARN: skipping non-ELF assets/dl/bin/$name")
-                        return@runCatching false
-                    }
-                    if (!dest.isFile || !dest.readBytes().contentEquals(bytes)) {
-                        FileOutputStream(tmp).use { it.write(bytes) }
-                        Os.chmod(tmp.absolutePath, 0x1ed) // 0755
-                        if (!tmp.renameTo(dest)) {
-                            tmp.copyTo(dest, overwrite = true)
-                            tmp.delete()
-                        }
-                        Os.chmod(dest.absolutePath, 0x1ed) // 0755
-                    }
-                    true
-                }.onFailure { err ->
-                    tmp.delete()
-                    log("[service] WARN: failed to extract assets/dl/bin/$name: ${err.message}")
-                }.getOrDefault(false)
-                if (ok) binCount++
-            }
-        } else if (binDir.exists()) {
-            binDir.deleteRecursively()
+        val debNames = entries.filter { it.endsWith(".deb") && !it.contains('/') && !it.contains("..") }.sorted()
+        if (debNames.isEmpty()) {
+            File(runDir, "debs").takeIf { it.exists() }?.deleteRecursively()
+            return null
         }
 
-        var fontCount = 0
-        if (fontAssets.isNotEmpty()) {
-            fontDir.mkdirs()
-            runCatching { Os.chmod(fontDir.absolutePath, 0x1ed) } // 0755
-            val keep = fontAssets.toSet()
-            fontDir.listFiles()?.forEach { f -> if (f.name !in keep) f.delete() }
-            for (name in fontAssets) {
-                if (!name.endsWith(".dlfa") || name.contains('/') || name.contains("..")) continue
-                val dest = File(fontDir, name)
-                val tmp = File(fontDir, "$name.tmp")
-                val ok = runCatching {
-                    val bytes = context.assets.open("dl/fonts/$name").use { it.readBytes() }
-                    if (bytes.size < 12 || bytes.copyOfRange(0, 4).decodeToString() != "DLFA") {
-                        log("[service] WARN: skipping invalid assets/dl/fonts/$name")
-                        return@runCatching false
-                    }
-                    if (!dest.isFile || !dest.readBytes().contentEquals(bytes)) {
-                        FileOutputStream(tmp).use { it.write(bytes) }
-                        Os.chmod(tmp.absolutePath, 0x1a4) // 0644
-                        if (!tmp.renameTo(dest)) {
-                            tmp.copyTo(dest, overwrite = true)
-                            tmp.delete()
-                        }
-                        Os.chmod(dest.absolutePath, 0x1a4) // 0644
-                    }
-                    true
-                }.onFailure { err ->
-                    tmp.delete()
-                    log("[service] WARN: failed to extract assets/dl/fonts/$name: ${err.message}")
-                }.getOrDefault(false)
-                if (ok) fontCount++
-            }
-        } else if (fontDir.exists()) {
-            fontDir.deleteRecursively()
-        }
+        val debDir = File(runDir, "debs").apply { mkdirs() }
+        runCatching { Os.chmod(debDir.absolutePath, 0x1ed) } // 0755
+        val keep = (debNames + "debs.sha256").toSet()
+        debDir.listFiles()?.forEach { f -> if (f.name !in keep) f.delete() }
 
-        val iconDir = File(dlDir, "icons")
-        val iconAssets = runCatching {
-            context.assets.list("dl/icons")?.toList().orEmpty()
-        }.getOrDefault(emptyList())
-        var iconCount = 0
-        if (iconAssets.isNotEmpty()) {
-            iconDir.mkdirs()
-            runCatching { Os.chmod(iconDir.absolutePath, 0x1ed) } // 0755
-            val keep = iconAssets.toSet()
-            iconDir.listFiles()?.forEach { f -> if (f.name !in keep) f.delete() }
-            for (name in iconAssets) {
-                if (!name.endsWith(".dlia") || name.contains('/') || name.contains("..")) continue
-                val dest = File(iconDir, name)
-                val tmp = File(iconDir, "$name.tmp")
-                val ok = runCatching {
-                    val bytes = context.assets.open("dl/icons/$name").use { it.readBytes() }
-                    if (bytes.size < 8 || bytes.copyOfRange(0, 4).decodeToString() != "DLIA") {
-                        log("[service] WARN: skipping invalid assets/dl/icons/$name")
-                        return@runCatching false
+        val extracted = mutableListOf<File>()
+        for (name in debNames) {
+            val dest = File(debDir, name)
+            val tmp = File(debDir, "$name.tmp")
+            val ok = runCatching {
+                val bytes = context.assets.open("dl/debs/$name").use { it.readBytes() }
+                // Debian .deb files are `ar` archives starting with "!<arch>\n".
+                val isAr = bytes.size >= 8 && bytes.copyOfRange(0, 8).decodeToString() == "!<arch>\n"
+                if (!isAr) {
+                    log("[service] WARN: skipping invalid assets/dl/debs/$name")
+                    return@runCatching false
+                }
+                if (!dest.isFile || !dest.readBytes().contentEquals(bytes)) {
+                    FileOutputStream(tmp).use { it.write(bytes) }
+                    Os.chmod(tmp.absolutePath, 0x1a4) // 0644
+                    if (!tmp.renameTo(dest)) {
+                        tmp.copyTo(dest, overwrite = true)
+                        tmp.delete()
                     }
-                    if (!dest.isFile || !dest.readBytes().contentEquals(bytes)) {
-                        FileOutputStream(tmp).use { it.write(bytes) }
-                        Os.chmod(tmp.absolutePath, 0x1a4) // 0644
-                        if (!tmp.renameTo(dest)) {
-                            tmp.copyTo(dest, overwrite = true)
-                            tmp.delete()
-                        }
-                        Os.chmod(dest.absolutePath, 0x1a4) // 0644
-                    }
-                    true
-                }.onFailure { err ->
-                    tmp.delete()
-                    log("[service] WARN: failed to extract assets/dl/icons/$name: ${err.message}")
-                }.getOrDefault(false)
-                if (ok) iconCount++
-            }
-        } else if (iconDir.exists()) {
-            iconDir.deleteRecursively()
+                    Os.chmod(dest.absolutePath, 0x1a4) // 0644
+                }
+                true
+            }.onFailure { err ->
+                tmp.delete()
+                log("[service] WARN: failed to extract assets/dl/debs/$name: ${err.message}")
+            }.getOrDefault(false)
+            if (ok) extracted.add(dest)
         }
+        if (extracted.isEmpty()) return null
 
-        val sessionOverride = File(binDir, "dl-session").takeIf { it.isFile }
-            ?: prepareDlSessionRuntime(log)
-        if (binCount > 0 || fontCount > 0 || iconCount > 0) {
-            log("[service] Hot-swap dev overlay ready (bins=$binCount, fonts=$fontCount, icons=$iconCount)")
+        val stampBytes = runCatching {
+            context.assets.open("dl/debs/debs.sha256").use { it.readBytes() }
+        }.getOrNull()
+        val stamp = stampBytes?.decodeToString()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: extracted.joinToString("\n") { "${it.name}:${it.length()}" }
+        val stampFile = File(debDir, "debs.sha256")
+        runCatching {
+            stampFile.writeText(stamp + "\n")
+            Os.chmod(stampFile.absolutePath, 0x1a4) // 0644
         }
-        return DlDevRuntime(
-            sessionBin = sessionOverride,
-            binDir = binDir.takeIf { binCount > 0 },
-            fontDir = fontDir.takeIf { fontCount > 0 },
-            iconDir = iconDir.takeIf { iconCount > 0 },
-            binCount = binCount,
-            fontCount = fontCount,
-            iconCount = iconCount,
-        )
+        return BundledDebPack(debDir = debDir, stampSha256 = stamp, debFiles = extracted)
+    }
+
+    /** Returns true on first start, APK `.deb` upgrade, or if core binaries are missing. */
+    fun needsDebInstall(pack: BundledDebPack): Boolean {
+        val stampFile = File(rootfsDir, "etc/dl/debs-stamp")
+        val installedStamp = runCatching { stampFile.readText().trim() }.getOrNull()
+        if (installedStamp != pack.stampSha256) return true
+        val required = listOf("usr/bin/dl-session", "usr/bin/dl-files", "usr/bin/dl-settings", "usr/bin/dl-terminal", "usr/bin/dl-monitor", "usr/bin/dl-about")
+        return required.any { !File(rootfsDir, it).isFile }
     }
 
     /**
-     * Extracts the optional Linux-ABI `dl/dl-session` APK asset into `files/run/dl/dl-session`
-     * without modifying the guest rootfs. Returns `null` when the asset is absent or invalid.
+     * Ensures the default `admin` user has an explicit `/etc/sudoers.d/admin` rule
+     * (in addition to `%sudo` group membership) so `sudo` works even when Android's
+     * unprivileged kernel blocks supplementary `setgroups()` calls.
      */
-    fun prepareDlSessionRuntime(log: (String) -> Unit): File? {
-        val assetPath = "dl/dl-session"
-        val hasAsset = runCatching {
-            context.assets.list("dl")?.contains("dl-session") == true
-        }.getOrDefault(false)
-        if (!hasAsset) return null
-
-        val dlDir = File(runDir, "dl").apply { mkdirs() }
-        runCatching { Os.chmod(dlDir.absolutePath, 0x1ed) } // 0755
-        val dest = File(dlDir, "dl-session")
-        val tmp = File(dlDir, "dl-session.tmp")
-
-        return runCatching {
-            context.assets.open(assetPath).use { input ->
-                FileOutputStream(tmp).use { output -> input.copyTo(output) }
+    fun ensureAdminSudoers(log: (String) -> Unit) {
+        val passwd = File(rootfsDir, "etc/passwd")
+        val hasAdmin = runCatching { passwd.readLines().any { it.startsWith("admin:") } }.getOrDefault(false)
+        if (!hasAdmin) return
+        val sudoersDir = File(rootfsDir, "etc/sudoers.d")
+        if (!sudoersDir.isDirectory) sudoersDir.mkdirs()
+        runCatching { Os.chmod(sudoersDir.absolutePath, 0x1ed) } // 0755
+        val adminRule = File(sudoersDir, "admin")
+        val expected = "admin ALL=(ALL:ALL) ALL\n"
+        val current = runCatching { adminRule.readText() }.getOrNull()
+        if (current != expected) {
+            runCatching {
+                adminRule.writeText(expected)
+                Os.chmod(adminRule.absolutePath, 0x120) // 0440
+                log("[service] Configured /etc/sudoers.d/admin for sudo access")
+            }.onFailure { err ->
+                log("[service] WARN: could not write /etc/sudoers.d/admin: ${err.message}")
             }
-            val header = ByteArray(4)
-            val read = FileInputStream(tmp).use { it.read(header) }
-            val isElf = read == 4 &&
-                header[0] == 0x7f.toByte() &&
-                header[1] == 'E'.code.toByte() &&
-                header[2] == 'L'.code.toByte() &&
-                header[3] == 'F'.code.toByte()
-            if (!isElf) {
-                tmp.delete()
-                log("[service] WARN: bundled assets/$assetPath is not a valid ELF binary")
-                return null
-            }
-            Os.chmod(tmp.absolutePath, 0x1ed) // 0755
-            if (!tmp.renameTo(dest)) {
-                tmp.copyTo(dest, overwrite = true)
-                tmp.delete()
-            }
-            Os.chmod(dest.absolutePath, 0x1ed) // 0755
-            dest
-        }.onFailure { err ->
-            tmp.delete()
-            log("[service] WARN: failed to extract assets/$assetPath: ${err.message}")
-        }.getOrNull()
+        }
+        val mainSudoers = File(rootfsDir, "etc/sudoers")
+        if (mainSudoers.isFile) {
+            runCatching { Os.chmod(mainSudoers.absolutePath, 0x120) } // 0440
+        }
+        val tz = File(rootfsDir, "etc/timezone")
+        if (tz.isFile) {
+            runCatching { Os.chmod(tz.absolutePath, 0x1a4) } // 0644
+        }
     }
 
     private fun parseMultiKeyValue(file: File?, targetKey: String): List<String> {
