@@ -12,7 +12,7 @@ Per `../dl-desktop/docs/ADR/0001-platform-ownership-separation.md`, **DroidLinux
 
 ## Runtime Ownership
 
-- `android/` (`DesktopActivity`, `DesktopService`, `RootfsManager`) manages Android lifecycle, `ANativeWindow`, `AChoreographer` VSync, touch/keyboard input, display modes (`display-modes.txt` / `display-mode.req`), `$DL_DISPLAY_BRIDGE_DIR`, and hot-swap extraction of `assets/dl/bin/*` into the Debian rootfs.
+- `android/` (`DesktopActivity`, `DesktopService`, `RootfsManager`) manages Android lifecycle, `ANativeWindow`, `AChoreographer` VSync, touch/keyboard input, display modes (`display-modes.txt` / `display-mode.req`), `$DL_DISPLAY_BRIDGE_DIR`, explicit `/etc/sudoers.d/admin` setup, and first-start / APK-upgrade `dpkg -i` installation of bundled `.deb` packages from `assets/dl/debs/`.
 - `crates/dl-platform-android/` implements `dl_compositor::PresenterBackend` (`AndroidEglPresenter`), `ahb-bridge.sock` (`DLAH` v1 + `SCM_RIGHTS` + native fence sync), and `RawAhbTex`.
 - `crates/android-jni/src/dl_host.rs` builds `libdesktop_host.so` (`--features android-jni/dl-compositor`), attaching `android_presenter_factory()` and `make_ahb_aux_hook()` into `DlCompositorServer`.
 
@@ -29,8 +29,8 @@ Live Adreno 830 probe:
 # 1. Build libxkbcommon for Android NDK API 28 (when NDK is installed)
 ./scripts/build-libxkbcommon-android.sh
 
-# 2. Build/stage glibc guest binaries from ../dl-desktop into android/app/src/main/assets/dl/
-./scripts/stage-android-dev-assets.sh
+# 2. Pack verified Debian ARM64 glibc `.deb` packages into android/app/src/main/assets/dl/debs/
+./scripts/pack-android-debs.sh
 
 # 3. Stage libdesktop_host.so and JNI libs
 ./tests/stage_jni_libs.sh
