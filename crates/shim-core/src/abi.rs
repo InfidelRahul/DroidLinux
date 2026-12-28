@@ -292,7 +292,9 @@ pub const UCONTEXT_OFF_REGS: usize = 184;
 pub const UCONTEXT_OFF_SP: usize = 432;
 pub const UCONTEXT_OFF_PC: usize = 440;
 
-pub const PATH_MAX_LEN: usize = 1024;
+// Full Linux PATH_MAX; vfs::resolve is iterative and SIGALTSTACK_SIZE is 512 KiB
+// (worst-case dispatch_syscall -> do_openat -> resolve uses ~100 KiB stack).
+pub const PATH_MAX_LEN: usize = 4096;
 pub const MAX_SYMLINKS: usize = 40;
 pub const SIGALTSTACK_SIZE: usize = 512 * 1024;
 
