@@ -335,6 +335,7 @@ class DesktopService : Service() {
                 "MOZ_ENABLE_WAYLAND" to "1",
                 "DBUS_SYSTEM_BUS_ADDRESS" to "unix:path=/run/android-bridge/system_bus_socket",
                 "DBUS_SESSION_BUS_ADDRESS" to "unix:path=/run/user/$launchUid/bus",
+                "DL_DISPLAY_BRIDGE_DIR" to "/run/android-bridge",
             )
             if (devRuntime.binDir != null) {
                 sessionEnv["DL_OVERRIDE_BIN_DIR"] = "/run/android-bridge/dl/bin"

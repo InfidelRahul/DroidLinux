@@ -243,14 +243,14 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
         HostEvent::GpuCapsReported {
             dmabuf_import,
             dmabuf_modifiers,
-            ahb_interop,
+            external_gpu_interop,
             explicit_sync,
             format_count,
         } => {
             append_diag(
                 Some(&ev_log),
                 &format!(
-                    "dl.gpu dmabuf_import={dmabuf_import} modifiers={dmabuf_modifiers} ahb_interop={ahb_interop} explicit_sync={explicit_sync} formats={format_count}"
+                    "dl.gpu dmabuf_import={dmabuf_import} modifiers={dmabuf_modifiers} ahb_interop={external_gpu_interop} explicit_sync={explicit_sync} formats={format_count}"
                 ),
             );
         }
@@ -264,7 +264,9 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
     });
 
     let server = match DlCompositorServer::new(run_dir, "wayland-0", output, caps, Some(on_event)) {
-        Ok(s) => s,
+        Ok(s) => s
+            .with_presenter_factory(dl_platform_android::android_presenter_factory())
+            .with_aux_hook(dl_platform_android::make_ahb_aux_hook()),
         Err(err) => {
             append_diag(Some(&log_path), &format!("dl.ERROR init failed: {err}"));
             return false;
