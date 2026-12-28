@@ -143,6 +143,70 @@ fn phys_notch_to_logical(phys: Option<(u32, u32, u32, u32)>, scale_120: u32) -> 
     Some(dl_core::Rect::new(x, y, (right - x).max(1) as u32, (bottom - y).max(1) as u32))
 }
 
+fn probe_android_host_capabilities(run_dir: &str) -> PlatformCapabilities {
+    let has_audio_bridge = std::path::Path::new(&format!("{run_dir}/aaudio.sock")).exists();
+    let has_network = std::fs::read_to_string("/proc/net/dev")
+        .map(|s| {
+            s.lines().skip(2).any(|l| {
+                l.split_once(':')
+                    .map(|(iface, _)| {
+                        let i = iface.trim();
+                        !i.is_empty() && i != "lo"
+                    })
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    let has_battery = std::fs::read_dir("/sys/class/power_supply")
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                std::fs::read_to_string(e.path().join("type"))
+                    .map(|t| t.trim().eq_ignore_ascii_case("Battery"))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    let has_multiple_displays = std::fs::read_to_string(format!("{run_dir}/display-count.txt"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|n| n >= 2)
+        .unwrap_or(false);
+
+    // Graphics flags start false and are promoted solely by `AndroidEglPresenter`
+    // after live EGL context initialization and extension negotiation succeed.
+    PlatformCapabilities {
+        graphics: GraphicsCapabilities {
+            hardware_acceleration: false,
+            dmabuf_import: false,
+            explicit_sync: false,
+            blur_supported: false,
+        },
+        display: DisplayCapabilities {
+            rotation: true,
+            multiple_outputs: has_multiple_displays,
+            refresh_rate_control: true,
+            safe_area_insets: true,
+        },
+        input: InputCapabilities {
+            touch: true,
+            pointer: true,
+            keyboard: true,
+            stylus: false,
+        },
+        system: SystemCapabilities {
+            audio: has_audio_bridge,
+            networking: has_network,
+            battery: has_battery,
+            notifications: false,
+        },
+        integration: IntegrationCapabilities {
+            clipboard: true,
+            ime: true,
+            file_portal: false,
+        },
+    }
+}
+
 pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
     let phys_safe = *DL_PENDING_SAFE_AREA.lock().unwrap_or_else(|e| e.into_inner());
     let (sl, st, sr, sb) = phys_safe;
@@ -156,37 +220,7 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
         Insets::new(st, sr, sb, sl),
     );
     let scale_120 = output.scale_120;
-    let caps = PlatformCapabilities {
-        graphics: GraphicsCapabilities {
-            hardware_acceleration: true,
-            dmabuf_import: false,
-            explicit_sync: false,
-            blur_supported: true,
-        },
-        display: DisplayCapabilities {
-            rotation: true,
-            multiple_outputs: true,
-            refresh_rate_control: true,
-            safe_area_insets: true,
-        },
-        input: InputCapabilities {
-            touch: true,
-            pointer: true,
-            keyboard: true,
-            stylus: false,
-        },
-        system: SystemCapabilities {
-            audio: true,
-            networking: true,
-            battery: true,
-            notifications: true,
-        },
-        integration: IntegrationCapabilities {
-            clipboard: true,
-            ime: true,
-            file_portal: true,
-        },
-    };
+    let caps = probe_android_host_capabilities(run_dir);
 
     let frames = Arc::new(AtomicU64::new(0));
     let clients = Arc::new(AtomicU64::new(0));
@@ -752,4 +786,24 @@ pub fn frame_count() -> i64 {
 
 pub fn client_count() -> i64 {
     DL_HOST.lock().ok().and_then(|g| g.as_ref().map(|st| st.clients.load(Ordering::Relaxed) as i64)).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    #[test]
+    fn android_probe_does_not_hardcode_unverified_gpu_or_host_flags() {
+        let missing = "/tmp/dl_nonexistent_run_dir_for_cap_probe";
+        let caps = probe_android_host_capabilities(missing);
+        assert!(!caps.graphics.hardware_acceleration);
+        assert!(!caps.graphics.dmabuf_import);
+        assert!(!caps.graphics.explicit_sync);
+        assert!(!caps.graphics.blur_supported);
+        assert!(!caps.display.multiple_outputs);
+        assert!(!caps.system.audio);
+        assert!(!caps.system.notifications);
+        assert!(!caps.integration.file_portal);
+        assert!(!caps.input.stylus);
+    }
 }
