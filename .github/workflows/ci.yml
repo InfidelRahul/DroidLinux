@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 name: DroidLinux CI
 
 on:
@@ -9,15 +10,40 @@ jobs:
   rust-check-and-test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout DroidLinux
+        uses: actions/checkout@v4
+        with:
+          path: DL
+      - name: Checkout sibling DLDesktop
+        uses: actions/checkout@v4
+        with:
+          repository: InfidelRahul/DLDesktop
+          ref: main
+          path: dl-desktop
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-gnu,aarch64-linux-android
-      - name: Install aarch64 cross-gcc
+      - name: Install cross-compile dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
-      - name: Host tests (preload-fastpath, gpu-host, logind-shim, wayland-bridge, android-jni)
-        run: cargo test --workspace --exclude shim-core
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libxkbcommon-dev pkg-config
+      - name: Host tests (non-Android crates)
+        working-directory: DL
+        run: cargo test --workspace --exclude shim-core --exclude dl-platform-android --exclude android-jni
       - name: Cross-check preload-fastpath full glibc
+        working-directory: DL
         run: cargo build --release -p preload-fastpath --target aarch64-unknown-linux-gnu
+      - name: Verify DLDesktop compliance checks
+        working-directory: dl-desktop
+        run: ./scripts/compliance-check.sh --sbom
+      - name: Verify Android target with NDK (when ANDROID_NDK_HOME is available)
+        working-directory: DL
+        run: |
+          if [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
+            CC="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" \
+              ./scripts/build-libxkbcommon-android.sh
+            export DL_XKBCOMMON_LIB_DIR="$PWD/../dl-desktop/target/android-deps/lib"
+            cargo check -p dl-platform-android -p android-jni --features android-jni/dl-compositor --target aarch64-linux-android
+          else
+            echo "ANDROID_NDK_HOME not configured on runner; skipping NDK target link check"
+          fi
