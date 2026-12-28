@@ -1486,6 +1486,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
 
     private fun applyEdgeToEdgeInsets() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
             window.attributes = window.attributes.apply {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -1493,6 +1494,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
         val density = resources.displayMetrics.density
         val basePad = (32 * density).toInt()
+        val rootView = surfaceContainer.parent as? View ?: surfaceContainer
         // Full-bleed Wayland wallpaper for the dl compositor; forward cutout/corner safe areas
         // to Rust so only interactive chrome avoids punch-holes without black pillarbox bars.
         surfaceContainer.setOnApplyWindowInsetsListener { v, insets ->
@@ -1502,7 +1504,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 val notch = topCenterNotchRect(insets, v.width, v.height)
                 if (notch != null) {
                     runCatching { NativeBridge.nativeSetNotch(notch[0], notch[1], notch[2], notch[3]) }
-                    // Top Bar starts at y=0 and wraps around the punch-hole (macOS-style).
+                    // Top Bar starts at y=0 and wraps around the punch-hole.
                     runCatching { NativeBridge.nativeSetSafeArea(left, 0, right, bottom) }
                 } else {
                     runCatching { NativeBridge.nativeSetNotch(0, 0, 0, 0) }
@@ -1513,6 +1515,26 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             }
             updateImeAccessoryInsets(insets, left, right)
             insets
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            rootView.setWindowInsetsAnimationCallback(
+                object : android.view.WindowInsetsAnimation.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                    override fun onProgress(
+                        insets: WindowInsets,
+                        runningAnimations: MutableList<android.view.WindowInsetsAnimation>,
+                    ): WindowInsets {
+                        val (left, _, right, _) = safeAreaInsets(insets)
+                        updateImeAccessoryInsets(insets, left, right)
+                        return insets
+                    }
+
+                    override fun onEnd(animation: android.view.WindowInsetsAnimation) {
+                        val rootInsets = rootView.rootWindowInsets ?: return
+                        val (left, _, right, _) = safeAreaInsets(rootInsets)
+                        updateImeAccessoryInsets(rootInsets, left, right)
+                    }
+                },
+            )
         }
         startupOverlay.setOnApplyWindowInsetsListener { v, insets ->
             val (left, top, right, bottom) = systemBarInsets(insets)
@@ -1529,32 +1551,49 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     }
 
     private fun updateImeAccessoryInsets(insets: WindowInsets, safeLeft: Int, safeRight: Int) {
+        val density = resources.displayMetrics.density
+        val visibleRect = android.graphics.Rect()
+        window.decorView.getWindowVisibleDisplayFrame(visibleRect)
+        val rootHeight = (imeAccessoryBar.parent as? View)?.height?.takeIf { it > 0 }
+            ?: window.decorView.height
+        val frameIme = (rootHeight - visibleRect.bottom).coerceAtLeast(0)
+        val minImePx = (120 * density).toInt()
+
         val imeBottom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (insets.isVisible(WindowInsets.Type.ime())) {
-                insets.getInsets(WindowInsets.Type.ime()).bottom
+            val imeVisible = insets.isVisible(WindowInsets.Type.ime())
+            val insetIme = insets.getInsets(WindowInsets.Type.ime()).bottom
+            val navIgnoring = insets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom
+            if (imeVisible || insetIme > minImePx || frameIme > minImePx) {
+                val base = maxOf(insetIme, if (frameIme > minImePx) frameIme else 0)
+                // Some OEM keyboards omit the navigation/gesture bar or suggestion strip from Type.ime().
+                if (base > 0) base + navIgnoring.coerceAtMost((12 * density).toInt()) else 0
             } else {
                 0
             }
         } else {
             @Suppress("DEPRECATION")
-            val raw = insets.systemWindowInsetBottom
-            if (raw > (120 * resources.displayMetrics.density).toInt()) raw else 0
+            val raw = maxOf(insets.systemWindowInsetBottom, frameIme)
+            if (raw > minImePx) raw else 0
         }
-        val showBar = sessionActive && imeBottom > 0
-        softKeyboardVisible = imeBottom > 0
+        // Extra clearance accounting for keyboard rounded top corners & floating toolbar strips.
+        val barLift = if (imeBottom > 0) imeBottom + (4 * density).toInt() else 0
+        val showBar = sessionActive && barLift > 0
+        softKeyboardVisible = barLift > 0
         if (showBar) {
             val lp = imeAccessoryBar.layoutParams as? FrameLayout.LayoutParams
             if (lp != null) {
                 val sb = systemBarInsets(insets)
                 val targetLeft = maxOf(safeLeft, sb[0])
                 val targetRight = maxOf(safeRight, sb[2])
-                if (lp.bottomMargin != imeBottom || lp.leftMargin != targetLeft || lp.rightMargin != targetRight) {
-                    lp.bottomMargin = imeBottom
+                if (lp.bottomMargin != barLift || lp.leftMargin != targetLeft || lp.rightMargin != targetRight) {
+                    lp.bottomMargin = barLift
                     lp.leftMargin = targetLeft
                     lp.rightMargin = targetRight
                     imeAccessoryBar.layoutParams = lp
+                    imeAccessoryBar.requestLayout()
                 }
             }
+            imeAccessoryBar.translationY = 0f
             if (imeAccessoryBar.visibility != View.VISIBLE) {
                 imeAccessoryBar.visibility = View.VISIBLE
             }
