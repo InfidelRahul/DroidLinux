@@ -84,6 +84,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private var backCallback: Any? = null
     private var lastBaseW = 0
     private var lastBaseH = 0
+    private var activePreferredModeId = 0
     private var pendingExportFile: File? = null
     private var syncedHostSessionSeq = 0L
     private var lastPushedClip = ""
@@ -105,6 +106,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             if (!sessionActive) return
             ensureClipboardSessionSynced()
             pullGuestClipboardToAndroid(showToast = false)
+            checkDisplayModeRequest()
             handler.postDelayed(this, 700L)
         }
     }
@@ -334,6 +336,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             // In dl-compositor mode, lock output dimensions directly to the live Surface size
             // so rotation never stretches against a stale/downscaled resolution preference.
             val (outW, outH) = if (useDlCompositor) lastBaseW to lastBaseH else resolveSelectedOutputSize(lastBaseW, lastBaseH)
+            writeHardwareDisplayModes(lastBaseW, lastBaseH)
             inputHandler.setOutputBounds(outW, outH)
             runCatching { NativeBridge.nativeUpdateOutput(outW, outH, targetGuestHz()) }
             applySurfaceFrameRate(boost = false)
@@ -673,12 +676,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 list.add(Triple(label, ew, eh))
             }
         }
-        addUnique("Native (100% — small UI)", baseW, baseH)
-        addUnique("Large (75% — recommended)", (baseW * 3) / 4, (baseH * 3) / 4)
-        addUnique("Larger (67%)", (baseW * 2) / 3, (baseH * 2) / 3)
-        addUnique("Extra Large (50%)", baseW / 2, baseH / 2)
-
-        // Include any smaller hardware modes exposed by the display matching orientation.
+        // Only expose real hardware-supported panel modes; desktop sizing is managed by Retina scaling.
         val portrait = baseH >= baseW
         val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
         disp?.supportedModes
@@ -687,26 +685,106 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 val mh = m.physicalHeight
                 if ((mh >= mw) == portrait) mw to mh else mh to mw
             }
-            ?.filter { (w, h) -> w < baseW && h < baseH && w >= 480 && h >= 480 }
+            ?.filter { (w, h) -> w >= 320 && h >= 240 }
             ?.distinct()
-            ?.sortedByDescending { it.first * it.second }
-            ?.forEach { (w, h) -> addUnique("Hardware (${w}×${h})", w, h) }
+            ?.sortedByDescending { it.first.toLong() * it.second.toLong() }
+            ?.forEachIndexed { idx, (w, h) ->
+                val tag = if (idx == 0) "Native" else "Hardware"
+                addUnique(tag, w, h)
+            }
+        if (list.isEmpty()) {
+            addUnique("Native", baseW, baseH)
+        }
         return list
+    }
+
+    private fun writeHardwareDisplayModes(baseW: Int, baseH: Int) {
+        runCatching {
+            val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
+            val portrait = baseH >= baseW
+            val lines = LinkedHashMap<Pair<Int, Int>, Pair<Int, Int>>()
+            disp?.supportedModes?.forEach { m ->
+                val mw = m.physicalWidth
+                val mh = m.physicalHeight
+                val key = if ((mh >= mw) == portrait) mw to mh else mh to mw
+                val hz = kotlin.math.round(m.refreshRate).toInt().coerceIn(30, 360)
+                val prev = lines[key]
+                if (prev == null || hz > prev.first) {
+                    lines[key] = hz to m.modeId
+                }
+            }
+            if (lines.isEmpty()) {
+                val hz = kotlin.math.round(disp?.refreshRate ?: 60f).toInt().coerceIn(30, 360)
+                lines[baseW to baseH] = hz to 0
+            }
+            val text = lines.entries
+                .sortedByDescending { it.key.first.toLong() * it.key.second.toLong() }
+                .joinToString("\n") { (sz, meta) -> "${sz.first}x${sz.second}@${meta.first} ${meta.second}" } + "\n"
+            val tmp = File(rootfs.runDir, "display-modes.txt.tmp")
+            val dst = File(rootfs.runDir, "display-modes.txt")
+            tmp.writeText(text)
+            tmp.renameTo(dst)
+        }
+    }
+
+    private fun applyHardwareModeBySize(reqW: Int, reqH: Int) {
+        val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
+        val portrait = reqH >= reqW
+        val best = disp?.supportedModes
+            ?.filter { m ->
+                val (mw, mh) = if ((m.physicalHeight >= m.physicalWidth) == portrait) {
+                    m.physicalWidth to m.physicalHeight
+                } else {
+                    m.physicalHeight to m.physicalWidth
+                }
+                evenClamp(mw, 320) == evenClamp(reqW, 320) && evenClamp(mh, 240) == evenClamp(reqH, 240)
+            }
+            ?.maxByOrNull { it.refreshRate }
+        if (best != null) {
+            activePreferredModeId = best.modeId
+            val lp = window.attributes
+            lp.preferredDisplayModeId = best.modeId
+            window.attributes = lp
+            displayPrefs.edit()
+                .putInt(KEY_OUT_W, evenClamp(reqW, 320))
+                .putInt(KEY_OUT_H, evenClamp(reqH, 240))
+                .apply()
+            val hz = if (refreshMode() == REFRESH_60) 60 else kotlin.math.round(best.refreshRate).toInt().coerceIn(30, 240)
+            if (sessionActive && !trackpadMode) {
+                inputHandler.setOutputBounds(evenClamp(reqW, 320), evenClamp(reqH, 240))
+                runCatching { NativeBridge.nativeUpdateOutput(evenClamp(reqW, 320), evenClamp(reqH, 240), hz) }
+            }
+        }
+    }
+
+    private fun checkDisplayModeRequest() {
+        val reqFile = File(rootfs.runDir, "display-mode.req")
+        if (!reqFile.exists()) return
+        val raw = runCatching { reqFile.readText().trim() }.getOrDefault("")
+        runCatching { reqFile.delete() }
+        val parts = raw.split("x")
+        if (parts.size != 2) return
+        val rw = parts[0].toIntOrNull() ?: return
+        val rh = parts[1].toIntOrNull() ?: return
+        if (rw >= 320 && rh >= 240) {
+            applyHardwareModeBySize(rw, rh)
+        }
     }
 
     private fun resolveSelectedOutputSize(baseW: Int, baseH: Int): Pair<Int, Int> {
         val savedW = displayPrefs.getInt(KEY_OUT_W, 0)
         val savedH = displayPrefs.getInt(KEY_OUT_H, 0)
-        val pct = displayPrefs.getInt(KEY_RES_PCT, 75)
-        if (savedW >= 320 && savedH >= 240 && savedW <= baseW && savedH <= baseH) {
-            return evenClamp(savedW, 320) to evenClamp(savedH, 240)
+        val presets = resolutionPresets(baseW, baseH)
+        if (savedW >= 320 && savedH >= 240) {
+            val matched = presets.firstOrNull { it.second == evenClamp(savedW, 320) && it.third == evenClamp(savedH, 240) }
+            if (matched != null) return matched.second to matched.third
         }
-        return evenClamp((baseW * pct) / 100, 320) to evenClamp((baseH * pct) / 100, 240)
+        return evenClamp(baseW, 320) to evenClamp(baseH, 240)
     }
 
     private fun resolutionLabelShort(): String {
-        val pct = displayPrefs.getInt(KEY_RES_PCT, 75)
-        return if (displayPrefs.getInt(KEY_OUT_W, 0) > 0 && pct == 0) "custom" else "${pct}%"
+        val (w, h) = currentOutputSize()
+        return "${w}×${h}"
     }
 
     private fun currentOutputSize(): Pair<Int, Int> {
@@ -756,10 +834,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 surf.setFrameRate(rate, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
             }
         }
-        // Ensure WindowManager does not lock an LTPO panel to 60Hz.
+        // Preserve an explicit user-selected hardware mode ID while letting LTPO scale refresh freely otherwise.
         val lp = window.attributes
-        if (lp.preferredDisplayModeId != 0 || lp.preferredRefreshRate != 0f) {
-            lp.preferredDisplayModeId = 0
+        if (lp.preferredDisplayModeId != activePreferredModeId || lp.preferredRefreshRate != 0f) {
+            lp.preferredDisplayModeId = activePreferredModeId
             lp.preferredRefreshRate = 0f
             window.attributes = lp
         }
@@ -779,27 +857,12 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         val checked = presets.indexOfFirst { it.second == curW && it.third == curH }.coerceAtLeast(0)
         val labels = presets.map { (name, w, h) -> "$name  (${w}×${h})" }.toTypedArray()
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Display Resolution")
+            .setTitle("Hardware Display Mode")
             .setSingleChoiceItems(labels, checked) { dialog, idx ->
-                val (label, w, h) = presets[idx]
-                val pct = when {
-                    label.startsWith("Native") -> 100
-                    label.startsWith("Large (75%") -> 75
-                    label.startsWith("Larger (67%") -> 67
-                    label.startsWith("Extra Large") -> 50
-                    else -> 0
-                }
-                displayPrefs.edit()
-                    .putInt(KEY_RES_PCT, pct)
-                    .putInt(KEY_OUT_W, if (pct == 0) w else 0)
-                    .putInt(KEY_OUT_H, if (pct == 0) h else 0)
-                    .apply()
-                if (sessionActive && !trackpadMode && !useDlCompositor) {
-                    inputHandler.setOutputBounds(w, h)
-                    runCatching { NativeBridge.nativeUpdateOutput(w, h, targetGuestHz()) }
-                }
+                val (_, w, h) = presets[idx]
+                applyHardwareModeBySize(w, h)
                 refreshStartupState()
-                Toast.makeText(this, "Resolution: ${w}×${h}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Hardware Mode: ${w}×${h}", Toast.LENGTH_SHORT).show()
                 dialog.dismiss()
             }
             .setNegativeButton("Cancel", null)
@@ -886,6 +949,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         }
         startVsync()
         if (useDlCompositor && lastBaseW >= 320 && lastBaseH >= 240) {
+            writeHardwareDisplayModes(lastBaseW, lastBaseH)
             inputHandler.setViewBounds(lastBaseW, lastBaseH)
             inputHandler.setOutputBounds(lastBaseW, lastBaseH)
             runCatching { NativeBridge.nativeUpdateOutput(lastBaseW, lastBaseH, targetGuestHz()) }

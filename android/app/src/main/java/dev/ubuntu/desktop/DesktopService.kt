@@ -182,13 +182,56 @@ class DesktopService : Service() {
         val peak = defaultDisplay?.supportedModes?.maxOfOrNull { it.refreshRate } ?: (defaultDisplay?.refreshRate ?: 60f)
         val hz = kotlin.math.round(peak).toInt().coerceIn(60, 240)
         val prefs = getSharedPreferences("droidlinux", MODE_PRIVATE)
-        val pct = prefs.getInt("resolution_pct", 75)
         val savedW = prefs.getInt("output_w", 0)
         val savedH = prefs.getInt("output_h", 0)
-        val outW = if (savedW >= 320 && savedW <= w) (savedW and 1.inv()) else (((w * pct) / 100).coerceAtLeast(320) and 1.inv())
-        val outH = if (savedH >= 240 && savedH <= h) (savedH and 1.inv()) else (((h * pct) / 100).coerceAtLeast(240) and 1.inv())
+        val portrait = h >= w
+        val hwModes = defaultDisplay?.supportedModes
+            ?.map { m ->
+                val mw = m.physicalWidth
+                val mh = m.physicalHeight
+                if ((mh >= mw) == portrait) mw to mh else mh to mw
+            }
+            ?.distinct()
+            .orEmpty()
+        val matched = if (savedW >= 320 && savedH >= 240) {
+            hwModes.firstOrNull { it.first == savedW && it.second == savedH }
+        } else {
+            null
+        }
+        val outW = (matched?.first ?: w) and 1.inv()
+        val outH = (matched?.second ?: h) and 1.inv()
         val outHz = if (prefs.getString("refresh_mode", "adaptive") == "60") 60 else hz
-        return Triple(outW, outH, outHz)
+        return Triple(outW.coerceAtLeast(320), outH.coerceAtLeast(240), outHz)
+    }
+
+    private fun writeHardwareDisplayModes(baseW: Int, baseH: Int) {
+        runCatching {
+            val dm = getSystemService(DisplayManager::class.java)
+            val disp = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            val portrait = baseH >= baseW
+            val lines = LinkedHashMap<Pair<Int, Int>, Pair<Int, Int>>()
+            disp?.supportedModes?.forEach { m ->
+                val mw = m.physicalWidth
+                val mh = m.physicalHeight
+                val key = if ((mh >= mw) == portrait) mw to mh else mh to mw
+                val hz = kotlin.math.round(m.refreshRate).toInt().coerceIn(30, 360)
+                val prev = lines[key]
+                if (prev == null || hz > prev.first) {
+                    lines[key] = hz to m.modeId
+                }
+            }
+            if (lines.isEmpty()) {
+                val hz = kotlin.math.round(disp?.refreshRate ?: 60f).toInt().coerceIn(30, 360)
+                lines[baseW to baseH] = hz to 0
+            }
+            val text = lines.entries
+                .sortedByDescending { it.key.first.toLong() * it.key.second.toLong() }
+                .joinToString("\n") { (sz, meta) -> "${sz.first}x${sz.second}@${meta.first} ${meta.second}" } + "\n"
+            val tmp = File(rootfs.runDir, "display-modes.txt.tmp")
+            val dst = File(rootfs.runDir, "display-modes.txt")
+            tmp.writeText(text)
+            tmp.renameTo(dst)
+        }
     }
 
     private fun startDesktop(
@@ -248,6 +291,8 @@ class DesktopService : Service() {
             val powerMarker = File(rootfs.runDir, "power_action").apply { delete() }
             File(rootfs.runDir, "dl-launcher.sock").delete()
             File(rootfs.runDir, "dl-session.sh").delete()
+            File(rootfs.runDir, "display-mode.req").delete()
+            writeHardwareDisplayModes(width, height)
             val waylandTrace = File(rootfs.runDir, "wayland.log").apply { delete() }
             val sandboxTrace = File(rootfs.runDir, "sandbox.log").apply { delete() }
 
