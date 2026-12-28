@@ -218,4 +218,47 @@ out4="$("$SHIM" --overlay-lower "$LOWER" --overlay-upper "$UPPER" --run-dir "$RU
 [[ -f "$UPPER/etc/.wh.delete-me.txt" ]]
 echo "    OK ($out4, lower preserved, upper whiteout created)"
 
+echo "==> Test 5: long path > 1500 bytes (verifies PATH_MAX_LEN=4096)"
+DEEP="$LOWER"
+GUEST_DEEP=""
+for i in $(seq 1 32); do
+    SEG="dir_segment_${i}_abcdefghijklmnopqrstuvwxyz0123456789"
+    DEEP="$DEEP/$SEG"
+    GUEST_DEEP="$GUEST_DEEP/$SEG"
+done
+mkdir -p "$DEEP"
+printf 'LONG_PATH_OK' > "$DEEP/leaf.txt"
+FULL_GUEST="$GUEST_DEEP/leaf.txt"
+[[ "${#FULL_GUEST}" -gt 1500 ]]
+cat > "$TMP/longpath.c" <<EOF
+#include <stdint.h>
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
+    return x0;
+}
+void _start(void) {
+    char buf[64];
+    long fd = sc6(56, -100, (long)"$FULL_GUEST", 0, 0, 0, 0);
+    if (fd < 0) sc6(94, 1, 0, 0, 0, 0, 0);
+    long n = sc6(63, fd, (long)buf, 12, 0, 0, 0);
+    sc6(57, fd, 0, 0, 0, 0, 0);
+    if (n != 12) sc6(94, 2, 0, 0, 0, 0, 0);
+    sc6(64, 1, (long)"PASS\n", 5, 0, 0, 0);
+    sc6(94, 0, 0, 0, 0, 0, 0);
+}
+EOF
+clang -target aarch64-linux-android28 -ffreestanding -O2 -nostdlib -static -fuse-ld=lld \
+    -Wl,-e,_start "$TMP/longpath.c" -o "$LOWER/bin/longpath"
+chmod 0755 "$LOWER/bin/longpath"
+out5="$("$SHIM" --rootfs "$LOWER" --run-dir "$RUN_DIR" -- /bin/longpath)"
+[[ "$out5" == "PASS" ]]
+echo "    OK ($out5, guest path len=${#FULL_GUEST})"
+
 echo "ALL MINI ROOTFS SHIM-CORE TESTS PASSED!"
