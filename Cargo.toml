@@ -12,6 +12,7 @@ members = [
     "crates/fakeroot-shm",
     "crates/logind-shim",
     "crates/wayland-bridge",
+    "crates/dl-platform-android",
     "crates/android-jni",
     "crates/gpu-host",
     "crates/preload-fastpath",

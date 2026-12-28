@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "dl-platform-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Android platform adapter implementing DLDesktop's PresenterBackend with AHardwareBuffer, EGLImage, and native fence sync"
+
+[dependencies]
+dl-core = { path = "../../../dl-desktop/crates/dl-core" }
+dl-graphics = { path = "../../../dl-desktop/crates/dl-graphics" }
+dl-shell = { path = "../../../dl-desktop/crates/dl-shell" }
+dl-ui = { path = "../../../dl-desktop/crates/dl-ui" }
+dl-compositor = { path = "../../../dl-desktop/crates/dl-compositor", default-features = false }
+smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop"] }
+
+[dev-dependencies]
+dl-ipc = { path = "../../../dl-desktop/crates/dl-ipc" }
