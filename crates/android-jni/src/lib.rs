@@ -965,3 +965,34 @@ pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetClientCount(
     #[cfg(not(feature = "dl-compositor"))]
     0
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetA11yNodes(
+    env: JNIEnv,
+    _cls: JObject,
+) -> JObject {
+    #[cfg(feature = "dl-compositor")]
+    {
+        let json = dl_host::a11y_nodes_json();
+        return string_to_jstring(env, &json);
+    }
+    #[cfg(not(feature = "dl-compositor"))]
+    string_to_jstring(env, "[]")
+}
+
+#[no_mangle]
+pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePerformA11yAction(
+    _env: JNIEnv,
+    _cls: JObject,
+    node_id: i64,
+    _action: i32,
+) -> u8 {
+    #[cfg(feature = "dl-compositor")]
+    {
+        if node_id >= 0 && dl_host::perform_a11y_action(node_id as u64) {
+            return 1;
+        }
+    }
+    let _ = node_id;
+    0
+}

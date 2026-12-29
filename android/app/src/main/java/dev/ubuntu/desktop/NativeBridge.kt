@@ -78,4 +78,8 @@ object NativeBridge {
     external fun nativeGetFrameCount(): Long
 
     external fun nativeGetClientCount(): Long
+
+    external fun nativeGetA11yNodes(): String
+
+    external fun nativePerformA11yAction(nodeId: Long, action: Int): Boolean
 }

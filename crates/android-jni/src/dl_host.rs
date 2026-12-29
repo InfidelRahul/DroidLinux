@@ -50,6 +50,7 @@ struct DlHostState {
     resolution_preset: u8,
     scale_override: u8,
     guest_clipboard: Arc<Mutex<Option<String>>>,
+    shared_a11y: Arc<Mutex<Vec<dl_shell::kit_view::ShellA11yNode>>>,
     frames: Arc<AtomicU64>,
     clients: Arc<AtomicU64>,
     sync_stop: Arc<AtomicBool>,
@@ -312,6 +313,7 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
         }
     };
     let handle = server.handle();
+    let shared_a11y = server.shell_a11y_handle();
 
     let run_log = log_path.clone();
     thread::spawn(move || {
@@ -449,6 +451,7 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
         resolution_preset: 0,
         scale_override: 0,
         guest_clipboard,
+        shared_a11y,
         frames,
         clients,
         sync_stop,
@@ -786,6 +789,64 @@ pub fn frame_count() -> i64 {
 
 pub fn client_count() -> i64 {
     DL_HOST.lock().ok().and_then(|g| g.as_ref().map(|st| st.clients.load(Ordering::Relaxed) as i64)).unwrap_or(0)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Serializes live DLKit shell `ShellA11yNode`s into compact JSON scaled to
+/// Android display pixels for `AccessibilityNodeProvider` / TalkBack.
+pub fn a11y_nodes_json() -> String {
+    let Ok(guard) = DL_HOST.lock() else { return "[]".into() };
+    let Some(ref st) = *guard else { return "[]".into() };
+    let scale = st.output.scale_120.max(60) as f32 / 120.0;
+    let Ok(nodes) = st.shared_a11y.lock() else { return "[]".into() };
+    let mut out = String::from("[");
+    for (i, n) in nodes.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let px = (n.bounds.x as f32 * scale).round() as i32;
+        let py = (n.bounds.y as f32 * scale).round() as i32;
+        let pw = (n.bounds.width as f32 * scale).round() as u32;
+        let ph = (n.bounds.height as f32 * scale).round() as u32;
+        let checked = match n.checked {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "null",
+        };
+        let actionable = n.command.is_some() && !n.disabled;
+        out.push_str(&format!(
+            "{{\"id\":{},\"role\":\"{}\",\"label\":\"{}\",\"x\":{px},\"y\":{py},\"w\":{pw},\"h\":{ph},\"focused\":{},\"disabled\":{},\"checked\":{checked},\"actionable\":{actionable}}}",
+            n.id,
+            json_escape(&n.role),
+            json_escape(&n.label),
+            n.focused,
+            n.disabled
+        ));
+    }
+    out.push(']');
+    out
+}
+
+/// Routes a TalkBack accessibility click directly to the DLKit shell compositor.
+pub fn perform_a11y_action(node_id: u64) -> bool {
+    let Ok(guard) = DL_HOST.lock() else { return false };
+    let Some(ref st) = *guard else { return false };
+    st.handle.send(HostCommand::PerformShellA11yAction { node_id }).is_ok()
 }
 
 #[cfg(test)]

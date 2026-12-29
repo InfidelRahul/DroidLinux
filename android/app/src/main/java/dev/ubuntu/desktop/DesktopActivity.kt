@@ -154,6 +154,78 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         surfaceContainer = findViewById(R.id.surfaceContainer)
         surfaceView = findViewById(R.id.desktopSurface)
         surfaceView.contentDescription = "DLDesktop Wayland desktop display surface"
+        surfaceView.accessibilityDelegate = object : View.AccessibilityDelegate() {
+            private val provider = object : android.view.accessibility.AccessibilityNodeProvider() {
+                private fun loadNodes(): org.json.JSONArray = runCatching {
+                    org.json.JSONArray(NativeBridge.nativeGetA11yNodes())
+                }.getOrElse { org.json.JSONArray() }
+
+                override fun createAccessibilityNodeInfo(virtualViewId: Int): android.view.accessibility.AccessibilityNodeInfo? {
+                    if (virtualViewId == android.view.View.NO_ID) {
+                        val root = android.view.accessibility.AccessibilityNodeInfo.obtain(surfaceView)
+                        surfaceView.onInitializeAccessibilityNodeInfo(root)
+                        val arr = loadNodes()
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            root.addChild(surfaceView, obj.optLong("id").toInt())
+                        }
+                        return root
+                    }
+                    val arr = loadNodes()
+                    val loc = IntArray(2)
+                    surfaceView.getLocationOnScreen(loc)
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val id = obj.optLong("id")
+                        if (id.toInt() != virtualViewId) continue
+                        val info = android.view.accessibility.AccessibilityNodeInfo.obtain(surfaceView, virtualViewId)
+                        info.setParent(surfaceView)
+                        info.contentDescription = obj.optString("label")
+                        info.text = obj.optString("label")
+                        info.className = when (obj.optString("role")) {
+                            "Button" -> "android.widget.Button"
+                            "Switch", "Checkbox" -> "android.widget.CheckBox"
+                            "TextInput", "TextArea" -> "android.widget.EditText"
+                            else -> "android.view.View"
+                        }
+                        val x = obj.optInt("x")
+                        val y = obj.optInt("y")
+                        val w = obj.optInt("w")
+                        val h = obj.optInt("h")
+                        info.setBoundsInParent(android.graphics.Rect(x, y, x + w, y + h))
+                        info.setBoundsInScreen(android.graphics.Rect(loc[0] + x, loc[1] + y, loc[0] + x + w, loc[1] + y + h))
+                        info.isEnabled = !obj.optBoolean("disabled", false)
+                        info.isFocused = obj.optBoolean("focused", false)
+                        if (!obj.isNull("checked")) {
+                            info.isCheckable = true
+                            info.isChecked = obj.optBoolean("checked", false)
+                        }
+                        if (obj.optBoolean("actionable", false)) {
+                            info.isClickable = true
+                            info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+                        }
+                        return info
+                    }
+                    return null
+                }
+
+                override fun performAction(virtualViewId: Int, action: Int, arguments: android.os.Bundle?): Boolean {
+                    if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK && virtualViewId != android.view.View.NO_ID) {
+                        val arr = loadNodes()
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val id = obj.optLong("id")
+                            if (id.toInt() == virtualViewId) {
+                                return runCatching { NativeBridge.nativePerformA11yAction(id, action) }.getOrDefault(false)
+                            }
+                        }
+                    }
+                    return false
+                }
+            }
+
+            override fun getAccessibilityNodeProvider(host: View): android.view.accessibility.AccessibilityNodeProvider = provider
+        }
         guestImeView = findViewById(R.id.guestImeView)
         imeAccessoryBar = findViewById(R.id.imeAccessoryBar)
         guestImeView.inputHandler = inputHandler
