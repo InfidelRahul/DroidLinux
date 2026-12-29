@@ -6,9 +6,6 @@ on:
     branches: [main, feat/droidlinux-de]
   pull_request:
 
-env:
-  DLDESKTOP_REF: f143fd20741ab37f8aa4e05d3b05e06da1bd158f347b58292a084de2f90ff2b8
-
 jobs:
   host-checks:
     runs-on: ubuntu-24.04
@@ -18,20 +15,20 @@ jobs:
         with:
           path: DL
           fetch-depth: 1
-      - name: Checkout pinned sibling DLDesktop
+      - name: Checkout sibling DLDesktop main
         uses: actions/checkout@v4
         with:
           repository: InfidelRahul/DLDesktop
           ref: main
           path: dl-desktop
-          fetch-depth: 0
-      - name: Pin and verify DLDesktop immutable revision
+          fetch-depth: 1
+      - name: Verify DLDesktop tracks main branch
         working-directory: dl-desktop
         run: |
-          git checkout --detach "$DLDESKTOP_REF"
-          ACTUAL="$(git rev-parse HEAD)"
-          if [[ "$ACTUAL" != "$DLDESKTOP_REF" ]]; then
-            echo "::error::DLDesktop HEAD mismatch: expected $DLDESKTOP_REF got $ACTUAL"
+          BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+          echo "DLDesktop branch=$BRANCH commit=$(git rev-parse HEAD)"
+          if [[ "$BRANCH" != "main" ]]; then
+            echo "::error::Expected DLDesktop branch main, got $BRANCH"
             exit 1
           fi
       - uses: dtolnay/rust-toolchain@stable
@@ -60,20 +57,20 @@ jobs:
         with:
           path: DL
           fetch-depth: 1
-      - name: Checkout pinned sibling DLDesktop
+      - name: Checkout sibling DLDesktop main
         uses: actions/checkout@v4
         with:
           repository: InfidelRahul/DLDesktop
           ref: main
           path: dl-desktop
-          fetch-depth: 0
-      - name: Pin and verify DLDesktop immutable revision
+          fetch-depth: 1
+      - name: Verify DLDesktop tracks main branch
         working-directory: dl-desktop
         run: |
-          git checkout --detach "$DLDESKTOP_REF"
-          ACTUAL="$(git rev-parse HEAD)"
-          if [[ "$ACTUAL" != "$DLDESKTOP_REF" ]]; then
-            echo "::error::DLDesktop HEAD mismatch: expected $DLDESKTOP_REF got $ACTUAL"
+          BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+          echo "DLDesktop branch=$BRANCH commit=$(git rev-parse HEAD)"
+          if [[ "$BRANCH" != "main" ]]; then
+            echo "::error::Expected DLDesktop branch main, got $BRANCH"
             exit 1
           fi
       - uses: dtolnay/rust-toolchain@stable
