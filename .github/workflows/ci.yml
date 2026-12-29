@@ -79,7 +79,8 @@ jobs:
       - name: Install host build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config bison
+          sudo apt-get install -y --no-install-recommends ninja-build pkg-config bison python3-pip
+          python3 -m pip install --break-system-packages 'meson>=1.4.0'
       - name: Build libxkbcommon.a and Android native libraries
         working-directory: DL
         run: |
@@ -88,8 +89,11 @@ jobs:
             echo "::error::Android NDK not found (ANDROID_NDK_HOME / ANDROID_NDK_LATEST_HOME unset); cannot claim Android validation passed."
             exit 1
           fi
-          CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" \
-            ./scripts/build-libxkbcommon-android.sh
+          TOOLCHAIN="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="${TOOLCHAIN}/aarch64-linux-android28-clang"
+          export AR_aarch64_linux_android="${TOOLCHAIN}/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android28-clang"
+          CC="$CC_aarch64_linux_android" ./scripts/build-libxkbcommon-android.sh
           export DL_XKBCOMMON_LIB_DIR="$PWD/../dl-desktop/target/android-deps/lib"
           cargo check -p dl-platform-android --target aarch64-linux-android
           cargo build --release -p android-jni --features android-jni/dl-compositor --target aarch64-linux-android
