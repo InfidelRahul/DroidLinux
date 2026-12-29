@@ -999,7 +999,8 @@ impl AndroidEglPresenter {
                     });
                 } else if let Some(span) = rasterize_span_to_canvas(pending, buf_scale) {
                     unsafe {
-                        let tex_id = create_configured_texture(gl);
+                        (gl.active_texture)(GL_TEXTURE0);
+                    let tex_id = create_configured_texture(gl);
                         (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
                         (gl.tex_image_2d)(
                             GL_TEXTURE_2D,
@@ -1495,7 +1496,7 @@ impl AndroidEglPresenter {
         let surf_resized = (vw, vh) != self.last_surf_size;
         let scale = state.output.current_scale().fractional_scale() as f32;
         let buf_scale = scale.ceil().clamp(1.0, 4.0) as i32;
-        let scene = state.build_shell_scene();
+        let scene = state.build_backdrop_and_windows_scene();
         let scene_changed = scene != self.last_scene || buf_scale != self.last_buf_scale;
         let effective_blur = state.shell.blur_enabled && !state.shell.quick_settings.power_saver;
         let opacity_changed = state.shell.glass_opacity_pct != self.last_glass_opacity
@@ -1757,6 +1758,52 @@ impl AndroidEglPresenter {
                             }
                         }
                     }
+                }
+            }
+
+            // Composite unified DLKit-backed Shell chrome (Top Bar, Dock, active overlay)
+            // matching Linux EglPresenter and DRM/KMS backends (`T5.4`).
+            let kit_layers = state.build_shell_kit_layers();
+            if let Some(ref prog) = self.program {
+                let gl = &self.gl;
+                for (layer_rect, layer_canvas) in [
+                    Some(kit_layers.top_bar),
+                    Some(kit_layers.dock),
+                    kit_layers.overlay,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if layer_rect.width == 0 || layer_rect.height == 0 {
+                        continue;
+                    }
+                    (gl.active_texture)(GL_TEXTURE0);
+                    let tex_id = create_configured_texture(gl);
+                    (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
+                    (gl.tex_image_2d)(
+                        GL_TEXTURE_2D,
+                        0,
+                        GL_RGBA as c_int,
+                        layer_canvas.width() as c_int,
+                        layer_canvas.height() as c_int,
+                        0,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        layer_canvas.as_bytes().as_ptr() as *const c_void,
+                    );
+                    let sx = (layer_rect.x as f32 * px_scale_x).round() / px_scale_x;
+                    let sy = (layer_rect.y as f32 * px_scale_y).round() / px_scale_y;
+                    Self::draw_quad(
+                        gl,
+                        prog,
+                        tex_id,
+                        sx,
+                        sy,
+                        layer_rect.width as f32,
+                        layer_rect.height as f32,
+                        0,
+                    );
+                    (gl.delete_textures)(1, &tex_id);
                 }
             }
 
