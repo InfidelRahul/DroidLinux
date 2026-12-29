@@ -84,6 +84,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     private var backCallback: Any? = null
     private var lastBaseW = 0
     private var lastBaseH = 0
+    private var lastA11yGen = Long.MIN_VALUE
+    private var a11yProvider: ShellA11yProvider? = null
     private var activePreferredModeId = 0
     private var pendingExportFile: File? = null
     private var syncedHostSessionSeq = 0L
@@ -107,7 +109,227 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             ensureClipboardSessionSynced()
             pullGuestClipboardToAndroid(showToast = false)
             checkDisplayModeRequest()
+            checkA11yTreeUpdate()
             handler.postDelayed(this, 700L)
+        }
+    }
+
+    private fun checkA11yTreeUpdate() {
+        if (!useDlCompositor || !surfaceAlive) return
+        val gen = runCatching { NativeBridge.nativeGetA11yGeneration() }.getOrDefault(0L)
+        if (gen != lastA11yGen) {
+            lastA11yGen = gen
+            a11yProvider?.invalidateSnapshot()
+            surfaceView.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+        }
+    }
+
+    /**
+     * Hierarchical Android `AccessibilityNodeProvider` wrapping the live DLKit
+     * shell tree with collision-safe 64-bit→32-bit virtual view IDs, generation-
+     * cached snapshots (no per-node JNI/JSON churn), full actions, and focus events.
+     */
+    private inner class ShellA11yProvider : android.view.accessibility.AccessibilityNodeProvider() {
+        private var cachedGen = Long.MIN_VALUE
+        private var nodesById = HashMap<Long, org.json.JSONObject>()
+        private var rootIds = ArrayList<Long>()
+        private val longToVid = HashMap<Long, Int>()
+        private val vidToLong = HashMap<Int, Long>()
+        private var nextVid = 1
+        private var a11yFocusedVid = View.NO_ID
+
+        fun invalidateSnapshot() {
+            cachedGen = Long.MIN_VALUE
+        }
+
+        private fun vidFor(id: Long): Int {
+            longToVid[id]?.let { return it }
+            val vid = nextVid++
+            if (nextVid == Int.MAX_VALUE) nextVid = 1
+            longToVid[id] = vid
+            vidToLong[vid] = id
+            return vid
+        }
+
+        private fun ensureFresh() {
+            if (!surfaceAlive || !useDlCompositor) {
+                nodesById.clear()
+                rootIds.clear()
+                a11yFocusedVid = View.NO_ID
+                cachedGen = Long.MIN_VALUE
+                return
+            }
+            val currentGen = runCatching { NativeBridge.nativeGetA11yGeneration() }.getOrDefault(0L)
+            if (currentGen == cachedGen) return
+            cachedGen = currentGen
+            val payload = runCatching {
+                org.json.JSONObject(NativeBridge.nativeGetA11yNodes())
+            }.getOrNull() ?: return
+            val arr = payload.optJSONArray("nodes") ?: return
+            val nextNodes = HashMap<Long, org.json.JSONObject>(arr.length())
+            val nextRoots = ArrayList<Long>()
+            val liveIds = HashSet<Long>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optLong("id", -1L)
+                if (id < 0L) continue
+                liveIds.add(id)
+                vidFor(id)
+                nextNodes[id] = obj
+                if (obj.isNull("parent")) nextRoots.add(id)
+            }
+            // Drop stale virtual view IDs removed from the live tree.
+            val staleLongs = longToVid.keys.filter { it !in liveIds }
+            for (stale in staleLongs) {
+                val removedVid = longToVid.remove(stale)
+                if (removedVid != null) {
+                    vidToLong.remove(removedVid)
+                    if (a11yFocusedVid == removedVid) a11yFocusedVid = View.NO_ID
+                }
+            }
+            nodesById = nextNodes
+            rootIds = nextRoots
+        }
+
+        private fun emitEvent(vid: Int, eventType: Int) {
+            val parent = surfaceView.parent ?: return
+            val ev = android.view.accessibility.AccessibilityEvent.obtain(eventType)
+            ev.setSource(surfaceView, vid)
+            ev.packageName = packageName
+            parent.requestSendAccessibilityEvent(surfaceView, ev)
+        }
+
+        override fun createAccessibilityNodeInfo(virtualViewId: Int): android.view.accessibility.AccessibilityNodeInfo? {
+            ensureFresh()
+            if (virtualViewId == View.NO_ID) {
+                val root = android.view.accessibility.AccessibilityNodeInfo.obtain(surfaceView)
+                surfaceView.onInitializeAccessibilityNodeInfo(root)
+                for (rid in rootIds) {
+                    root.addChild(surfaceView, vidFor(rid))
+                }
+                return root
+            }
+            val nodeId = vidToLong[virtualViewId] ?: return null
+            val obj = nodesById[nodeId] ?: return null
+            val info = android.view.accessibility.AccessibilityNodeInfo.obtain(surfaceView, virtualViewId)
+            val parentId = if (obj.isNull("parent")) null else obj.optLong("parent", -1L).takeIf { it >= 0L && it in nodesById }
+            if (parentId != null) {
+                info.setParent(surfaceView, vidFor(parentId))
+            } else {
+                info.setParent(surfaceView)
+            }
+            val children = obj.optJSONArray("children")
+            if (children != null) {
+                for (ci in 0 until children.length()) {
+                    val cid = children.optLong(ci, -1L)
+                    if (cid >= 0L && cid in nodesById) {
+                        info.addChild(surfaceView, vidFor(cid))
+                    }
+                }
+            }
+            val label = obj.optString("label")
+            val desc = obj.optString("desc")
+            val value = obj.optString("value")
+            info.contentDescription = when {
+                desc.isNotEmpty() && label.isNotEmpty() -> "$label, $desc"
+                label.isNotEmpty() -> label
+                else -> desc
+            }
+            info.text = if (value.isNotEmpty()) value else label
+            info.className = when (obj.optString("role")) {
+                "Button", "Tab", "MenuItem" -> "android.widget.Button"
+                "Switch", "Checkbox" -> "android.widget.CheckBox"
+                "Radio" -> "android.widget.RadioButton"
+                "TextInput", "TextArea" -> "android.widget.EditText"
+                "Slider" -> "android.widget.SeekBar"
+                "Heading" -> "android.widget.TextView"
+                else -> "android.view.View"
+            }
+            val loc = IntArray(2)
+            surfaceView.getLocationOnScreen(loc)
+            val x = obj.optInt("x")
+            val y = obj.optInt("y")
+            val w = obj.optInt("w")
+            val h = obj.optInt("h")
+            info.setBoundsInParent(android.graphics.Rect(x, y, x + w, y + h))
+            info.setBoundsInScreen(android.graphics.Rect(loc[0] + x, loc[1] + y, loc[0] + x + w, loc[1] + y + h))
+            val enabled = !obj.optBoolean("disabled", false)
+            info.isEnabled = enabled
+            info.isVisibleToUser = w > 0 && h > 0
+            info.isFocusable = enabled
+            info.isFocused = obj.optBoolean("focused", false)
+            info.isAccessibilityFocused = (a11yFocusedVid == virtualViewId)
+            info.addAction(
+                if (info.isAccessibilityFocused) android.view.accessibility.AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS
+                else android.view.accessibility.AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS
+            )
+            if (!obj.isNull("checked")) {
+                info.isCheckable = true
+                info.isChecked = obj.optBoolean("checked", false)
+            }
+            if (obj.optBoolean("actionable", false) && enabled) {
+                info.isClickable = true
+                info.isLongClickable = true
+                info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+                info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_LONG_CLICK)
+            }
+            if (obj.optBoolean("editable", false) && enabled) {
+                info.isEditable = true
+                info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT)
+                info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_SELECTION)
+            }
+            if (obj.optBoolean("scrollable", false) && enabled) {
+                info.isScrollable = true
+                info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
+            }
+            return info
+        }
+
+        override fun performAction(virtualViewId: Int, action: Int, arguments: android.os.Bundle?): Boolean {
+            if (virtualViewId == View.NO_ID) return false
+            ensureFresh()
+            val nodeId = vidToLong[virtualViewId] ?: return false
+            if (nodeId !in nodesById) return false
+            when (action) {
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS -> {
+                    a11yFocusedVid = virtualViewId
+                    emitEvent(virtualViewId, android.view.accessibility.AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED)
+                    return true
+                }
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS -> {
+                    if (a11yFocusedVid == virtualViewId) a11yFocusedVid = View.NO_ID
+                    emitEvent(virtualViewId, android.view.accessibility.AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED)
+                    return true
+                }
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT -> {
+                    val txt = arguments?.getCharSequence(
+                        android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE
+                    )?.toString() ?: ""
+                    val ok = runCatching { NativeBridge.nativePerformA11yAction(nodeId, action, txt) }.getOrDefault(false)
+                    if (ok) {
+                        invalidateSnapshot()
+                        surfaceView.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+                    }
+                    return ok
+                }
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_SELECTION -> {
+                    // Selection is acknowledged cleanly; text input edits flow via ACTION_SET_TEXT.
+                    return true
+                }
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK,
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_LONG_CLICK,
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD,
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> {
+                    val ok = runCatching { NativeBridge.nativePerformA11yAction(nodeId, action, null) }.getOrDefault(false)
+                    if (ok) {
+                        invalidateSnapshot()
+                        surfaceView.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+                    }
+                    return ok
+                }
+                else -> return false
+            }
         }
     }
 
@@ -154,76 +376,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         surfaceContainer = findViewById(R.id.surfaceContainer)
         surfaceView = findViewById(R.id.desktopSurface)
         surfaceView.contentDescription = "DLDesktop Wayland desktop display surface"
+        val provider = ShellA11yProvider()
+        a11yProvider = provider
         surfaceView.accessibilityDelegate = object : View.AccessibilityDelegate() {
-            private val provider = object : android.view.accessibility.AccessibilityNodeProvider() {
-                private fun loadNodes(): org.json.JSONArray = runCatching {
-                    org.json.JSONArray(NativeBridge.nativeGetA11yNodes())
-                }.getOrElse { org.json.JSONArray() }
-
-                override fun createAccessibilityNodeInfo(virtualViewId: Int): android.view.accessibility.AccessibilityNodeInfo? {
-                    if (virtualViewId == android.view.View.NO_ID) {
-                        val root = android.view.accessibility.AccessibilityNodeInfo.obtain(surfaceView)
-                        surfaceView.onInitializeAccessibilityNodeInfo(root)
-                        val arr = loadNodes()
-                        for (i in 0 until arr.length()) {
-                            val obj = arr.optJSONObject(i) ?: continue
-                            root.addChild(surfaceView, obj.optLong("id").toInt())
-                        }
-                        return root
-                    }
-                    val arr = loadNodes()
-                    val loc = IntArray(2)
-                    surfaceView.getLocationOnScreen(loc)
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        val id = obj.optLong("id")
-                        if (id.toInt() != virtualViewId) continue
-                        val info = android.view.accessibility.AccessibilityNodeInfo.obtain(surfaceView, virtualViewId)
-                        info.setParent(surfaceView)
-                        info.contentDescription = obj.optString("label")
-                        info.text = obj.optString("label")
-                        info.className = when (obj.optString("role")) {
-                            "Button" -> "android.widget.Button"
-                            "Switch", "Checkbox" -> "android.widget.CheckBox"
-                            "TextInput", "TextArea" -> "android.widget.EditText"
-                            else -> "android.view.View"
-                        }
-                        val x = obj.optInt("x")
-                        val y = obj.optInt("y")
-                        val w = obj.optInt("w")
-                        val h = obj.optInt("h")
-                        info.setBoundsInParent(android.graphics.Rect(x, y, x + w, y + h))
-                        info.setBoundsInScreen(android.graphics.Rect(loc[0] + x, loc[1] + y, loc[0] + x + w, loc[1] + y + h))
-                        info.isEnabled = !obj.optBoolean("disabled", false)
-                        info.isFocused = obj.optBoolean("focused", false)
-                        if (!obj.isNull("checked")) {
-                            info.isCheckable = true
-                            info.isChecked = obj.optBoolean("checked", false)
-                        }
-                        if (obj.optBoolean("actionable", false)) {
-                            info.isClickable = true
-                            info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
-                        }
-                        return info
-                    }
-                    return null
-                }
-
-                override fun performAction(virtualViewId: Int, action: Int, arguments: android.os.Bundle?): Boolean {
-                    if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK && virtualViewId != android.view.View.NO_ID) {
-                        val arr = loadNodes()
-                        for (i in 0 until arr.length()) {
-                            val obj = arr.optJSONObject(i) ?: continue
-                            val id = obj.optLong("id")
-                            if (id.toInt() == virtualViewId) {
-                                return runCatching { NativeBridge.nativePerformA11yAction(id, action) }.getOrDefault(false)
-                            }
-                        }
-                    }
-                    return false
-                }
-            }
-
             override fun getAccessibilityNodeProvider(host: View): android.view.accessibility.AccessibilityNodeProvider = provider
         }
         guestImeView = findViewById(R.id.guestImeView)
@@ -414,11 +569,14 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             runCatching { NativeBridge.nativeUpdateOutput(outW, outH, targetGuestHz()) }
             applySurfaceFrameRate(boost = false)
             surfaceContainer.requestApplyInsets()
+            a11yProvider?.invalidateSnapshot()
+            surfaceView.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
         }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         surfaceAlive = false
+        a11yProvider?.invalidateSnapshot()
         stopVsync()
         handler.removeCallbacks(relaxRefreshRunnable)
         if (!trackpadMode) {

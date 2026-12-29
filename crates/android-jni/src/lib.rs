@@ -967,6 +967,17 @@ pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetClientCount(
 }
 
 #[no_mangle]
+pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetA11yGeneration(
+    _env: JNIEnv,
+    _cls: JObject,
+) -> i64 {
+    #[cfg(feature = "dl-compositor")]
+    return dl_host::a11y_generation();
+    #[cfg(not(feature = "dl-compositor"))]
+    0
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetA11yNodes(
     env: JNIEnv,
     _cls: JObject,
@@ -977,22 +988,28 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetA11yNodes
         return string_to_jstring(env, &json);
     }
     #[cfg(not(feature = "dl-compositor"))]
-    string_to_jstring(env, "[]")
+    string_to_jstring(env, "{\"gen\":0,\"nodes\":[]}")
 }
 
 #[no_mangle]
-pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePerformA11yAction(
-    _env: JNIEnv,
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePerformA11yAction(
+    env: JNIEnv,
     _cls: JObject,
     node_id: i64,
-    _action: i32,
+    action: i32,
+    text_j: JString,
 ) -> u8 {
     #[cfg(feature = "dl-compositor")]
     {
-        if node_id >= 0 && dl_host::perform_a11y_action(node_id as u64) {
+        let text = if text_j.is_null() {
+            None
+        } else {
+            Some(jstring_to_string(env, text_j))
+        };
+        if node_id >= 0 && dl_host::perform_a11y_action(node_id as u64, action, text) {
             return 1;
         }
     }
-    let _ = node_id;
+    let _ = (env, node_id, action, text_j);
     0
 }

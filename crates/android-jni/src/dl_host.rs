@@ -51,6 +51,7 @@ struct DlHostState {
     scale_override: u8,
     guest_clipboard: Arc<Mutex<Option<String>>>,
     shared_a11y: Arc<Mutex<Vec<dl_shell::kit_view::ShellA11yNode>>>,
+    shared_a11y_gen: Arc<AtomicU64>,
     frames: Arc<AtomicU64>,
     clients: Arc<AtomicU64>,
     sync_stop: Arc<AtomicBool>,
@@ -314,6 +315,7 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
     };
     let handle = server.handle();
     let shared_a11y = server.shell_a11y_handle();
+    let shared_a11y_gen = server.shell_a11y_gen_handle();
 
     let run_log = log_path.clone();
     thread::spawn(move || {
@@ -452,6 +454,7 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
         scale_override: 0,
         guest_clipboard,
         shared_a11y,
+        shared_a11y_gen,
         frames,
         clients,
         sync_stop,
@@ -807,14 +810,31 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-/// Serializes live DLKit shell `ShellA11yNode`s into compact JSON scaled to
-/// Android display pixels for `AccessibilityNodeProvider` / TalkBack.
+/// Returns the O(1) atomic generation counter of the live DLKit shell
+/// accessibility tree so Android TalkBack skips unchanged snapshots.
+pub fn a11y_generation() -> i64 {
+    DL_HOST
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|st| st.shared_a11y_gen.load(Ordering::Relaxed) as i64))
+        .unwrap_or(0)
+}
+
+/// Serializes live hierarchical DLKit shell `ShellA11yNode`s into JSON scaled
+/// to Android display pixels for `AccessibilityNodeProvider` / TalkBack.
 pub fn a11y_nodes_json() -> String {
-    let Ok(guard) = DL_HOST.lock() else { return "[]".into() };
-    let Some(ref st) = *guard else { return "[]".into() };
+    let Ok(guard) = DL_HOST.lock() else {
+        return "{\"gen\":0,\"nodes\":[]}".into();
+    };
+    let Some(ref st) = *guard else {
+        return "{\"gen\":0,\"nodes\":[]}".into();
+    };
+    let gen = st.shared_a11y_gen.load(Ordering::Relaxed);
     let scale = st.output.scale_120.max(60) as f32 / 120.0;
-    let Ok(nodes) = st.shared_a11y.lock() else { return "[]".into() };
-    let mut out = String::from("[");
+    let Ok(nodes) = st.shared_a11y.lock() else {
+        return format!("{{\"gen\":{gen},\"nodes\":[]}}");
+    };
+    let mut out = format!("{{\"gen\":{gen},\"nodes\":[");
     for (i, n) in nodes.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -823,30 +843,51 @@ pub fn a11y_nodes_json() -> String {
         let py = (n.bounds.y as f32 * scale).round() as i32;
         let pw = (n.bounds.width as f32 * scale).round() as u32;
         let ph = (n.bounds.height as f32 * scale).round() as u32;
+        let parent = match n.parent_id {
+            Some(pid) => pid.to_string(),
+            None => "null".into(),
+        };
+        let mut children = String::from("[");
+        for (ci, cid) in n.child_ids.iter().enumerate() {
+            if ci > 0 {
+                children.push(',');
+            }
+            children.push_str(&cid.to_string());
+        }
+        children.push(']');
         let checked = match n.checked {
             Some(true) => "true",
             Some(false) => "false",
             None => "null",
         };
+        let desc = n.description.as_deref().unwrap_or("");
+        let value = n.value_text.as_deref().unwrap_or("");
         let actionable = n.command.is_some() && !n.disabled;
         out.push_str(&format!(
-            "{{\"id\":{},\"role\":\"{}\",\"label\":\"{}\",\"x\":{px},\"y\":{py},\"w\":{pw},\"h\":{ph},\"focused\":{},\"disabled\":{},\"checked\":{checked},\"actionable\":{actionable}}}",
+            "{{\"id\":{},\"parent\":{parent},\"children\":{children},\"role\":\"{}\",\"label\":\"{}\",\"desc\":\"{}\",\"value\":\"{}\",\"x\":{px},\"y\":{py},\"w\":{pw},\"h\":{ph},\"focused\":{},\"disabled\":{},\"checked\":{checked},\"editable\":{},\"scrollable\":{},\"actionable\":{actionable}}}",
             n.id,
             json_escape(&n.role),
             json_escape(&n.label),
+            json_escape(desc),
+            json_escape(value),
             n.focused,
-            n.disabled
+            n.disabled,
+            n.editable,
+            n.scrollable,
         ));
     }
-    out.push(']');
+    out.push_str("]}");
     out
 }
 
-/// Routes a TalkBack accessibility click directly to the DLKit shell compositor.
-pub fn perform_a11y_action(node_id: u64) -> bool {
+/// Routes a TalkBack accessibility action (`ACTION_CLICK`, `ACTION_LONG_CLICK`,
+/// `ACTION_SET_TEXT`, `ACTION_SCROLL_*`) directly to the DLKit shell compositor.
+pub fn perform_a11y_action(node_id: u64, action: i32, text: Option<String>) -> bool {
     let Ok(guard) = DL_HOST.lock() else { return false };
     let Some(ref st) = *guard else { return false };
-    st.handle.send(HostCommand::PerformShellA11yAction { node_id }).is_ok()
+    st.handle
+        .send(HostCommand::PerformShellA11yAction { node_id, action, text })
+        .is_ok()
 }
 
 #[cfg(test)]

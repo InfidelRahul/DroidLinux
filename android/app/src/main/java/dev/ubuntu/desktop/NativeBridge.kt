@@ -79,7 +79,9 @@ object NativeBridge {
 
     external fun nativeGetClientCount(): Long
 
+    external fun nativeGetA11yGeneration(): Long
+
     external fun nativeGetA11yNodes(): String
 
-    external fun nativePerformA11yAction(nodeId: Long, action: Int): Boolean
+    external fun nativePerformA11yAction(nodeId: Long, action: Int, text: String?): Boolean
 }
