@@ -49,17 +49,51 @@ BUILD_DIR="$WORK/build"
 PREFIX="$OUT_DIR"
 mkdir -p "$PREFIX/lib" "$PREFIX/include"
 
-CC="$CC_BIN" CFLAGS="-O2 -fPIC" "$MESON" setup "$BUILD_DIR" "$SRC_DIR" \
-    --prefix="$PREFIX" \
-    --libdir=lib \
-    --default-library=static \
-    -Db_staticpic=true \
-    -Denable-x11=false \
-    -Denable-wayland=false \
-    -Denable-docs=false \
-    -Denable-tools=false \
-    -Denable-xkbregistry=false \
-    -Denable-bash-completion=false
+HOST_ARCH="$(uname -m)"
+if [[ "$HOST_ARCH" != "aarch64" && "$HOST_ARCH" != "arm64" ]]; then
+    AR_BIN="${AR:-$(dirname "$CC_BIN")/llvm-ar}"
+    STRIP_BIN="$(dirname "$CC_BIN")/llvm-strip"
+    CROSS_FILE="$WORK/android-arm64.cross"
+    cat > "$CROSS_FILE" <<EOF
+[binaries]
+c = '$CC_BIN'
+ar = '$AR_BIN'
+strip = '$STRIP_BIN'
+
+[built-in options]
+c_args = ['-O2', '-fPIC']
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+EOF
+    "$MESON" setup "$BUILD_DIR" "$SRC_DIR" \
+        --cross-file "$CROSS_FILE" \
+        --prefix="$PREFIX" \
+        --libdir=lib \
+        --default-library=static \
+        -Db_staticpic=true \
+        -Denable-x11=false \
+        -Denable-wayland=false \
+        -Denable-docs=false \
+        -Denable-tools=false \
+        -Denable-xkbregistry=false \
+        -Denable-bash-completion=false
+else
+    CC="$CC_BIN" CFLAGS="-O2 -fPIC" "$MESON" setup "$BUILD_DIR" "$SRC_DIR" \
+        --prefix="$PREFIX" \
+        --libdir=lib \
+        --default-library=static \
+        -Db_staticpic=true \
+        -Denable-x11=false \
+        -Denable-wayland=false \
+        -Denable-docs=false \
+        -Denable-tools=false \
+        -Denable-xkbregistry=false \
+        -Denable-bash-completion=false
+fi
 
 ninja -C "$BUILD_DIR" install
 
