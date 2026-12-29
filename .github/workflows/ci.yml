@@ -10,24 +10,22 @@ jobs:
   host-checks:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout DroidLinux
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref }}
-          path: DL
-          fetch-depth: 1
-      - name: Checkout sibling DLDesktop main
-        uses: actions/checkout@v4
-        with:
-          repository: InfidelRahul/DLDesktop
-          ref: main
-          path: dl-desktop
-          fetch-depth: 1
-      - name: Verify DLDesktop tracks main branch
-        working-directory: dl-desktop
+      - name: Checkout DroidLinux and sibling DLDesktop main (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-          echo "DLDesktop branch=$BRANCH commit=$(git rev-parse HEAD)"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git init --object-format=sha256 DL
+            git -C DL remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+            git -C DL fetch --depth 1 origin "${{ github.ref }}"
+            git -C DL checkout --detach FETCH_HEAD
+          else
+            git clone --depth 1 --branch "${{ github.ref_name }}" \
+              "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" DL
+          fi
+          git clone --depth 1 --branch main https://github.com/InfidelRahul/DLDesktop.git dl-desktop
+          BRANCH="$(git -C dl-desktop rev-parse --abbrev-ref HEAD)"
+          echo "DLDesktop branch=$BRANCH commit=$(git -C dl-desktop rev-parse HEAD)"
           if [[ "$BRANCH" != "main" ]]; then
             echo "::error::Expected DLDesktop branch main, got $BRANCH"
             exit 1
@@ -53,24 +51,22 @@ jobs:
     needs: host-checks
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout DroidLinux
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref }}
-          path: DL
-          fetch-depth: 1
-      - name: Checkout sibling DLDesktop main
-        uses: actions/checkout@v4
-        with:
-          repository: InfidelRahul/DLDesktop
-          ref: main
-          path: dl-desktop
-          fetch-depth: 1
-      - name: Verify DLDesktop tracks main branch
-        working-directory: dl-desktop
+      - name: Checkout DroidLinux and sibling DLDesktop main (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-          echo "DLDesktop branch=$BRANCH commit=$(git rev-parse HEAD)"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git init --object-format=sha256 DL
+            git -C DL remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+            git -C DL fetch --depth 1 origin "${{ github.ref }}"
+            git -C DL checkout --detach FETCH_HEAD
+          else
+            git clone --depth 1 --branch "${{ github.ref_name }}" \
+              "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" DL
+          fi
+          git clone --depth 1 --branch main https://github.com/InfidelRahul/DLDesktop.git dl-desktop
+          BRANCH="$(git -C dl-desktop rev-parse --abbrev-ref HEAD)"
+          echo "DLDesktop branch=$BRANCH commit=$(git -C dl-desktop rev-parse HEAD)"
           if [[ "$BRANCH" != "main" ]]; then
             echo "::error::Expected DLDesktop branch main, got $BRANCH"
             exit 1
@@ -82,7 +78,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config bison
-      - name: Build libxkbcommon.a and check Android JNI + compositor integration
+      - name: Build libxkbcommon.a and Android native libraries
         working-directory: DL
         run: |
           NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
