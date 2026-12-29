@@ -6,7 +6,7 @@ Per `../dl-desktop/docs/ADR/0001-platform-ownership-separation.md`, **DroidLinux
 
 ```text
 <workspace-parent>/
-├── DL/          (https://github.com/InfidelRahul/DroidLinux, branch feat/droidlinux-de)
+├── DL/          (https://github.com/InfidelRahul/DroidLinux, branch main)
 └── dl-desktop/  (https://github.com/InfidelRahul/DLDesktop, branch main)
 ```
 
