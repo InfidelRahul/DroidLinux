@@ -9,6 +9,18 @@ enable_service_autostart "$ROOTFS_DIR"
 rm -f "$ROOTFS_DIR/tmp/dl-validation-report.txt"
 rm -rf "$ROOTFS_DIR/tmp/dl-debs" "$ROOTFS_DIR/tmp/rustup-init.sh" "$ROOTFS_DIR/tmp/vscode-ver-check"
 
+# Replace any dangling /etc/resolv.conf symlink (e.g. systemd-resolved stub on tmpfs /run)
+# with a regular file so importers that write initial DNS never hit ENOENT.
+if [[ -L "$ROOTFS_DIR/etc/resolv.conf" ]]; then
+    resolv_target="$(readlink "$ROOTFS_DIR/etc/resolv.conf" || true)"
+    if [[ -n "$resolv_target" && "$resolv_target" == /* && ! -e "$ROOTFS_DIR$resolv_target" ]] \
+        || [[ ! -e "$ROOTFS_DIR/etc/resolv.conf" ]]; then
+        rm -f "$ROOTFS_DIR/etc/resolv.conf"
+        printf '# Default DNS fallback (overwritten by runtime DNS sync)\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n' > "$ROOTFS_DIR/etc/resolv.conf"
+        chmod 0644 "$ROOTFS_DIR/etc/resolv.conf"
+    fi
+fi
+
 if [[ "${KEEP_APT_CACHE:-0}" -ne 1 ]]; then
     rootfs_sh "$ROOTFS_DIR" '
         apt-get clean || true
