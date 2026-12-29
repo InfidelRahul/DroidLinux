@@ -7,7 +7,7 @@ on:
   pull_request:
 
 env:
-  DLDESKTOP_REF: c2a58f13ad009057c43eeb1660cec41d1eaa4bea45e46038424d8d039e900203
+  DLDESKTOP_REF: 2b166cc90c5b370e7f08af0fb95fc443b6c5d6d20794a356f12d356e959d6d19
 
 jobs:
   host-checks:
@@ -22,9 +22,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: InfidelRahul/DLDesktop
-          ref: ${{ env.DLDESKTOP_REF }}
+          ref: main
           path: dl-desktop
-          fetch-depth: 1
+          fetch-depth: 0
+      - name: Pin and verify DLDesktop immutable revision
+        working-directory: dl-desktop
+        run: |
+          git checkout --detach "$DLDESKTOP_REF"
+          ACTUAL="$(git rev-parse HEAD)"
+          if [[ "$ACTUAL" != "$DLDESKTOP_REF" ]]; then
+            echo "::error::DLDesktop HEAD mismatch: expected $DLDESKTOP_REF got $ACTUAL"
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-gnu
@@ -55,9 +64,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: InfidelRahul/DLDesktop
-          ref: ${{ env.DLDESKTOP_REF }}
+          ref: main
           path: dl-desktop
-          fetch-depth: 1
+          fetch-depth: 0
+      - name: Pin and verify DLDesktop immutable revision
+        working-directory: dl-desktop
+        run: |
+          git checkout --detach "$DLDESKTOP_REF"
+          ACTUAL="$(git rev-parse HEAD)"
+          if [[ "$ACTUAL" != "$DLDESKTOP_REF" ]]; then
+            echo "::error::DLDesktop HEAD mismatch: expected $DLDESKTOP_REF got $ACTUAL"
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
