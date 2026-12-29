@@ -1927,7 +1927,10 @@ mod tests {
     }
 
     fn start_test_comp(tag: &str) -> (String, Arc<WaylandCompositor>, mpsc::Receiver<String>) {
-        let dir = format!("/data/data/com.termux/files/home/.dl_cliptest_{}_{}", std::process::id(), tag);
+        let dir = std::env::temp_dir()
+            .join(format!("dl_ct_{}_{}", std::process::id(), tag))
+            .to_string_lossy()
+            .into_owned();
         let _ = fs::remove_dir_all(&dir);
         let comp = Arc::new(WaylandCompositor::new(&dir, DisplayConfig::default()).unwrap());
         let (tx, rx) = mpsc::channel();
