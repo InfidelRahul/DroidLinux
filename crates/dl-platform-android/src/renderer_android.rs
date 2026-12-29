@@ -405,6 +405,7 @@ pub struct AndroidEglPresenter {
     last_blur_enabled: bool,
     last_surface_revision: u64,
     last_wallpaper_revision: u64,
+    last_kit_gen: u64,
     last_surf_size: (c_int, c_int),
     force_redraw: bool,
     wallpaper_cache: Option<WallpaperCache>,
@@ -589,6 +590,7 @@ impl AndroidEglPresenter {
                 last_blur_enabled: true,
                 last_surface_revision: u64::MAX,
                 last_wallpaper_revision: u64::MAX,
+                last_kit_gen: u64::MAX,
                 last_surf_size: (0, 0),
                 force_redraw: true,
                 wallpaper_cache: None,
@@ -1513,7 +1515,9 @@ impl AndroidEglPresenter {
             || effective_blur != self.last_blur_enabled;
         let surface_changed = state.surface_revision != self.last_surface_revision;
         let wp_changed = state.wallpaper_revision != self.last_wallpaper_revision;
-        if !self.force_redraw && !surf_resized && !scene_changed && !opacity_changed && !surface_changed && !wp_changed {
+        let kit_gen = state.shell_chrome_generation();
+        let kit_changed = kit_gen != self.last_kit_gen;
+        if !self.force_redraw && !surf_resized && !scene_changed && !opacity_changed && !surface_changed && !wp_changed && !kit_changed {
             return Ok(false);
         }
         if scene_changed || wp_changed {
@@ -1525,6 +1529,7 @@ impl AndroidEglPresenter {
         self.last_blur_enabled = effective_blur;
         self.last_surface_revision = state.surface_revision;
         self.last_wallpaper_revision = state.wallpaper_revision;
+        self.last_kit_gen = kit_gen;
         self.last_surf_size = (vw, vh);
         self.force_redraw = false;
         self.clear_color = to_clear_rgba(state.shell.tokens().background);

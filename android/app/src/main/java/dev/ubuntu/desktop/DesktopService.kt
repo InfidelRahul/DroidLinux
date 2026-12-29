@@ -345,8 +345,11 @@ class DesktopService : Service() {
                     fi
                     if id admin >/dev/null 2>&1; then
                         mkdir -p /etc/sudoers.d
-                        printf 'admin ALL=(ALL:ALL) ALL\n' > /etc/sudoers.d/admin
-                        chmod 0440 /etc/sudoers.d/admin
+                        if ! grep -qxF 'admin ALL=(ALL:ALL) ALL' /etc/sudoers.d/admin 2>/dev/null; then
+                            rm -f /etc/sudoers.d/admin
+                            printf 'admin ALL=(ALL:ALL) ALL\n' > /etc/sudoers.d/admin
+                            chmod 0440 /etc/sudoers.d/admin
+                        fi
                     fi
                     mkdir -p /etc/dl
                     cp /run/android-bridge/debs/debs.sha256 /etc/dl/debs-stamp

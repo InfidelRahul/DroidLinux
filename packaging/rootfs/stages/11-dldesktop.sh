@@ -48,6 +48,17 @@ mkdir -p "$ROOTFS_DIR/home/${USER_NAME}/.config/dl"
 install -m 0644 "$ROOTFS_SCRIPT_DIR/config/dldesktop/shell.toml" "$ROOTFS_DIR/home/${USER_NAME}/.config/dl/shell.toml"
 install -m 0644 "$ROOTFS_SCRIPT_DIR/config/dldesktop/mimeapps.list" "$ROOTFS_DIR/home/${USER_NAME}/.config/mimeapps.list"
 
+# Write /etc/dl/debs-stamp matching pack-android-debs.sh so Android-hosted boots
+# skip redundant dpkg reinstallation when the rootfs already carries the same guest .debs.
+mkdir -p "$ROOTFS_DIR/etc/dl"
+(
+    cd "$DEBS_DIR"
+    find . -maxdepth 1 -name 'dl-*.deb' ! -name 'dl-desktop-deps_*' ! -name 'dl-compositor_*' -printf '%f\n' \
+        | LC_ALL=C sort \
+        | xargs -r sha256sum
+) > "$ROOTFS_DIR/etc/dl/debs-stamp"
+chmod 0644 "$ROOTFS_DIR/etc/dl/debs-stamp"
+
 # Set DLTerminal as default terminal alternative when supported.
 rootfs_sh "$ROOTFS_DIR" "
     if command -v update-alternatives >/dev/null 2>&1; then
