@@ -332,10 +332,16 @@ class DesktopService : Service() {
                     export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
                     export DEBIAN_FRONTEND=noninteractive
                     if command -v dpkg >/dev/null 2>&1; then
-                        dpkg -i --force-confnew /run/android-bridge/debs/*.deb || {
-                            command -v apt-get >/dev/null 2>&1 && apt-get install -f -y --no-install-recommends || true
-                            dpkg --configure -a || true
-                        }
+                        # Preserve user-modified configuration files across APK/package upgrades.
+                        if ! dpkg -i --force-confdef --force-confold /run/android-bridge/debs/*.deb; then
+                            if command -v apt-get >/dev/null 2>&1; then
+                                apt-get install -f -y --no-install-recommends
+                            fi
+                            dpkg --configure -a
+                        fi
+                    else
+                        echo "[deb-install] ERROR: dpkg not found inside rootfs" >&2
+                        exit 1
                     fi
                     if id admin >/dev/null 2>&1; then
                         mkdir -p /etc/sudoers.d
