@@ -91,5 +91,16 @@ jobs:
           CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" \
             ./scripts/build-libxkbcommon-android.sh
           export DL_XKBCOMMON_LIB_DIR="$PWD/../dl-desktop/target/android-deps/lib"
-          cargo check -p dl-platform-android -p android-jni --features android-jni/dl-compositor --target aarch64-linux-android
+          cargo check -p dl-platform-android --target aarch64-linux-android
+          cargo build --release -p android-jni --features android-jni/dl-compositor --target aarch64-linux-android
           cargo build --release -p shim-core --target aarch64-linux-android
+          install -m 0755 target/aarch64-linux-android/release/libdesktop_host.so android/app/src/main/jniLibs/arm64-v8a/libdesktop_host.so
+      - name: Build Android debug APK via committed Gradle wrapper
+        working-directory: DL/android
+        run: |
+          if [[ -z "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}" ]]; then
+            echo "::error::ANDROID_HOME/ANDROID_SDK_ROOT unset; cannot build APK."
+            exit 1
+          fi
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
