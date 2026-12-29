@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Loaded for every Zsh invocation (login, interactive, scripts).
+
+export LANG="en_IN.UTF-8"
+export LC_ALL="en_IN.UTF-8"
+export EDITOR="vim"
+export VISUAL="code"
+export CARGO_HOME="$HOME/.cargo"
+export RUSTUP_HOME="$HOME/.rustup"
+export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+export XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+
+# Deduplicated PATH helper (ensures ~/.cargo/bin and ~/.local/bin appear at most once).
+typeset -U path PATH
+for _dir in "$CARGO_HOME/bin" "$HOME/.local/bin"; do
+    [[ -d "$_dir" ]] && path=("$_dir" $path)
+done
+unset _dir
+export PATH

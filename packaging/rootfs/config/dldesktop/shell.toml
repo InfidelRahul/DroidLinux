@@ -1,0 +1,26 @@
+# Default DLDesktop shell preferences for the admin account.
+[appearance]
+mode = "dark"
+accent = "#0A84FF"
+transparency = 72
+blur_enabled = true
+
+[dock]
+pinned = [
+  "org.dl.files.desktop",
+  "org.dl.terminal.desktop",
+  "google-chrome.desktop",
+  "com.microsoft.VSCode.desktop",
+  "org.dl.settings.desktop",
+  "org.dl.monitor.desktop",
+  "org.dl.edit.desktop",
+]
+
+[defaults]
+terminal = "org.dl.terminal.desktop"
+browser = "google-chrome.desktop"
+editor = "org.dl.edit.desktop"
+
+[touch]
+enabled = true
+min_target_px = 32

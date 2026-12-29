@@ -1,0 +1,21 @@
+{
+  "workbench.colorTheme": "Default Dark Modern",
+  "editor.fontFamily": "'JetBrainsMono Nerd Font', 'JetBrains Mono', 'Noto Sans Mono', monospace",
+  "editor.fontSize": 13.5,
+  "terminal.integrated.defaultProfile.linux": "zsh",
+  "terminal.integrated.profiles.linux": {
+    "zsh": {
+      "path": "/usr/bin/zsh",
+      "args": ["-l"]
+    }
+  },
+  "terminal.integrated.fontFamily": "'JetBrainsMono Nerd Font', 'JetBrains Mono', 'Noto Sans Mono', monospace",
+  "terminal.integrated.env.linux": {
+    "CARGO_HOME": "/home/admin/.cargo",
+    "RUSTUP_HOME": "/home/admin/.rustup"
+  },
+  "rust-analyzer.server.path": "/home/admin/.cargo/bin/rust-analyzer",
+  "rust-analyzer.check.command": "clippy",
+  "files.autoSave": "afterDelay",
+  "telemetry.telemetryLevel": "off"
+}

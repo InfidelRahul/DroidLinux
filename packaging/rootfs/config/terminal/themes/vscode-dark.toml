@@ -1,0 +1,36 @@
+name = "VS Code Dark+"
+background = "#1E1E1E"
+foreground = "#D4D4D4"
+muted_foreground = "#858585"
+header_background = "#252526"
+tab_bar_background = "#202022"
+tab_active_background = "#1E1E1E"
+status_background = "#252526"
+border = "#343438"
+cursor = "#AEAFAD"
+cursor_text = "#1E1E1E"
+selection = "#264F78B8"
+search_match = "#613214B8"
+search_active = "#EA5C00D8"
+accent = "#0A84FF"
+success = "#4EC9B0"
+warning = "#DCDCAA"
+danger = "#F44747"
+ansi = [
+  "#1E1E1E",
+  "#F44747",
+  "#6A9955",
+  "#D7BA7D",
+  "#569CD6",
+  "#C586C0",
+  "#4EC9B0",
+  "#D4D4D4",
+  "#808080",
+  "#FF6B6B",
+  "#B5CEA8",
+  "#DCDCAA",
+  "#9CDCFE",
+  "#D69ADE",
+  "#4FC1FF",
+  "#FFFFFF",
+]

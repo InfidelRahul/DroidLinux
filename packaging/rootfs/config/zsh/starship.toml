@@ -1,0 +1,60 @@
+# Clean two-line Starship prompt (VS Code Dark+ palette).
+format = """
+$username$directory$git_branch$git_status$rust$python$nodejs$cmd_duration
+$character"""
+
+add_newline = false
+command_timeout = 800
+
+[username]
+show_always = true
+style_user = "bold #569CD6"
+style_root = "bold #F44747"
+format = "[$user]($style)  "
+
+[directory]
+truncation_length = 3
+truncate_to_repo = true
+style = "bold #9CDCFE"
+format = "[$path]($style)  "
+
+[git_branch]
+symbol = "git:("
+style = "#C586C0"
+format = "[$symbol$branch)]($style) "
+
+[git_status]
+style = "#DCDCAA"
+modified = "*"
+untracked = "?"
+staged = "+"
+deleted = "-"
+ahead = "↑${count}"
+behind = "↓${count}"
+diverged = "↕"
+format = "[$all_status$ahead_behind]($style) "
+
+[rust]
+symbol = "rs:"
+style = "#CE9178"
+format = "[$symbol$version]($style) "
+
+[python]
+symbol = "py:"
+style = "#4EC9B0"
+format = "[$symbol$version]($style) "
+
+[nodejs]
+symbol = "node:"
+style = "#6A9955"
+format = "[$symbol$version]($style) "
+
+[cmd_duration]
+min_time = 2000
+style = "#858585"
+format = "[$duration]($style)"
+
+[character]
+success_symbol = "[❯](bold #4EC9B0)"
+error_symbol = "[❯](bold #F44747)"
+vimcmd_symbol = "[❮](bold #DCDCAA)"

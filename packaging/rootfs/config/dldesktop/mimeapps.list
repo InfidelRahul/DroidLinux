@@ -1,0 +1,9 @@
+[Default Applications]
+text/html=google-chrome.desktop
+x-scheme-handler/http=google-chrome.desktop
+x-scheme-handler/https=google-chrome.desktop
+x-scheme-handler/about=google-chrome.desktop
+x-scheme-handler/unknown=google-chrome.desktop
+text/plain=org.dl.edit.desktop
+text/markdown=org.dl.edit.desktop
+inode/directory=org.dl.files.desktop

@@ -1,0 +1,14 @@
+# DLDesktop Native Developer Terminal configuration
+default_profile = "zsh"
+theme = "vscode-dark"
+font_family = "JetBrains Mono"
+font_size = 13.5
+font_weight = 400
+line_spacing = 1.38
+scrollback_lines = 10000
+cursor_style = "block"
+cursor_blink = false
+copy_on_select = false
+confirm_close_running = true
+show_status_bar = true
+background_opacity = 0.96

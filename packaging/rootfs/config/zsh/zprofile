@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Loaded for Zsh login shells.
+
+if [[ -f "$CARGO_HOME/env" ]]; then
+    # Cargo env helper respects typeset -U path set in .zshenv.
+    source "$CARGO_HOME/env"
+fi
+
+# Refresh deduplication after login scripts modify PATH.
+typeset -U path PATH
+export PATH

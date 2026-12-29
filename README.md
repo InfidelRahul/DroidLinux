@@ -27,6 +27,11 @@ DL/
 │   ├── android-jni/                # cdylib (libdesktop_host.so) JNI + DlCompositorServer + A11y bridge
 │   ├── gpu-host/                   # Vulkan capability probe/proxy (Path A Turnip/Zink, Path B fallback)
 │   └── preload-fastpath/           # Optional LD_PRELOAD userspace path/UID accelerator
+├── packaging/
+│   └── rootfs/                     # Modular Debian Stable (trixie) ARM64 rootfs builder (01–13)
+├── scripts/
+│   ├── build-libxkbcommon-android.sh
+│   └── pack-android-debs.sh        # Stages 10 verified guest .deb packages (excl. dl-compositor)
 ├── tests/
 │   ├── run_host_probe.sh           # Build & run Phase 0 probe
 │   ├── test_bash.sh                # Guest /bin/bash boot gate
