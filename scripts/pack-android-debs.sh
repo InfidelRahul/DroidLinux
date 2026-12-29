@@ -28,8 +28,9 @@ PACKED=0
 for deb in "$DEBS_DIR"/dl-*.deb; do
     [[ -f "$deb" ]] || continue
     base="$(basename "$deb")"
-    # Exclude standalone deps-only meta package; dl-desktop depends on the real packages.
-    [[ "$base" == dl-desktop-deps_* ]] && continue
+    # Exclude standalone deps-only meta package and standalone Linux compositor
+    # (Android hosts the shared compositor crate inside libdesktop_host.so).
+    [[ "$base" == dl-desktop-deps_* || "$base" == dl-compositor_* ]] && continue
 
     # Verify zero Android Bionic binaries inside arm64 packages.
     if [[ "$base" == *_arm64.deb ]] && command -v readelf >/dev/null 2>&1; then
