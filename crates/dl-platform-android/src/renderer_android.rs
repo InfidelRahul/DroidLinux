@@ -414,19 +414,10 @@ pub struct AndroidEglPresenter {
     window_textures: HashMap<ObjectId, WindowTex>,
     ahb_textures: HashMap<WindowId, RawAhbTex>,
     /// Persistent GL textures for `[top_bar, dock, overlay]` storing
-    /// `(tex_id, width, height, content_hash)` so frames reuse GPU textures
-    /// and skip redundant uploads when unchanged.
-    kit_layer_textures: [Option<(c_uint, usize, usize, u64)>; 3],
+    /// `(tex_id, rect, generation)` driven by O(1) structural chrome
+    /// generation tracking (zero full-buffer pixel hashing, exact geometry).
+    kit_layer_textures: [Option<(c_uint, Rect, u64)>; 3],
     tight_scratch: Vec<u8>,
-}
-
-fn fnv1a_bytes(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
 }
 
 fn to_clear_rgba(c: ColorRgba) -> (f32, f32, f32, f32) {
@@ -757,7 +748,7 @@ impl AndroidEglPresenter {
             unsafe {
                 self.clear_chrome_textures();
                 for slot in &mut self.kit_layer_textures {
-                    if let Some((tex_id, _, _, _)) = slot.take() {
+                    if let Some((tex_id, _, _)) = slot.take() {
                         (self.gl.delete_textures)(1, &tex_id);
                     }
                 }
@@ -1782,81 +1773,92 @@ impl AndroidEglPresenter {
 
             // Composite unified DLKit-backed Shell chrome (Top Bar, Dock, active overlay)
             // matching Linux EglPresenter and DRM/KMS backends (`T5.4`), reusing persistent
-            // GL textures per slot and skipping GPU uploads when layer bytes are unchanged.
-            let kit_layers = state.build_shell_kit_layers();
+            // GL textures per slot keyed by O(1) structural `shell_chrome_generation()`
+            // (zero full-buffer pixel hashing, zero redundant GPU uploads).
+            let gen = state.shell_chrome_generation();
+            let all_cached = self.kit_layer_textures[0].is_some_and(|(_, _, g)| g == gen)
+                && self.kit_layer_textures[1].is_some_and(|(_, _, g)| g == gen)
+                && self.kit_layer_textures[2].is_none_or(|(_, _, g)| g == gen);
+            let kit_layers = if all_cached {
+                None
+            } else {
+                Some(state.build_shell_kit_layers())
+            };
             if let Some(ref prog) = self.program {
                 let gl = &self.gl;
-                let slots = [
-                    Some(kit_layers.top_bar),
-                    Some(kit_layers.dock),
-                    kit_layers.overlay,
-                ];
-                for (slot_idx, opt_layer) in slots.into_iter().enumerate() {
-                    let Some((layer_rect, layer_canvas)) = opt_layer else {
-                        if let Some((old_tex, _, _, _)) = self.kit_layer_textures[slot_idx].take() {
-                            (gl.delete_textures)(1, &old_tex);
+                if let Some(kl) = kit_layers {
+                    let slots = [
+                        Some(kl.top_bar),
+                        Some(kl.dock),
+                        kl.overlay,
+                    ];
+                    for (slot_idx, opt_layer) in slots.into_iter().enumerate() {
+                        let Some((layer_rect, layer_canvas)) = opt_layer else {
+                            if let Some((old_tex, _, _)) = self.kit_layer_textures[slot_idx].take() {
+                                (gl.delete_textures)(1, &old_tex);
+                            }
+                            continue;
+                        };
+                        if layer_rect.width == 0 || layer_canvas.width() == 0 || layer_canvas.height() == 0 || layer_rect.height == 0 {
+                            continue;
                         }
-                        continue;
-                    };
-                    if layer_rect.width == 0 || layer_canvas.width() == 0 || layer_canvas.height() == 0 || layer_rect.height == 0 {
-                        continue;
+                        let lw = layer_canvas.width();
+                        let lh = layer_canvas.height();
+                        let tex_id = match self.kit_layer_textures[slot_idx] {
+                            Some((existing, er, egen))
+                                if er.width == layer_rect.width && er.height == layer_rect.height && egen == kl.generation =>
+                            {
+                                self.kit_layer_textures[slot_idx] = Some((existing, layer_rect, kl.generation));
+                                existing
+                            }
+                            Some((existing, _, _)) => {
+                                (gl.active_texture)(GL_TEXTURE0);
+                                (gl.bind_texture)(GL_TEXTURE_2D, existing);
+                                (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
+                                (gl.tex_image_2d)(
+                                    GL_TEXTURE_2D,
+                                    0,
+                                    GL_RGBA as c_int,
+                                    lw as c_int,
+                                    lh as c_int,
+                                    0,
+                                    GL_RGBA,
+                                    GL_UNSIGNED_BYTE,
+                                    layer_canvas.as_bytes().as_ptr() as *const c_void,
+                                );
+                                self.kit_layer_textures[slot_idx] = Some((existing, layer_rect, kl.generation));
+                                existing
+                            }
+                            None => {
+                                (gl.active_texture)(GL_TEXTURE0);
+                                let fresh = create_configured_texture(gl);
+                                (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
+                                (gl.tex_image_2d)(
+                                    GL_TEXTURE_2D,
+                                    0,
+                                    GL_RGBA as c_int,
+                                    lw as c_int,
+                                    lh as c_int,
+                                    0,
+                                    GL_RGBA,
+                                    GL_UNSIGNED_BYTE,
+                                    layer_canvas.as_bytes().as_ptr() as *const c_void,
+                                );
+                                self.kit_layer_textures[slot_idx] = Some((fresh, layer_rect, kl.generation));
+                                fresh
+                            }
+                        };
+                        let sx = (layer_rect.x as f32 * px_scale_x).round() / px_scale_x;
+                        let sy = (layer_rect.y as f32 * px_scale_y).round() / px_scale_y;
+                        Self::draw_quad(gl, prog, tex_id, sx, sy, layer_rect.width as f32, layer_rect.height as f32, 0);
                     }
-                    let lw = layer_canvas.width();
-                    let lh = layer_canvas.height();
-                    let hash = fnv1a_bytes(layer_canvas.as_bytes());
-                    let tex_id = match self.kit_layer_textures[slot_idx] {
-                        Some((existing, ew, eh, ehash)) if ew == lw && eh == lh && ehash == hash => {
-                            existing
-                        }
-                        Some((existing, _, _, _)) => {
-                            (gl.active_texture)(GL_TEXTURE0);
-                            (gl.bind_texture)(GL_TEXTURE_2D, existing);
-                            (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
-                            (gl.tex_image_2d)(
-                                GL_TEXTURE_2D,
-                                0,
-                                GL_RGBA as c_int,
-                                lw as c_int,
-                                lh as c_int,
-                                0,
-                                GL_RGBA,
-                                GL_UNSIGNED_BYTE,
-                                layer_canvas.as_bytes().as_ptr() as *const c_void,
-                            );
-                            self.kit_layer_textures[slot_idx] = Some((existing, lw, lh, hash));
-                            existing
-                        }
-                        None => {
-                            (gl.active_texture)(GL_TEXTURE0);
-                            let fresh = create_configured_texture(gl);
-                            (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
-                            (gl.tex_image_2d)(
-                                GL_TEXTURE_2D,
-                                0,
-                                GL_RGBA as c_int,
-                                lw as c_int,
-                                lh as c_int,
-                                0,
-                                GL_RGBA,
-                                GL_UNSIGNED_BYTE,
-                                layer_canvas.as_bytes().as_ptr() as *const c_void,
-                            );
-                            self.kit_layer_textures[slot_idx] = Some((fresh, lw, lh, hash));
-                            fresh
-                        }
-                    };
-                    let sx = (layer_rect.x as f32 * px_scale_x).round() / px_scale_x;
-                    let sy = (layer_rect.y as f32 * px_scale_y).round() / px_scale_y;
-                    Self::draw_quad(
-                        gl,
-                        prog,
-                        tex_id,
-                        sx,
-                        sy,
-                        layer_rect.width as f32,
-                        layer_rect.height as f32,
-                        0,
-                    );
+                } else {
+                    // Pure zero-upload fast path: draw cached persistent textures at exact saved rects.
+                    for (tex_id, layer_rect, _) in self.kit_layer_textures.into_iter().flatten() {
+                        let sx = (layer_rect.x as f32 * px_scale_x).round() / px_scale_x;
+                        let sy = (layer_rect.y as f32 * px_scale_y).round() / px_scale_y;
+                        Self::draw_quad(gl, prog, tex_id, sx, sy, layer_rect.width as f32, layer_rect.height as f32, 0);
+                    }
                 }
             }
 
