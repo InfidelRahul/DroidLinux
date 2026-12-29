@@ -153,6 +153,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
 
         surfaceContainer = findViewById(R.id.surfaceContainer)
         surfaceView = findViewById(R.id.desktopSurface)
+        surfaceView.contentDescription = "DLDesktop Wayland desktop display surface"
         guestImeView = findViewById(R.id.guestImeView)
         imeAccessoryBar = findViewById(R.id.imeAccessoryBar)
         guestImeView.inputHandler = inputHandler

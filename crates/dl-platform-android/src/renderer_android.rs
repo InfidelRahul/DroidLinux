@@ -413,7 +413,20 @@ pub struct AndroidEglPresenter {
     cache_gen: u64,
     window_textures: HashMap<ObjectId, WindowTex>,
     ahb_textures: HashMap<WindowId, RawAhbTex>,
+    /// Persistent GL textures for `[top_bar, dock, overlay]` storing
+    /// `(tex_id, width, height, content_hash)` so frames reuse GPU textures
+    /// and skip redundant uploads when unchanged.
+    kit_layer_textures: [Option<(c_uint, usize, usize, u64)>; 3],
     tight_scratch: Vec<u8>,
+}
+
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 fn to_clear_rgba(c: ColorRgba) -> (f32, f32, f32, f32) {
@@ -593,6 +606,7 @@ impl AndroidEglPresenter {
                 cache_gen: 0,
                 window_textures: HashMap::new(),
                 ahb_textures: HashMap::new(),
+                kit_layer_textures: [None, None, None],
                 tight_scratch: Vec::new(),
             })
         }
@@ -742,6 +756,11 @@ impl AndroidEglPresenter {
         if self.surface != EGL_NO_SURFACE {
             unsafe {
                 self.clear_chrome_textures();
+                for slot in &mut self.kit_layer_textures {
+                    if let Some((tex_id, _, _, _)) = slot.take() {
+                        (self.gl.delete_textures)(1, &tex_id);
+                    }
+                }
                 if let Some(wc) = self.wallpaper_cache.take() {
                     (self.gl.delete_textures)(1, &wc.tex_id);
                     if let Some(bt) = wc.blur_tex_id {
@@ -1762,35 +1781,70 @@ impl AndroidEglPresenter {
             }
 
             // Composite unified DLKit-backed Shell chrome (Top Bar, Dock, active overlay)
-            // matching Linux EglPresenter and DRM/KMS backends (`T5.4`).
+            // matching Linux EglPresenter and DRM/KMS backends (`T5.4`), reusing persistent
+            // GL textures per slot and skipping GPU uploads when layer bytes are unchanged.
             let kit_layers = state.build_shell_kit_layers();
             if let Some(ref prog) = self.program {
                 let gl = &self.gl;
-                for (layer_rect, layer_canvas) in [
+                let slots = [
                     Some(kit_layers.top_bar),
                     Some(kit_layers.dock),
                     kit_layers.overlay,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    if layer_rect.width == 0 || layer_rect.height == 0 {
+                ];
+                for (slot_idx, opt_layer) in slots.into_iter().enumerate() {
+                    let Some((layer_rect, layer_canvas)) = opt_layer else {
+                        if let Some((old_tex, _, _, _)) = self.kit_layer_textures[slot_idx].take() {
+                            (gl.delete_textures)(1, &old_tex);
+                        }
+                        continue;
+                    };
+                    if layer_rect.width == 0 || layer_canvas.width() == 0 || layer_canvas.height() == 0 || layer_rect.height == 0 {
                         continue;
                     }
-                    (gl.active_texture)(GL_TEXTURE0);
-                    let tex_id = create_configured_texture(gl);
-                    (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
-                    (gl.tex_image_2d)(
-                        GL_TEXTURE_2D,
-                        0,
-                        GL_RGBA as c_int,
-                        layer_canvas.width() as c_int,
-                        layer_canvas.height() as c_int,
-                        0,
-                        GL_RGBA,
-                        GL_UNSIGNED_BYTE,
-                        layer_canvas.as_bytes().as_ptr() as *const c_void,
-                    );
+                    let lw = layer_canvas.width();
+                    let lh = layer_canvas.height();
+                    let hash = fnv1a_bytes(layer_canvas.as_bytes());
+                    let tex_id = match self.kit_layer_textures[slot_idx] {
+                        Some((existing, ew, eh, ehash)) if ew == lw && eh == lh && ehash == hash => {
+                            existing
+                        }
+                        Some((existing, _, _, _)) => {
+                            (gl.active_texture)(GL_TEXTURE0);
+                            (gl.bind_texture)(GL_TEXTURE_2D, existing);
+                            (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
+                            (gl.tex_image_2d)(
+                                GL_TEXTURE_2D,
+                                0,
+                                GL_RGBA as c_int,
+                                lw as c_int,
+                                lh as c_int,
+                                0,
+                                GL_RGBA,
+                                GL_UNSIGNED_BYTE,
+                                layer_canvas.as_bytes().as_ptr() as *const c_void,
+                            );
+                            self.kit_layer_textures[slot_idx] = Some((existing, lw, lh, hash));
+                            existing
+                        }
+                        None => {
+                            (gl.active_texture)(GL_TEXTURE0);
+                            let fresh = create_configured_texture(gl);
+                            (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
+                            (gl.tex_image_2d)(
+                                GL_TEXTURE_2D,
+                                0,
+                                GL_RGBA as c_int,
+                                lw as c_int,
+                                lh as c_int,
+                                0,
+                                GL_RGBA,
+                                GL_UNSIGNED_BYTE,
+                                layer_canvas.as_bytes().as_ptr() as *const c_void,
+                            );
+                            self.kit_layer_textures[slot_idx] = Some((fresh, lw, lh, hash));
+                            fresh
+                        }
+                    };
                     let sx = (layer_rect.x as f32 * px_scale_x).round() / px_scale_x;
                     let sy = (layer_rect.y as f32 * px_scale_y).round() / px_scale_y;
                     Self::draw_quad(
@@ -1803,7 +1857,6 @@ impl AndroidEglPresenter {
                         layer_rect.height as f32,
                         0,
                     );
-                    (gl.delete_textures)(1, &tex_id);
                 }
             }
 
