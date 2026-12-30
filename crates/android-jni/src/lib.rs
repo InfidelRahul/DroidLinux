@@ -1013,3 +1013,31 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePerformA11yA
     let _ = (env, node_id, action, text_j);
     0
 }
+
+#[no_mangle]
+pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeVsyncNs(
+    _env: JNIEnv,
+    _cls: JObject,
+    frame_time_ns: i64,
+) {
+    #[cfg(feature = "dl-compositor")]
+    {
+        dl_host::vsync_ns(frame_time_ns);
+    }
+    #[cfg(not(feature = "dl-compositor"))]
+    let _ = frame_time_ns;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetGpuDiagnostics(
+    env: JNIEnv,
+    _cls: JObject,
+) -> JObject {
+    #[cfg(feature = "dl-compositor")]
+    {
+        let json = dl_host::gpu_diagnostics_json();
+        return string_to_jstring(env, &json);
+    }
+    #[cfg(not(feature = "dl-compositor"))]
+    string_to_jstring(env, "{}")
+}

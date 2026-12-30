@@ -33,6 +33,10 @@ object NativeBridge {
 
     external fun nativeVsync(frameTimeMs: Long)
 
+    external fun nativeVsyncNs(frameTimeNs: Long)
+
+    external fun nativeGetGpuDiagnostics(): String
+
     external fun nativeIsDlCompositor(): Boolean
 
     external fun nativePointerMotion(x: Double, y: Double)

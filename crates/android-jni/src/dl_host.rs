@@ -52,6 +52,7 @@ struct DlHostState {
     guest_clipboard: Arc<Mutex<Option<String>>>,
     shared_a11y: Arc<Mutex<Vec<dl_shell::kit_view::ShellA11yNode>>>,
     shared_a11y_gen: Arc<AtomicU64>,
+    gpu_diag_json: Arc<Mutex<String>>,
     frames: Arc<AtomicU64>,
     clients: Arc<AtomicU64>,
     sync_stop: Arc<AtomicBool>,
@@ -227,11 +228,13 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
     let frames = Arc::new(AtomicU64::new(0));
     let clients = Arc::new(AtomicU64::new(0));
     let guest_clipboard = Arc::new(Mutex::new(None));
+    let gpu_diag_json = Arc::new(Mutex::new(String::from("{}")));
     let log_path = format!("{run_dir}/wayland.log");
 
     let ev_frames = Arc::clone(&frames);
     let ev_clients = Arc::clone(&clients);
     let ev_clip = Arc::clone(&guest_clipboard);
+    let ev_diag = Arc::clone(&gpu_diag_json);
     let ev_log = log_path.clone();
     let ev_sock = PathBuf::from(format!("{run_dir}/dl-launcher.sock"));
     let on_event = Arc::new(move |ev: HostEvent| match ev {
@@ -294,6 +297,11 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
                     "dl.gpu dmabuf_import={dmabuf_import} modifiers={dmabuf_modifiers} ahb_interop={external_gpu_interop} explicit_sync={explicit_sync} formats={format_count} path_class={path_class}"
                 ),
             );
+        }
+        HostEvent::GpuDiagnosticsUpdated(json) => {
+            if let Ok(mut slot) = ev_diag.lock() {
+                *slot = json;
+            }
         }
         HostEvent::Error(err) => {
             append_diag(Some(&ev_log), &format!("dl.ERROR {err}"));
@@ -455,6 +463,7 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
         guest_clipboard,
         shared_a11y,
         shared_a11y_gen,
+        gpu_diag_json,
         frames,
         clients,
         sync_stop,
@@ -669,6 +678,22 @@ pub fn vsync(frame_time_ms: u32) {
             st.handle.notify_vsync(frame_time_ms);
         }
     }
+}
+
+pub fn vsync_ns(frame_time_ns: i64) {
+    if let Ok(guard) = DL_HOST.lock() {
+        if let Some(ref st) = *guard {
+            st.handle.notify_vsync_ns(frame_time_ns);
+        }
+    }
+}
+
+pub fn gpu_diagnostics_json() -> String {
+    DL_HOST
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|st| st.gpu_diag_json.lock().ok().map(|s| s.clone())))
+        .unwrap_or_else(|| "{}".to_string())
 }
 
 pub fn pointer_motion(x: f64, y: f64) {

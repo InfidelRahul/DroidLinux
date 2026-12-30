@@ -99,7 +99,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 vsyncRunning = false
                 return
             }
-            NativeBridge.nativeVsync(frameTimeNanos / 1_000_000L)
+            NativeBridge.nativeVsyncNs(frameTimeNanos)
             android.view.Choreographer.getInstance().postFrameCallback(this)
         }
     }

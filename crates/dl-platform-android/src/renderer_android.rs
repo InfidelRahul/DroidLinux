@@ -26,7 +26,11 @@ use smithay::wayland::viewporter::ViewportCachedState;
 
 use dl_compositor::chrome::{rasterize_span_to_canvas, span_bounds_and_key};
 use dl_compositor::DlCompositorState;
-use dl_graphics::{HORIZON_FRAG_GLES2 as FRAG_SRC, HORIZON_VERT_GLES2 as VERT_SRC};
+use dl_graphics::{
+    is_software_renderer_name, BufferFlowStage, DriverWorkaround, ExtendedRenderMetrics,
+    FramePacer, GpuBackendKind, GpuDiagnosticsReport, HORIZON_FRAG_GLES2 as FRAG_SRC,
+    HORIZON_VERT_GLES2 as VERT_SRC,
+};
 use crate::dmabuf_android::{AndroidZeroCopyCaps, DmabufAndroidApi, RawAhbTex};
 
 const RTLD_LAZY: c_int = 1;
@@ -47,8 +51,15 @@ const EGL_RENDERABLE_TYPE: c_int = 0x3040;
 const EGL_OPENGL_ES2_BIT: c_int = 0x0004;
 const EGL_HEIGHT: c_int = 0x3056;
 const EGL_WIDTH: c_int = 0x3057;
+const EGL_EXTENSIONS: c_int = 0x3055;
 const EGL_CONTEXT_CLIENT_VERSION: c_int = 0x3098;
+const EGL_CONTEXT_LOST: c_int = 0x300E;
 const EGL_NONE: c_int = 0x3038;
+
+const GL_VENDOR: c_uint = 0x1F00;
+const GL_RENDERER: c_uint = 0x1F01;
+const GL_VERSION: c_uint = 0x1F02;
+const GL_UNPACK_ROW_LENGTH: c_uint = 0x0CF2;
 
 const GL_COLOR_BUFFER_BIT: c_uint = 0x0000_4000;
 const GL_TRIANGLE_STRIP: c_uint = 0x0005;
@@ -111,6 +122,7 @@ unsafe fn sym<T>(handle: *mut c_void, name: &[u8]) -> Result<T, String> {
 struct EglApi {
     get_display: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     initialize: unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_uint,
+    query_string: Option<unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char>,
     choose_config:
         unsafe extern "C" fn(*mut c_void, *const c_int, *mut *mut c_void, c_int, *mut c_int) -> c_uint,
     create_context:
@@ -124,6 +136,9 @@ struct EglApi {
         unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> c_uint,
     query_surface: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *mut c_int) -> c_uint,
     swap_buffers: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_uint,
+    swap_buffers_with_damage:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_int, c_int) -> c_uint>,
+    presentation_time: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, i64) -> c_uint>,
     destroy_surface: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_uint,
     destroy_context: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_uint,
     terminate: unsafe extern "C" fn(*mut c_void) -> c_uint,
@@ -133,9 +148,29 @@ struct EglApi {
 impl EglApi {
     unsafe fn load() -> Result<Self, String> {
         let h = open_any(&[b"libEGL.so\0", b"libEGL.so.1\0"])?;
+        let get_proc_address: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void> =
+            sym(h, b"eglGetProcAddress\0").ok();
+        let query_string: Option<unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char> =
+            sym(h, b"eglQueryString\0").ok();
+        let load_opt = |name: &[u8]| -> Option<*mut c_void> {
+            get_proc_address
+                .and_then(|gp| {
+                    let p = gp(name.as_ptr() as *const c_char);
+                    (!p.is_null()).then_some(p)
+                })
+                .or_else(|| {
+                    let p = dlsym(h, name.as_ptr() as *const c_char);
+                    (!p.is_null()).then_some(p)
+                })
+        };
+        let swap_buffers_with_damage = load_opt(b"eglSwapBuffersWithDamageKHR\0")
+            .map(|p| core::mem::transmute_copy(&p));
+        let presentation_time = load_opt(b"eglPresentationTimeANDROID\0")
+            .map(|p| core::mem::transmute_copy(&p));
         Ok(Self {
             get_display: sym(h, b"eglGetDisplay\0")?,
             initialize: sym(h, b"eglInitialize\0")?,
+            query_string,
             choose_config: sym(h, b"eglChooseConfig\0")?,
             create_context: sym(h, b"eglCreateContext\0")?,
             create_window_surface: sym(h, b"eglCreateWindowSurface\0")?,
@@ -144,6 +179,8 @@ impl EglApi {
             make_current: sym(h, b"eglMakeCurrent\0")?,
             query_surface: sym(h, b"eglQuerySurface\0")?,
             swap_buffers: sym(h, b"eglSwapBuffers\0")?,
+            swap_buffers_with_damage,
+            presentation_time,
             destroy_surface: sym(h, b"eglDestroySurface\0")?,
             destroy_context: sym(h, b"eglDestroyContext\0")?,
             terminate: sym(h, b"eglTerminate\0")?,
@@ -204,6 +241,20 @@ struct GlesApi {
         c_uint,
         *const c_void,
     ),
+    tex_sub_image_2d: Option<
+        unsafe extern "C" fn(
+            c_uint,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_uint,
+            c_uint,
+            *const c_void,
+        ),
+    >,
+    get_string: Option<unsafe extern "C" fn(c_uint) -> *const c_char>,
     #[cfg(test)]
     read_pixels:
         unsafe extern "C" fn(c_int, c_int, c_int, c_int, c_uint, c_uint, *mut c_void),
@@ -253,6 +304,8 @@ impl GlesApi {
             tex_parameter_i: sym(h, b"glTexParameteri\0")?,
             pixel_store_i: sym(h, b"glPixelStorei\0")?,
             tex_image_2d: sym(h, b"glTexImage2D\0")?,
+            tex_sub_image_2d: sym(h, b"glTexSubImage2D\0").ok(),
+            get_string: sym(h, b"glGetString\0").ok(),
             #[cfg(test)]
             read_pixels: sym(h, b"glReadPixels\0")?,
         })
@@ -419,6 +472,19 @@ pub struct AndroidEglPresenter {
     /// generation tracking (zero full-buffer pixel hashing, exact geometry).
     kit_layer_textures: [Option<(c_uint, Rect, u64)>; 3],
     tight_scratch: Vec<u8>,
+    gl_vendor: String,
+    gl_renderer: String,
+    gl_version: String,
+    is_software: bool,
+    is_gles3: bool,
+    is_window_surface: bool,
+    has_swap_with_damage: bool,
+    has_buffer_age: bool,
+    has_presentation_time: bool,
+    dmabuf_format_count: usize,
+    pending_presentation_ns: Option<i64>,
+    metrics: ExtendedRenderMetrics,
+    frame_pacer: FramePacer,
 }
 
 fn to_clear_rgba(c: ColorRgba) -> (f32, f32, f32, f32) {
@@ -601,6 +667,19 @@ impl AndroidEglPresenter {
                 ahb_textures: HashMap::new(),
                 kit_layer_textures: [None, None, None],
                 tight_scratch: Vec::new(),
+                gl_vendor: String::new(),
+                gl_renderer: String::new(),
+                gl_version: String::new(),
+                is_software: false,
+                is_gles3: false,
+                is_window_surface: false,
+                has_swap_with_damage: false,
+                has_buffer_age: false,
+                has_presentation_time: false,
+                dmabuf_format_count: 0,
+                pending_presentation_ns: None,
+                metrics: ExtendedRenderMetrics::default(),
+                frame_pacer: FramePacer::default(),
             })
         }
     }
@@ -636,7 +715,7 @@ impl AndroidEglPresenter {
             let err = (self.egl.get_error)();
             return Err(format!("eglCreateWindowSurface failed (err=0x{err:x})"));
         }
-        self.bind_surface(surf)
+        self.bind_surface(surf, true)
     }
 
     #[cfg(test)]
@@ -648,22 +727,56 @@ impl AndroidEglPresenter {
             let err = unsafe { (self.egl.get_error)() };
             return Err(format!("eglCreatePbufferSurface failed (err=0x{err:x})"));
         }
-        unsafe { self.bind_surface(surf) }
+        unsafe { self.bind_surface(surf, false) }
     }
 
-    unsafe fn bind_surface(&mut self, surf: *mut c_void) -> Result<(), String> {
+    unsafe fn bind_surface(&mut self, surf: *mut c_void, is_window_surface: bool) -> Result<(), String> {
         if (self.egl.make_current)(self.display, surf, surf, self.context) == 0 {
             let err = (self.egl.get_error)();
             let _ = (self.egl.destroy_surface)(self.display, surf);
             return Err(format!("eglMakeCurrent failed (err=0x{err:x})"));
         }
         self.surface = surf;
+        self.is_window_surface = is_window_surface;
         if self.program.is_none() {
             self.program = Some(build_program(&self.gl)?);
         }
         if self.dmabuf_api.is_none() {
             self.dmabuf_api = Some(DmabufAndroidApi::probe(self.display));
         }
+        let egl_exts = self
+            .egl
+            .query_string
+            .and_then(|qs| {
+                let p = qs(self.display, EGL_EXTENSIONS);
+                (!p.is_null()).then(|| core::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        self.has_swap_with_damage = self.egl.swap_buffers_with_damage.is_some()
+            && egl_exts.split_whitespace().any(|e| e == "EGL_KHR_swap_buffers_with_damage");
+        self.has_buffer_age = egl_exts.split_whitespace().any(|e| e == "EGL_EXT_buffer_age");
+        self.has_presentation_time = self.egl.presentation_time.is_some()
+            && egl_exts.split_whitespace().any(|e| e == "EGL_ANDROID_presentation_time");
+        if let Some(gs) = self.gl.get_string {
+            let q = |k: c_uint| -> String {
+                let p = gs(k);
+                if p.is_null() {
+                    String::new()
+                } else {
+                    core::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
+            };
+            self.gl_vendor = q(GL_VENDOR);
+            self.gl_renderer = q(GL_RENDERER);
+            self.gl_version = q(GL_VERSION);
+            self.is_software = is_software_renderer_name(&self.gl_renderer);
+            self.is_gles3 = self.gl_version.contains("OpenGL ES 3.");
+        }
+        self.dmabuf_format_count = self
+            .dmabuf_api
+            .as_ref()
+            .map(|a| a.query_dmabuf_formats(self.display).len())
+            .unwrap_or(0);
         self.last_scene.clear();
         self.force_redraw = true;
         Ok(())
@@ -717,6 +830,10 @@ impl AndroidEglPresenter {
                 api.destroy_ahb_raw(self.display, old, self.gl.delete_textures);
             }
         }
+        self.metrics.zero_copy_imports = self.metrics.zero_copy_imports.saturating_add(1);
+        self.metrics
+            .flow
+            .record(BufferFlowStage::AppToCompositor, true, 0);
         self.force_redraw = true;
         Ok(acquire_waited)
     }
@@ -787,6 +904,7 @@ impl AndroidEglPresenter {
                 let _ = (self.egl.destroy_surface)(self.display, self.surface);
             }
             self.surface = EGL_NO_SURFACE;
+            self.is_window_surface = false;
             self.last_scene.clear();
         }
     }
@@ -1331,6 +1449,11 @@ impl AndroidEglPresenter {
                             wt.height = lh;
                             wt.swizzle = if opaque { 9 } else { 8 };
                             wt.buffer_id = Some(buf_id);
+                            self.metrics.zero_copy_imports =
+                                self.metrics.zero_copy_imports.saturating_add(1);
+                            self.metrics
+                                .flow
+                                .record(BufferFlowStage::AppToCompositor, true, 0);
                             return Some((
                                 wt.tex_id,
                                 base_x + (ox as f32) * scale,
@@ -1393,6 +1516,31 @@ impl AndroidEglPresenter {
                             GL_UNSIGNED_BYTE,
                             ptr.add(start) as *const c_void,
                         );
+                        self.metrics.flow.record(
+                            BufferFlowStage::AppToCompositor,
+                            false,
+                            (row_bytes * data.height as usize) as u64,
+                        );
+                    } else if self.is_gles3 && stride % 4 == 0 {
+                        // Zero-copy CPU unpack on GLES3+: avoid tight_scratch row-by-row memcpy.
+                        (self.gl.pixel_store_i)(GL_UNPACK_ROW_LENGTH, (stride / 4) as c_int);
+                        (self.gl.tex_image_2d)(
+                            GL_TEXTURE_2D,
+                            0,
+                            GL_RGBA as c_int,
+                            data.width,
+                            data.height,
+                            0,
+                            GL_RGBA,
+                            GL_UNSIGNED_BYTE,
+                            ptr.add(start) as *const c_void,
+                        );
+                        (self.gl.pixel_store_i)(GL_UNPACK_ROW_LENGTH, 0);
+                        self.metrics.flow.record(
+                            BufferFlowStage::AppToCompositor,
+                            false,
+                            (row_bytes * data.height as usize) as u64,
+                        );
                     } else {
                         let tight_len = row_bytes * (data.height as usize);
                         self.tight_scratch.resize(tight_len, 0);
@@ -1412,7 +1560,13 @@ impl AndroidEglPresenter {
                             GL_UNSIGNED_BYTE,
                             self.tight_scratch.as_ptr() as *const c_void,
                         );
+                        self.metrics.flow.record(
+                            BufferFlowStage::AppToCompositor,
+                            false,
+                            tight_len as u64,
+                        );
                     }
+                    self.metrics.cpu_shm_uploads = self.metrics.cpu_shm_uploads.saturating_add(1);
                     // Apply wp_viewporter destination/source size so fractional-scale clients render 1:1 native.
                     let (mut lw, mut lh) = ((data.width as f32) / buf_scale, (data.height as f32) / buf_scale);
                     if let Some(dst) = vp.dst {
@@ -1456,18 +1610,14 @@ impl AndroidEglPresenter {
             } else {
                 (w, h, 1.0, 1.0)
             };
-            let rounded_swizzle = if (scale - 1.0).abs() < 0.01 {
-                if swizzle == 1 || swizzle == 2 {
-                    (self.gl.uniform_2f)(prog.u_rect_size, dw, dh);
-                    (self.gl.uniform_1f)(prog.u_radius, corner_radius);
-                    swizzle + 5
-                } else if swizzle == 8 || swizzle == 9 {
-                    (self.gl.uniform_2f)(prog.u_rect_size, dw, dh);
-                    (self.gl.uniform_1f)(prog.u_radius, corner_radius);
-                    swizzle
-                } else {
-                    swizzle
-                }
+            let rounded_swizzle = if corner_radius > 0.5 && (swizzle == 1 || swizzle == 2) {
+                (self.gl.uniform_2f)(prog.u_rect_size, dw, dh);
+                (self.gl.uniform_1f)(prog.u_radius, corner_radius * scale);
+                swizzle + 5
+            } else if corner_radius > 0.5 && (swizzle == 8 || swizzle == 9) {
+                (self.gl.uniform_2f)(prog.u_rect_size, dw, dh);
+                (self.gl.uniform_1f)(prog.u_radius, corner_radius * scale);
+                swizzle
             } else {
                 swizzle
             };
@@ -1518,8 +1668,10 @@ impl AndroidEglPresenter {
         let kit_gen = state.shell_chrome_generation();
         let kit_changed = kit_gen != self.last_kit_gen;
         if !self.force_redraw && !surf_resized && !scene_changed && !opacity_changed && !surface_changed && !wp_changed && !kit_changed {
+            self.metrics.record_idle_skip();
             return Ok(false);
         }
+        let frame_start = std::time::Instant::now();
         if scene_changed || wp_changed {
             self.rebuild_layers(state, &scene, buf_scale);
             self.last_scene = scene;
@@ -1816,21 +1968,37 @@ impl AndroidEglPresenter {
                                 self.kit_layer_textures[slot_idx] = Some((existing, layer_rect, kl.generation));
                                 existing
                             }
-                            Some((existing, _, _)) => {
+                            Some((existing, er, _)) => {
                                 (gl.active_texture)(GL_TEXTURE0);
                                 (gl.bind_texture)(GL_TEXTURE_2D, existing);
                                 (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
-                                (gl.tex_image_2d)(
-                                    GL_TEXTURE_2D,
-                                    0,
-                                    GL_RGBA as c_int,
-                                    lw as c_int,
-                                    lh as c_int,
-                                    0,
-                                    GL_RGBA,
-                                    GL_UNSIGNED_BYTE,
-                                    layer_canvas.as_bytes().as_ptr() as *const c_void,
-                                );
+                                if let Some(sub) = gl.tex_sub_image_2d.filter(|_| {
+                                    er.width == layer_rect.width && er.height == layer_rect.height
+                                }) {
+                                    sub(
+                                        GL_TEXTURE_2D,
+                                        0,
+                                        0,
+                                        0,
+                                        lw as c_int,
+                                        lh as c_int,
+                                        GL_RGBA,
+                                        GL_UNSIGNED_BYTE,
+                                        layer_canvas.as_bytes().as_ptr() as *const c_void,
+                                    );
+                                } else {
+                                    (gl.tex_image_2d)(
+                                        GL_TEXTURE_2D,
+                                        0,
+                                        GL_RGBA as c_int,
+                                        lw as c_int,
+                                        lh as c_int,
+                                        0,
+                                        GL_RGBA,
+                                        GL_UNSIGNED_BYTE,
+                                        layer_canvas.as_bytes().as_ptr() as *const c_void,
+                                    );
+                                }
                                 self.kit_layer_textures[slot_idx] = Some((existing, layer_rect, kl.generation));
                                 existing
                             }
@@ -1882,10 +2050,50 @@ impl AndroidEglPresenter {
                 }
             });
 
-            if (self.egl.swap_buffers)(self.display, self.surface) == 0 {
+            let cpu_us = frame_start.elapsed().as_micros() as u64;
+            let swap_start = std::time::Instant::now();
+            // Both EGL_ANDROID_presentation_time and EGL_KHR_swap_buffers_with_damage
+            // are window-surface operations; on Adreno 830, calling
+            // eglSwapBuffersWithDamageKHR on a pbuffer segfaults and
+            // eglPresentationTimeANDROID returns EGL_BAD_SURFACE (0x300d).
+            if let (Some(pres_fn), Some(ts_ns)) =
+                (self.egl.presentation_time, self.pending_presentation_ns.take())
+            {
+                if self.is_window_surface && self.has_presentation_time {
+                    let _ = pres_fn(self.display, self.surface, ts_ns);
+                }
+            }
+            let swap_ok = if let Some(dmg_fn) = self
+                .egl
+                .swap_buffers_with_damage
+                .filter(|_| self.is_window_surface && self.has_swap_with_damage)
+            {
+                // Full-surface damage rect when EGL_EXT_buffer_age is absent
+                // and the full scene is redrawn on dirty frames (idle frames skip swap).
+                let dmg_rect = [0 as c_int, 0, vw, vh];
+                dmg_fn(self.display, self.surface, dmg_rect.as_ptr(), 1)
+            } else {
+                (self.egl.swap_buffers)(self.display, self.surface)
+            };
+            let submit_us = swap_start.elapsed().as_micros() as u64;
+            if swap_ok == 0 {
                 let err = (self.egl.get_error)();
+                if err == EGL_CONTEXT_LOST {
+                    self.metrics.context_losses = self.metrics.context_losses.saturating_add(1);
+                    self.detach_surface();
+                    self.force_redraw = true;
+                    return Err(String::from("EGL_CONTEXT_LOST (0x300e): cleared surface state for recovery"));
+                }
                 return Err(format!("eglSwapBuffers failed (err=0x{err:x})"));
             }
+            self.metrics
+                .record_submitted_frame(cpu_us, submit_us, self.frame_pacer.frame_budget_us());
+            if self.is_software {
+                self.metrics.fallback_frames = self.metrics.fallback_frames.saturating_add(1);
+            }
+            self.metrics
+                .flow
+                .record(BufferFlowStage::HostCompositor, !self.is_software, 0);
         }
         Ok(true)
     }
@@ -1933,8 +2141,94 @@ impl dl_compositor::PresenterBackend for AndroidEglPresenter {
             dmabuf_modifiers: zc.dmabuf_modifiers,
             external_gpu_buffer_interop: zc.ahb_interop,
             explicit_sync: zc.explicit_sync,
-            format_count: 0,
+            format_count: self.dmabuf_format_count,
         }
+    }
+
+    fn hardware_acceleration(&self) -> bool {
+        self.surface != EGL_NO_SURFACE && !self.is_software
+    }
+
+    fn blur_supported(&self) -> bool {
+        self.surface != EGL_NO_SURFACE && !self.is_software && self.program.is_some()
+    }
+
+    fn set_refresh_rate_mhz(&mut self, refresh_mhz: u32) {
+        self.frame_pacer.set_refresh_rate_mhz(refresh_mhz);
+    }
+
+    fn set_presentation_time_ns(&mut self, presentation_ns: Option<i64>) {
+        self.pending_presentation_ns = presentation_ns;
+    }
+
+    fn frame_metrics(&self) -> ExtendedRenderMetrics {
+        self.metrics
+    }
+
+    fn diagnostics(&self) -> GpuDiagnosticsReport {
+        let caps = self.caps();
+        let hw = self.hardware_acceleration();
+        let mut workarounds = Vec::new();
+        if !self.has_buffer_age {
+            workarounds.push(DriverWorkaround::DisableBufferAge.as_str().to_string());
+        }
+        if !caps.dmabuf_import {
+            workarounds.push(DriverWorkaround::NoEglDmabufImport.as_str().to_string());
+            workarounds.push(DriverWorkaround::SafeShmToolkitFallback.as_str().to_string());
+        }
+        let backend = if self.is_software {
+            GpuBackendKind::SoftwareLlvmpipe
+        } else if caps.external_gpu_buffer_interop {
+            GpuBackendKind::HostDirectGpu
+        } else {
+            GpuBackendKind::SoftwareCpu
+        };
+        let pres_mode = if self.has_swap_with_damage && self.has_presentation_time {
+            "egl-swap-damage+presentation-time"
+        } else if self.has_swap_with_damage {
+            "egl-swap-damage"
+        } else {
+            "egl-swap-buffers"
+        };
+        let has_ahb_client = !self.ahb_textures.is_empty();
+        let mut r = GpuDiagnosticsReport {
+            active_backend: backend.as_str().to_string(),
+            gpu_device: if self.gl_renderer.is_empty() {
+                "unknown".to_string()
+            } else {
+                self.gl_renderer.clone()
+            },
+            driver_name: self.gl_vendor.clone(),
+            driver_info: self.gl_version.clone(),
+            vulkan_version: "see-gpu-host-probe".to_string(),
+            gl_version: self.gl_version.clone(),
+            hardware_accelerated: hw,
+            blur_supported: self.blur_supported(),
+            dmabuf_import: caps.dmabuf_import,
+            dmabuf_modifiers: caps.dmabuf_modifiers,
+            external_buffer_interop: caps.external_gpu_buffer_interop,
+            explicit_sync: caps.explicit_sync,
+            swap_with_damage: self.has_swap_with_damage,
+            presentation_time: self.has_presentation_time,
+            presentation_mode: pres_mode.to_string(),
+            zero_copy_path: caps
+                .classify_buffer_path(has_ahb_client, false)
+                .as_str()
+                .to_string(),
+            refresh_mhz: self.frame_pacer.refresh_mhz(),
+            format_count: caps.format_count,
+            fallback_reason: if self.is_software {
+                Some("Android GL_RENDERER reported software rasterizer".to_string())
+            } else if !caps.dmabuf_import {
+                Some("EGL_EXT_image_dma_buf_import unavailable; wl_shm uses CPU upload, AHB uses zero-copy".to_string())
+            } else {
+                None
+            },
+            workarounds,
+            ..Default::default()
+        };
+        r.apply_metrics(&self.metrics);
+        r
     }
 
     fn query_dmabuf_formats(&self) -> Vec<DmabufFormat> {
@@ -2050,6 +2344,7 @@ mod tests {
         assert!(rendered);
         let zc = presenter.zero_copy_caps();
         let fmts = presenter.query_dmabuf_formats();
+        let diag = <AndroidEglPresenter as dl_compositor::PresenterBackend>::diagnostics(&presenter);
         eprintln!(
             "live EGL zero-copy probe: dmabuf_import={} modifiers={} ahb_interop={} explicit_sync={} formats={}",
             zc.dmabuf_import,
@@ -2058,6 +2353,27 @@ mod tests {
             zc.explicit_sync,
             fmts.len()
         );
+        eprintln!(
+            "live EGL diagnostics: device='{}' backend='{}' hw={} blur={} swap_dmg={} pres_time={} formats={} path='{}' submitted={} skipped={} workarounds={:?}",
+            diag.gpu_device,
+            diag.active_backend,
+            diag.hardware_accelerated,
+            diag.blur_supported,
+            diag.swap_with_damage,
+            diag.presentation_time,
+            diag.format_count,
+            diag.zero_copy_path,
+            diag.frames_submitted,
+            diag.frames_skipped_idle,
+            diag.workarounds,
+        );
+        assert_eq!(diag.format_count, fmts.len());
+        assert!(diag.frames_submitted >= 1);
+        assert!(!diag.gpu_device.is_empty() && diag.gpu_device != "unknown");
+        if !presenter.is_software {
+            assert!(diag.hardware_accelerated);
+            assert!(diag.blur_supported);
+        }
         assert!(
             presenter
                 .wallpaper_cache
@@ -2068,6 +2384,8 @@ mod tests {
         );
         let idle = presenter.render_scene(&state).expect("idle redraw skipped");
         assert!(!idle, "idle VSync must skip redundant GL/EGL redraws");
+        let diag_after = <AndroidEglPresenter as dl_compositor::PresenterBackend>::diagnostics(&presenter);
+        assert!(diag_after.frames_skipped_idle >= 1, "expected idle skip metric increment");
 
         let mut pixels = vec![0u8; 360 * 640 * 4];
         unsafe {
@@ -2212,6 +2530,9 @@ mod tests {
             .expect("import_ahb_frame_from_socket");
         let rendered = presenter.render_scene(&state).expect("render AHB scene");
         assert!(rendered, "AHB import must trigger compositor redraw");
+        let diag = <AndroidEglPresenter as dl_compositor::PresenterBackend>::diagnostics(&presenter);
+        assert!(diag.zero_copy_imports >= 1, "expected zero_copy_imports >= 1 in diagnostics");
+        assert_eq!(diag.zero_copy_path, "gpu-import-no-cpu-copy");
         let rel_fence = presenter.export_release_fence();
         if caps.explicit_sync {
             assert!(rel_fence.is_some(), "expected EGL_ANDROID_native_fence_sync release fence FD");
