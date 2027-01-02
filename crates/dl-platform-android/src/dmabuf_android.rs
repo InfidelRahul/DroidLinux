@@ -133,6 +133,9 @@ pub struct AndroidZeroCopyCaps {
     pub dmabuf_import: bool,
     pub dmabuf_modifiers: bool,
     pub ahb_interop: bool,
+    /// Reports `EGL_KHR_fence_sync` + `EGL_ANDROID_native_fence_sync`, enabling explicit
+    /// native `sync_file` fences on the `AHardwareBuffer` path. Wayland `Dmabuf` imports via
+    /// Smithay 0.7 do not carry an acquire fence FD and rely on implicit sync.
     pub explicit_sync: bool,
 }
 
@@ -855,6 +858,11 @@ impl DmabufAndroidApi {
     }
 
     /// Imports a Wayland `Dmabuf` directly into an `EGLImageKHR` bound to `tex_id` (zero-copy).
+    ///
+    /// Smithay 0.7's `Dmabuf` does not expose an explicit acquire fence FD (only implicit
+    /// reservation fences via `DmabufSource`), so Wayland DMA-BUF callers pass `None` and rely
+    /// on implicit sync. Explicit native `sync_file` fences are used on the `AHardwareBuffer`
+    /// path (`import_ahb_raw_checked` / `import_ahb_from_socket`).
     pub unsafe fn import_dmabuf_into_texture(
         &self,
         display: *mut c_void,

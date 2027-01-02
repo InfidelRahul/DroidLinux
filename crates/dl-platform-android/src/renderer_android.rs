@@ -54,8 +54,10 @@ const EGL_WIDTH: c_int = 0x3057;
 const EGL_EXTENSIONS: c_int = 0x3055;
 const EGL_CONTEXT_CLIENT_VERSION: c_int = 0x3098;
 const EGL_CONTEXT_LOST: c_int = 0x300E;
+const EGL_BUFFER_AGE_EXT: c_int = 0x313D;
 const EGL_NONE: c_int = 0x3038;
 
+const GL_NO_ERROR: c_uint = 0;
 const GL_VENDOR: c_uint = 0x1F00;
 const GL_RENDERER: c_uint = 0x1F01;
 const GL_VERSION: c_uint = 0x1F02;
@@ -255,6 +257,7 @@ struct GlesApi {
         ),
     >,
     get_string: Option<unsafe extern "C" fn(c_uint) -> *const c_char>,
+    get_error: Option<unsafe extern "C" fn() -> c_uint>,
     #[cfg(test)]
     read_pixels:
         unsafe extern "C" fn(c_int, c_int, c_int, c_int, c_uint, c_uint, *mut c_void),
@@ -306,6 +309,7 @@ impl GlesApi {
             tex_image_2d: sym(h, b"glTexImage2D\0")?,
             tex_sub_image_2d: sym(h, b"glTexSubImage2D\0").ok(),
             get_string: sym(h, b"glGetString\0").ok(),
+            get_error: sym(h, b"glGetError\0").ok(),
             #[cfg(test)]
             read_pixels: sym(h, b"glReadPixels\0")?,
         })
@@ -438,8 +442,97 @@ struct WindowTex {
     revision: u64,
     width: f32,
     height: f32,
+    tex_size: (i32, i32),
     swizzle: c_int,
+    y_inverted: bool,
     buffer_id: Option<ObjectId>,
+}
+
+struct DrawnSurface {
+    tex_id: c_uint,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    swizzle: c_int,
+    y_inverted: bool,
+    is_root: bool,
+    uploaded: bool,
+}
+
+/// Maps a logical vertical UV range `[0.0, v_clip]` to `(v0, v1)` for `HORIZON_VERT_GLES2`
+/// (`v_uv = u_uv_rect.xy + a_pos * u_uv_rect.zw`).
+/// For Y-inverted DMA-BUF buffers (`DmabufFlags::Y_INVERT`), `v = 1.0` is the visual top edge,
+/// so `[0.0, v_clip]` maps to `(1.0, 1.0 - v_clip)` (`(1.0, 0.0)` when unclipped).
+fn resolve_v_range(v_clip: f32, y_inverted: bool) -> (f32, f32) {
+    let v = v_clip.clamp(0.0, 1.0);
+    if y_inverted {
+        (1.0, 1.0 - v)
+    } else {
+        (0.0, v)
+    }
+}
+
+/// Unions two top-left physical `[x, y, w, h]` damage rects, ignoring empty rects.
+fn union_damage_rect(acc: Option<[i32; 4]>, next: [i32; 4]) -> Option<[i32; 4]> {
+    if next[2] <= 0 || next[3] <= 0 {
+        return acc;
+    }
+    let Some(a) = acc else {
+        return Some(next);
+    };
+    if a[2] <= 0 || a[3] <= 0 {
+        return Some(next);
+    }
+    let x0 = a[0].min(next[0]);
+    let y0 = a[1].min(next[1]);
+    let x1 = a[0].saturating_add(a[2]).max(next[0].saturating_add(next[2]));
+    let y1 = a[1].saturating_add(a[3]).max(next[1].saturating_add(next[3]));
+    Some([x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)])
+}
+
+/// Converts a top-left logical `Rect` to a clipped top-left physical `[x, y, w, h]` damage rect.
+fn logical_rect_to_px_damage(
+    rect: Rect,
+    px_scale_x: f32,
+    px_scale_y: f32,
+    vw: i32,
+    vh: i32,
+    pad_px: i32,
+) -> Option<[i32; 4]> {
+    if rect.width == 0 || rect.height == 0 || vw <= 0 || vh <= 0 {
+        return None;
+    }
+    let x0 = ((rect.x as f32 * px_scale_x).floor() as i32 - pad_px).clamp(0, vw);
+    let y0 = ((rect.y as f32 * px_scale_y).floor() as i32 - pad_px).clamp(0, vh);
+    let x1 = (((rect.x as f64 + rect.width as f64) * px_scale_x as f64).ceil() as i32 + pad_px)
+        .clamp(0, vw);
+    let y1 = (((rect.y as f64 + rect.height as f64) * px_scale_y as f64).ceil() as i32 + pad_px)
+        .clamp(0, vh);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some([x0, y0, x1 - x0, y1 - y0])
+    }
+}
+
+/// Converts a top-left physical `[x, y, w, h]` damage rect into bottom-left EGL coordinates
+/// for `eglSwapBuffersWithDamageKHR`, clamped to `[0, 0, vw, vh]`.
+fn damage_to_egl_rect(dmg: [i32; 4], vw: i32, vh: i32) -> [i32; 4] {
+    if vw <= 0 || vh <= 0 || dmg[2] <= 0 || dmg[3] <= 0 {
+        return [0, 0, vw.max(0), vh.max(0)];
+    }
+    let x0 = dmg[0].clamp(0, vw);
+    let y0_top = dmg[1].clamp(0, vh);
+    let x1 = dmg[0].saturating_add(dmg[2]).clamp(0, vw);
+    let y1_top = dmg[1].saturating_add(dmg[3]).clamp(0, vh);
+    let w = x1 - x0;
+    let h = y1_top - y0_top;
+    if w <= 0 || h <= 0 {
+        return [0, 0, vw, vh];
+    }
+    let egl_y = vh - y1_top;
+    [x0, egl_y, w, h]
 }
 
 pub struct AndroidEglPresenter {
@@ -461,6 +554,7 @@ pub struct AndroidEglPresenter {
     last_kit_gen: u64,
     last_surf_size: (c_int, c_int),
     force_redraw: bool,
+    pending_damage: Option<[i32; 4]>,
     wallpaper_cache: Option<WallpaperCache>,
     cached_layers: Vec<CachedLayer>,
     chrome_cache: HashMap<u64, ChromeTex>,
@@ -673,6 +767,7 @@ impl AndroidEglPresenter {
                 last_kit_gen: u64::MAX,
                 last_surf_size: (0, 0),
                 force_redraw: true,
+                pending_damage: None,
                 wallpaper_cache: None,
                 cached_layers: Vec::new(),
                 chrome_cache: HashMap::new(),
@@ -954,6 +1049,7 @@ impl AndroidEglPresenter {
             }
             self.surface = EGL_NO_SURFACE;
             self.is_window_surface = false;
+            self.pending_damage = None;
             self.last_scene.clear();
         }
     }
@@ -972,6 +1068,7 @@ impl AndroidEglPresenter {
         self.last_wallpaper_revision = u64::MAX;
         self.last_kit_gen = u64::MAX;
         self.last_surf_size = (0, 0);
+        self.pending_damage = None;
         self.force_redraw = true;
     }
 
@@ -1377,7 +1474,7 @@ impl AndroidEglPresenter {
         h: f32,
         swizzle: c_int,
     ) {
-        Self::draw_quad_uv(gl, prog, tex_id, x, y, w, h, 1.0, 1.0, swizzle);
+        Self::draw_quad_uv(gl, prog, tex_id, x, y, w, h, 1.0, 0.0, 1.0, swizzle);
     }
 
     unsafe fn draw_quad_uv(
@@ -1389,17 +1486,21 @@ impl AndroidEglPresenter {
         w: f32,
         h: f32,
         u1: f32,
+        v0: f32,
         v1: f32,
         swizzle: c_int,
     ) {
         (gl.active_texture)(GL_TEXTURE0);
         (gl.bind_texture)(GL_TEXTURE_2D, tex_id);
         (gl.uniform_4f)(prog.u_rect, x, y, w, h);
-        (gl.uniform_4f)(prog.u_uv_rect, 0.0, 0.0, u1, v1);
+        (gl.uniform_4f)(prog.u_uv_rect, 0.0, v0, u1, v1 - v0);
         (gl.uniform_1i)(prog.u_swizzle, swizzle);
         (gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
     }
 
+    /// Uploads dirty buffers for `surface` (and subsurfaces) and draws them.
+    /// Returns the logical bounding box `[x0, y0, x1, y1]` of any surface uploaded/imported
+    /// on this call, or `None` when every surface hit its cached texture.
     unsafe fn upload_and_draw_surface(
         &mut self,
         surface: &WlSurface,
@@ -1410,7 +1511,8 @@ impl AndroidEglPresenter {
         clip_dest: Option<Rect>,
         revisions: &HashMap<ObjectId, u64>,
         seen: &mut HashSet<ObjectId>,
-    ) {
+    ) -> Option<[f32; 4]> {
+        let root_id = surface.id();
         let mut nodes: Vec<(WlSurface, i32, i32)> = Vec::new();
         with_surface_tree_downward(
             surface,
@@ -1430,26 +1532,50 @@ impl AndroidEglPresenter {
 
         let prog = match self.program {
             Some(ref p) => p,
-            None => return,
+            None => return None,
         };
-        let mut drawn: Vec<(c_uint, f32, f32, f32, f32, c_int)> = Vec::new();
+        let mut drawn: Vec<DrawnSurface> = Vec::new();
 
         for (surf, ox, oy) in nodes {
             let obj_id = surf.id();
+            let is_root = obj_id == root_id;
             let rev = revisions.get(&obj_id).copied().unwrap_or(0);
-            if let Some(wt) = self.window_textures.get(&obj_id) {
-                if wt.revision == rev && rev != 0 {
-                    seen.insert(obj_id);
-                    drawn.push((
-                        wt.tex_id,
-                        base_x + (ox as f32) * scale,
-                        base_y + (oy as f32) * scale,
-                        wt.width * scale,
-                        wt.height * scale,
-                        wt.swizzle,
-                    ));
-                    continue;
+            let cache_hit = self.window_textures.get(&obj_id).and_then(|wt| {
+                if wt.revision != rev {
+                    return None;
                 }
+                let matches = if rev != 0 {
+                    true
+                } else {
+                    // Guard rev == 0 against per-frame re-upload churn when the already-uploaded
+                    // texture has valid dimensions and still matches the attached buffer ID.
+                    wt.width > 0.0
+                        && wt.height > 0.0
+                        && with_states(&surf, |states| {
+                            states
+                                .data_map
+                                .get::<RendererSurfaceStateUserData>()
+                                .and_then(|rs| rs.lock().ok())
+                                .and_then(|guard| guard.buffer().map(|b| b.id()))
+                                .is_some_and(|bid| wt.buffer_id.as_ref() == Some(&bid))
+                        })
+                };
+                matches.then_some(DrawnSurface {
+                    tex_id: wt.tex_id,
+                    x: base_x + (ox as f32) * scale,
+                    y: base_y + (oy as f32) * scale,
+                    w: wt.width * scale,
+                    h: wt.height * scale,
+                    swizzle: wt.swizzle,
+                    y_inverted: wt.y_inverted,
+                    is_root,
+                    uploaded: false,
+                })
+            });
+            if let Some(item) = cache_hit {
+                seen.insert(obj_id);
+                drawn.push(item);
+                continue;
             }
             let uploaded = with_states(&surf, |states| {
                 let vp = states.cached_state.get::<ViewportCachedState>().current().clone();
@@ -1469,6 +1595,7 @@ impl AndroidEglPresenter {
                 if let (Some(api), Ok(dmabuf)) = (self.dmabuf_api.as_ref(), get_dmabuf(buf)) {
                     if api.caps.dmabuf_import {
                         let dsz = dmabuf.size();
+                        let y_inverted = dmabuf.y_inverted();
                         let fourcc = dmabuf.format().code as u32;
                         let opaque = matches!(
                             fourcc,
@@ -1483,13 +1610,19 @@ impl AndroidEglPresenter {
                                 revision: u64::MAX,
                                 width: 0.0,
                                 height: 0.0,
+                                tex_size: (0, 0),
                                 swizzle: if opaque { 9 } else { 8 },
+                                y_inverted,
                                 buffer_id: Some(buf_id.clone()),
                             });
                         if !wt.egl_image.is_null() {
                             api.destroy_image(self.display, wt.egl_image);
                             wt.egl_image = core::ptr::null_mut();
                         }
+                        // Smithay 0.7's `Dmabuf` does not expose an explicit acquire fence FD
+                        // (only implicit reservation fences via `DmabufSource`), so DMA-BUF
+                        // imports use implicit sync (`acquire_fence_fd: None`). Explicit native
+                        // `sync_file` fences apply only to the `AHardwareBuffer` import path.
                         if let Ok(img) = api.import_dmabuf_into_texture(
                             self.display,
                             dmabuf,
@@ -1513,21 +1646,26 @@ impl AndroidEglPresenter {
                             wt.revision = rev;
                             wt.width = lw;
                             wt.height = lh;
+                            wt.tex_size = (dsz.w, dsz.h);
                             wt.swizzle = if opaque { 9 } else { 8 };
+                            wt.y_inverted = y_inverted;
                             wt.buffer_id = Some(buf_id);
                             self.metrics.zero_copy_imports =
                                 self.metrics.zero_copy_imports.saturating_add(1);
                             self.metrics
                                 .flow
                                 .record(BufferFlowStage::AppToCompositor, true, 0);
-                            return Some((
-                                wt.tex_id,
-                                base_x + (ox as f32) * scale,
-                                base_y + (oy as f32) * scale,
-                                lw * scale,
-                                lh * scale,
-                                wt.swizzle,
-                            ));
+                            return Some(DrawnSurface {
+                                tex_id: wt.tex_id,
+                                x: base_x + (ox as f32) * scale,
+                                y: base_y + (oy as f32) * scale,
+                                w: lw * scale,
+                                h: lh * scale,
+                                swizzle: wt.swizzle,
+                                y_inverted: wt.y_inverted,
+                                is_root,
+                                uploaded: true,
+                            });
                         }
                     }
                 }
@@ -1558,7 +1696,9 @@ impl AndroidEglPresenter {
                             revision: u64::MAX,
                             width: 0.0,
                             height: 0.0,
+                            tex_size: (0, 0),
                             swizzle,
+                            y_inverted: false,
                             buffer_id: Some(buf_id.clone()),
                         });
                     if !wt.egl_image.is_null() {
@@ -1568,6 +1708,17 @@ impl AndroidEglPresenter {
                         wt.egl_image = core::ptr::null_mut();
                     }
                     let tex_id = wt.tex_id;
+                    let prev_tex_size = wt.tex_size;
+                    let is_resize = prev_tex_size != (data.width, data.height);
+                    if is_resize {
+                        if let Some(get_err) = self.gl.get_error {
+                            for _ in 0..8 {
+                                if get_err() == GL_NO_ERROR {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     (self.gl.bind_texture)(GL_TEXTURE_2D, tex_id);
                     (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
                     if stride == row_bytes {
@@ -1632,6 +1783,18 @@ impl AndroidEglPresenter {
                             tight_len as u64,
                         );
                     }
+                    if is_resize {
+                        if let Some(get_err) = self.gl.get_error {
+                            let err = get_err();
+                            if err != GL_NO_ERROR {
+                                eprintln!(
+                                    "dl-platform-android: glTexImage2D resize failed for surface {:?} ({}x{} -> {}x{}, stride={}): GL err=0x{err:x}",
+                                    obj_id, prev_tex_size.0, prev_tex_size.1, data.width, data.height, data.stride
+                                );
+                                return None;
+                            }
+                        }
+                    }
                     self.metrics.cpu_shm_uploads = self.metrics.cpu_shm_uploads.saturating_add(1);
                     // Apply wp_viewporter destination/source size so fractional-scale clients render 1:1 native.
                     let (mut lw, mut lh) = ((data.width as f32) / buf_scale, (data.height as f32) / buf_scale);
@@ -1649,16 +1812,21 @@ impl AndroidEglPresenter {
                     wt.revision = rev;
                     wt.width = lw;
                     wt.height = lh;
+                    wt.tex_size = (data.width, data.height);
                     wt.swizzle = swizzle;
+                    wt.y_inverted = false;
                     wt.buffer_id = Some(buf_id);
-                    Some((
+                    Some(DrawnSurface {
                         tex_id,
-                        base_x + (ox as f32) * scale,
-                        base_y + (oy as f32) * scale,
-                        lw * scale,
-                        lh * scale,
+                        x: base_x + (ox as f32) * scale,
+                        y: base_y + (oy as f32) * scale,
+                        w: lw * scale,
+                        h: lh * scale,
                         swizzle,
-                    ))
+                        y_inverted: false,
+                        is_root,
+                        uploaded: true,
+                    })
                 });
                 res.ok().flatten()
             });
@@ -1668,27 +1836,66 @@ impl AndroidEglPresenter {
             }
         }
 
-        for (tex_id, x, y, w, h, swizzle) in drawn {
-            let (dw, dh, u1, v1) = if let Some(clip) = clip_dest {
-                let cw = w.min(clip.width as f32).max(1.0);
-                let ch = h.min(clip.height as f32).max(1.0);
-                (cw, ch, (cw / w.max(1.0)).clamp(0.0, 1.0), (ch / h.max(1.0)).clamp(0.0, 1.0))
+        let mut uploaded_bbox: Option<[f32; 4]> = None;
+        for item in drawn {
+            let (dw, dh, u1, v_clip) = if let Some(clip) = clip_dest {
+                if item.uploaded
+                    && item.is_root
+                    && ((clip.width as f32 - item.w).abs() > 1.0
+                        || (clip.height as f32 - item.h).abs() > 1.0)
+                {
+                    let dest_exceeds =
+                        clip.width as f32 > item.w + 1.0 || clip.height as f32 > item.h + 1.0;
+                    eprintln!(
+                        "dl-platform-android: surface size mismatch after upload (tex_id={}): surface={:.1}x{:.1} dest={}x{} dest_exceeds={dest_exceeds}",
+                        item.tex_id, item.w, item.h, clip.width, clip.height,
+                    );
+                }
+                let cw = item.w.min(clip.width as f32).max(1.0);
+                let ch = item.h.min(clip.height as f32).max(1.0);
+                (
+                    cw,
+                    ch,
+                    (cw / item.w.max(1.0)).clamp(0.0, 1.0),
+                    (ch / item.h.max(1.0)).clamp(0.0, 1.0),
+                )
             } else {
-                (w, h, 1.0, 1.0)
+                (item.w, item.h, 1.0, 1.0)
             };
-            let rounded_swizzle = if corner_radius > 0.5 && (swizzle == 1 || swizzle == 2) {
+            if item.uploaded {
+                let r = [item.x, item.y, item.x + dw, item.y + dh];
+                uploaded_bbox = Some(match uploaded_bbox {
+                    None => r,
+                    Some(b) => [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])],
+                });
+            }
+            let rounded_swizzle = if corner_radius > 0.5 && (item.swizzle == 1 || item.swizzle == 2) {
                 (self.gl.uniform_2f)(prog.u_rect_size, dw, dh);
                 (self.gl.uniform_1f)(prog.u_radius, corner_radius * scale);
-                swizzle + 5
-            } else if corner_radius > 0.5 && (swizzle == 8 || swizzle == 9) {
+                item.swizzle + 5
+            } else if corner_radius > 0.5 && (item.swizzle == 8 || item.swizzle == 9) {
                 (self.gl.uniform_2f)(prog.u_rect_size, dw, dh);
                 (self.gl.uniform_1f)(prog.u_radius, corner_radius * scale);
-                swizzle
+                item.swizzle
             } else {
-                swizzle
+                item.swizzle
             };
-            Self::draw_quad_uv(&self.gl, prog, tex_id, x, y, dw, dh, u1, v1, rounded_swizzle);
+            let (v0, v1) = resolve_v_range(v_clip, item.y_inverted);
+            Self::draw_quad_uv(
+                &self.gl,
+                prog,
+                item.tex_id,
+                item.x,
+                item.y,
+                dw,
+                dh,
+                u1,
+                v0,
+                v1,
+                rounded_swizzle,
+            );
         }
+        uploaded_bbox
     }
 
     /// Composites `dl-shell` chrome and real Wayland client windows onto the attached EGL surface.
@@ -1737,6 +1944,17 @@ impl AndroidEglPresenter {
             self.metrics.record_idle_skip();
             return Ok(false);
         }
+        let force_full_damage = self.force_redraw
+            || surf_resized
+            || scene_changed
+            || opacity_changed
+            || wp_changed
+            || !self.has_buffer_age;
+        self.pending_damage = if force_full_damage {
+            Some([0, 0, vw, vh])
+        } else {
+            None
+        };
         let frame_start = std::time::Instant::now();
         if scene_changed || wp_changed {
             self.rebuild_layers(state, &scene, buf_scale);
@@ -1952,6 +2170,7 @@ impl AndroidEglPresenter {
                                     dw,
                                     dh,
                                     1.0,
+                                    0.0,
                                     1.0,
                                     swizzle,
                                 );
@@ -1978,7 +2197,7 @@ impl AndroidEglPresenter {
                                     1.0
                                 };
                                 let wl_surf = top.wl_surface().clone();
-                                self.upload_and_draw_surface(
+                                if let Some(b) = self.upload_and_draw_surface(
                                     &wl_surf,
                                     wx,
                                     wy,
@@ -1987,7 +2206,26 @@ impl AndroidEglPresenter {
                                     if in_overview { None } else { Some(dest) },
                                     &state.surface_revisions,
                                     &mut seen_surfaces,
-                                );
+                                ) {
+                                    if !force_full_damage {
+                                        let ix0 = b[0].floor() as i32;
+                                        let iy0 = b[1].floor() as i32;
+                                        let ix1 = b[2].ceil() as i32;
+                                        let iy1 = b[3].ceil() as i32;
+                                        let dirty = Rect::new(
+                                            ix0,
+                                            iy0,
+                                            (ix1 - ix0).max(0) as u32,
+                                            (iy1 - iy0).max(0) as u32,
+                                        );
+                                        if let Some(d) = logical_rect_to_px_damage(
+                                            dirty, px_scale_x, px_scale_y, vw, vh, 2,
+                                        ) {
+                                            self.pending_damage =
+                                                union_damage_rect(self.pending_damage, d);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2017,7 +2255,15 @@ impl AndroidEglPresenter {
                     ];
                     for (slot_idx, opt_layer) in slots.into_iter().enumerate() {
                         let Some((layer_rect, layer_canvas)) = opt_layer else {
-                            if let Some((old_tex, _, _)) = self.kit_layer_textures[slot_idx].take() {
+                            if let Some((old_tex, old_rect, _)) = self.kit_layer_textures[slot_idx].take() {
+                                if !force_full_damage {
+                                    if let Some(d) = logical_rect_to_px_damage(
+                                        old_rect, px_scale_x, px_scale_y, vw, vh, 2,
+                                    ) {
+                                        self.pending_damage =
+                                            union_damage_rect(self.pending_damage, d);
+                                    }
+                                }
                                 (gl.delete_textures)(1, &old_tex);
                             }
                             continue;
@@ -2031,10 +2277,30 @@ impl AndroidEglPresenter {
                             Some((existing, er, egen))
                                 if er.width == layer_rect.width && er.height == layer_rect.height && egen == kl.generation =>
                             {
+                                if !force_full_damage && er != layer_rect {
+                                    for r in [er, layer_rect] {
+                                        if let Some(d) = logical_rect_to_px_damage(
+                                            r, px_scale_x, px_scale_y, vw, vh, 2,
+                                        ) {
+                                            self.pending_damage =
+                                                union_damage_rect(self.pending_damage, d);
+                                        }
+                                    }
+                                }
                                 self.kit_layer_textures[slot_idx] = Some((existing, layer_rect, kl.generation));
                                 existing
                             }
                             Some((existing, er, _)) => {
+                                if !force_full_damage {
+                                    for r in [er, layer_rect] {
+                                        if let Some(d) = logical_rect_to_px_damage(
+                                            r, px_scale_x, px_scale_y, vw, vh, 2,
+                                        ) {
+                                            self.pending_damage =
+                                                union_damage_rect(self.pending_damage, d);
+                                        }
+                                    }
+                                }
                                 (gl.active_texture)(GL_TEXTURE0);
                                 (gl.bind_texture)(GL_TEXTURE_2D, existing);
                                 (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
@@ -2069,6 +2335,14 @@ impl AndroidEglPresenter {
                                 existing
                             }
                             None => {
+                                if !force_full_damage {
+                                    if let Some(d) = logical_rect_to_px_damage(
+                                        layer_rect, px_scale_x, px_scale_y, vw, vh, 2,
+                                    ) {
+                                        self.pending_damage =
+                                            union_damage_rect(self.pending_damage, d);
+                                    }
+                                }
                                 (gl.active_texture)(GL_TEXTURE0);
                                 let fresh = create_configured_texture(gl);
                                 (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
@@ -2129,14 +2403,30 @@ impl AndroidEglPresenter {
                     let _ = pres_fn(self.display, self.surface, ts_ns);
                 }
             }
+            let frame_damage = self.pending_damage.take();
             let swap_ok = if let Some(dmg_fn) = self
                 .egl
                 .swap_buffers_with_damage
                 .filter(|_| self.is_window_surface && self.has_swap_with_damage)
             {
-                // Full-surface damage rect when EGL_EXT_buffer_age is absent
-                // and the full scene is redrawn on dirty frames (idle frames skip swap).
-                let dmg_rect = [0 as c_int, 0, vw, vh];
+                let mut buffer_age: c_int = 0;
+                let age_ok = self.has_buffer_age
+                    && (self.egl.query_surface)(
+                        self.display,
+                        self.surface,
+                        EGL_BUFFER_AGE_EXT,
+                        &mut buffer_age,
+                    ) != 0;
+                let dmg_rect = if age_ok && buffer_age > 0 {
+                    match frame_damage {
+                        Some(d) => damage_to_egl_rect(d, vw, vh),
+                        None => [0 as c_int, 0, vw, vh],
+                    }
+                } else {
+                    // Fall back to full-surface damage when force_redraw / full-scene change
+                    // occurred, EGL_EXT_buffer_age is absent, or buffer_age == 0.
+                    [0 as c_int, 0, vw, vh]
+                };
                 dmg_fn(self.display, self.surface, dmg_rect.as_ptr(), 1)
             } else {
                 (self.egl.swap_buffers)(self.display, self.surface)
@@ -2215,7 +2505,9 @@ impl dl_compositor::PresenterBackend for AndroidEglPresenter {
             dmabuf_import: zc.dmabuf_import,
             dmabuf_modifiers: zc.dmabuf_modifiers,
             external_gpu_buffer_interop: zc.ahb_interop,
-            explicit_sync: zc.explicit_sync,
+            // EGL_ANDROID_native_fence_sync provides explicit native sync_file fences only on
+            // the AHardwareBuffer path; Smithay 0.7 Dmabuf imports remain implicit sync.
+            explicit_sync: zc.explicit_sync && zc.ahb_interop,
             format_count: self.dmabuf_format_count,
         }
     }
@@ -2258,13 +2550,23 @@ impl dl_compositor::PresenterBackend for AndroidEglPresenter {
         } else {
             GpuBackendKind::SoftwareCpu
         };
-        let pres_mode = if self.has_swap_with_damage && self.has_presentation_time {
+        let base_pres = if self.has_swap_with_damage && self.has_presentation_time {
             "egl-swap-damage+presentation-time"
         } else if self.has_swap_with_damage {
             "egl-swap-damage"
         } else {
             "egl-swap-buffers"
         };
+        let sync_mode = if caps.explicit_sync && caps.dmabuf_import {
+            "ahb-explicit+dmabuf-implicit"
+        } else if caps.explicit_sync {
+            "ahb-explicit"
+        } else if caps.dmabuf_import {
+            "dmabuf-implicit"
+        } else {
+            "implicit"
+        };
+        let pres_mode = format!("{base_pres} ({sync_mode})");
         let has_ahb_client = !self.ahb_textures.is_empty();
         let mut r = GpuDiagnosticsReport {
             active_backend: backend.as_str().to_string(),
@@ -2285,7 +2587,7 @@ impl dl_compositor::PresenterBackend for AndroidEglPresenter {
             explicit_sync: caps.explicit_sync,
             swap_with_damage: self.has_swap_with_damage,
             presentation_time: self.has_presentation_time,
-            presentation_mode: pres_mode.to_string(),
+            presentation_mode: pres_mode,
             zero_copy_path: caps
                 .classify_buffer_path(has_ahb_client, false)
                 .as_str()
@@ -2332,6 +2634,51 @@ mod tests {
         SystemCapabilities,
     };
     use smithay::reexports::wayland_server::Display;
+
+    #[test]
+    fn dmabuf_y_inverted_uv_flip_and_damage_math() {
+        // Uninverted UV range stays anchored at v=0 -> v_clip.
+        assert_eq!(resolve_v_range(1.0, false), (0.0, 1.0));
+        assert_eq!(resolve_v_range(0.6, false), (0.0, 0.6));
+        assert_eq!(resolve_v_range(-0.2, false), (0.0, 0.0));
+        assert_eq!(resolve_v_range(1.4, false), (0.0, 1.0));
+
+        // Y-inverted UV range flips (0.0, 1.0) -> (1.0, 0.0) and keeps top anchored when clipped.
+        assert_eq!(resolve_v_range(1.0, true), (1.0, 0.0));
+        let (v0, v1) = resolve_v_range(0.6, true);
+        assert!((v0 - 1.0).abs() < 1e-6 && (v1 - 0.4).abs() < 1e-6);
+        assert!((v0 + 0.0 * (v1 - v0) - 1.0).abs() < 1e-6);
+        assert!((v0 + 1.0 * (v1 - v0) - 0.4).abs() < 1e-6);
+
+        // Damage rect union ignores empty rects and merges disjoint/overlapping bounds.
+        assert_eq!(union_damage_rect(None, [10, 20, 0, 5]), None);
+        let u1 = union_damage_rect(None, [10, 20, 100, 50]);
+        assert_eq!(u1, Some([10, 20, 100, 50]));
+        let u2 = union_damage_rect(u1, [50, 10, 120, 80]);
+        assert_eq!(u2, Some([10, 10, 160, 80]));
+        assert_eq!(union_damage_rect(u2, [0, 0, 0, 0]), u2);
+
+        // Logical rect -> clipped physical px damage with padding.
+        assert_eq!(
+            logical_rect_to_px_damage(Rect::new(0, 0, 0, 10), 2.0, 2.0, 1080, 2400, 2),
+            None
+        );
+        assert_eq!(
+            logical_rect_to_px_damage(Rect::new(10, 20, 100, 50), 1.5, 2.0, 1080, 2400, 2),
+            Some([13, 38, 154, 104])
+        );
+        assert_eq!(
+            logical_rect_to_px_damage(Rect::new(-5, -10, 600, 1300), 2.0, 2.0, 1080, 2400, 2),
+            Some([0, 0, 1080, 2400])
+        );
+
+        // Top-left physical damage -> bottom-left EGL swap damage conversion.
+        assert_eq!(damage_to_egl_rect([0, 0, 1080, 96], 1080, 2400), [0, 2304, 1080, 96]);
+        assert_eq!(damage_to_egl_rect([200, 2240, 680, 140], 1080, 2400), [200, 20, 680, 140]);
+        assert_eq!(damage_to_egl_rect([0, 0, 1080, 2400], 1080, 2400), [0, 0, 1080, 2400]);
+        assert_eq!(damage_to_egl_rect([-20, -10, 50, 60], 1080, 2400), [0, 2350, 30, 50]);
+        assert_eq!(damage_to_egl_rect([0, 0, 0, 0], 1080, 2400), [0, 0, 1080, 2400]);
+    }
 
     #[test]
     fn android_gles2_presenter_renders_shell_scene_to_pbuffer() {
