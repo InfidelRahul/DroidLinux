@@ -274,7 +274,18 @@ class DesktopService : Service() {
             val waylandTrace = File(rootfs.runDir, "wayland.log").apply { delete() }
             val sandboxTrace = File(rootfs.runDir, "sandbox.log").apply { delete() }
 
-            // 1. Start in-process Wayland compositor + AAudio + VA-API bridges
+            // 1. Enforce DLDesktop compositor ownership — never silently boot legacy fallback in production.
+            val isDlCompositor = runCatching { NativeBridge.nativeIsDlCompositor() }.getOrDefault(false)
+            if (!isDlCompositor) {
+                appendLog("[service] ERROR: libdesktop_host.so was not built with DLDesktop dl-compositor")
+                running = false
+                isRunning = false
+                activeOsName = ""
+                activeSeamless = false
+                return@execute
+            }
+
+            // Start in-process DLDesktop Wayland compositor + AAudio + VA-API bridges
             val hostOk = runCatching {
                 NativeBridge.nativeStartHost(runDir, width, height, refreshHz, seamless)
             }.getOrDefault(false)

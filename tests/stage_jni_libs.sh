@@ -11,13 +11,17 @@ JNI_DIR="$ROOT/android/app/src/main/jniLibs/arm64-v8a"
 mkdir -p "$JNI_DIR"
 
 echo "==> Building full DroidLinux workspace for $TARGET"
-EXTRA_FEATURES=()
-if [[ "$TARGET" == "aarch64-linux-android" && -f "$ROOT/../dl-desktop/target/android-deps/lib/libxkbcommon.a" ]]; then
-    echo "==> Enabling dl-compositor (found ../dl-desktop + libxkbcommon.a)"
+if [[ "$TARGET" == "aarch64-linux-android" ]]; then
+    if [[ ! -f "$ROOT/../dl-desktop/target/android-deps/lib/libxkbcommon.a" ]]; then
+        echo "ERROR: missing $ROOT/../dl-desktop/target/android-deps/lib/libxkbcommon.a" >&2
+        echo "       Production Android builds require DLDesktop's dl-compositor." >&2
+        echo "       Run ./scripts/build-libxkbcommon-android.sh first." >&2
+        exit 1
+    fi
+    echo "==> Using DLDesktop dl-compositor (default production backend)"
     export DL_XKBCOMMON_LIB_DIR="$ROOT/../dl-desktop/target/android-deps/lib"
-    EXTRA_FEATURES=(--features android-jni/dl-compositor)
 fi
-cargo build --release --workspace --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" "${EXTRA_FEATURES[@]}"
+cargo build --release --workspace --manifest-path "$ROOT/Cargo.toml" --target "$TARGET"
 
 cp "$OUT_DIR/libdesktop_host.so"     "$JNI_DIR/libdesktop_host.so"
 cp "$OUT_DIR/linuxshim"              "$JNI_DIR/liblinuxshim.so"

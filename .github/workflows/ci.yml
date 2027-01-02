@@ -99,7 +99,7 @@ jobs:
           CC="$CC_aarch64_linux_android" ./scripts/build-libxkbcommon-android.sh
           export DL_XKBCOMMON_LIB_DIR="$PWD/../dl-desktop/target/android-deps/lib"
           cargo check -p dl-platform-android --target aarch64-linux-android
-          cargo build --release -p android-jni --features android-jni/dl-compositor --target aarch64-linux-android
+          cargo build --release -p android-jni --target aarch64-linux-android
           cargo build --release -p shim-core -p host-probe -p gpu-host -p logind-shim --target aarch64-linux-android
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
           install -m 0755 target/aarch64-linux-android/release/libdesktop_host.so android/app/src/main/jniLibs/arm64-v8a/libdesktop_host.so
