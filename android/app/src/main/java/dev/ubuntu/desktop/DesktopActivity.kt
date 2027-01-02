@@ -828,6 +828,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
             "Clear Rootfs (Re-import Needed)",
             "Battery Optimization",
             "Host Probe Diagnostics",
+            "GPU Diagnostics",
             "Run Shell Command",
             "View Session Log",
         )
@@ -849,6 +850,15 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                     "Clear Rootfs (Re-import Needed)" -> confirmClearRootfs()
                     "Battery Optimization" -> requestBatteryOptimizationExemption()
                     "Host Probe Diagnostics" -> startActivity(Intent(this, HostProbeActivity::class.java))
+                    "GPU Diagnostics" -> {
+                        val json = runCatching { NativeBridge.nativeGetGpuDiagnostics() }
+                            .getOrElse { "ERROR: ${it.message}" }
+                        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                            .setTitle("GPU Diagnostics")
+                            .setMessage(json.ifBlank { "Unavailable (host compositor not started)" })
+                            .setPositiveButton("Close", null)
+                            .show()
+                    }
                     "Run Shell Command" -> showRunCommandDialog()
                     "View Session Log" -> showSessionLogDialog()
                     "Shut Down Desktop" -> shutdownDesktopSession()
