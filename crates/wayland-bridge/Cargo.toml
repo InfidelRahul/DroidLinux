@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "Wayland compositor, SO_PEERCRED guard, AAudio PCM bridge, and VA-API/AMediaCodec bridge for DroidLinux"
 
+[features]
+default = ["legacy-compositor"]
+legacy-compositor = []
+
 [lib]
 name = "wayland_bridge"
 path = "src/lib.rs"
@@ -13,3 +17,4 @@ path = "src/lib.rs"
 [[bin]]
 name = "wayland-bridge"
 path = "src/main.rs"
+required-features = ["legacy-compositor"]
