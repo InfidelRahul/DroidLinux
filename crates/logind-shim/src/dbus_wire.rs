@@ -13,6 +13,19 @@ pub const MSG_SIGNAL: u8 = 4;
 
 const SOL_SOCKET: i32 = 1;
 const SCM_RIGHTS: i32 = 1;
+const SO_PEERCRED: i32 = 17;
+
+pub const MAX_HEADER_FIELDS_BYTES: usize = 1024 * 1024; // 1 MiB
+pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+const MAX_AUTH_LINE_BYTES: usize = 4096;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct UCred {
+    pub pid: i32,
+    pub uid: u32,
+    pub gid: u32,
+}
 
 #[repr(C)]
 struct IoVec {
@@ -40,6 +53,14 @@ struct CmsgHdr {
 
 extern "C" {
     fn sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> isize;
+    fn getsockopt(
+        fd: i32,
+        level: i32,
+        optname: i32,
+        optval: *mut u8,
+        optlen: *mut u32,
+    ) -> i32;
+    fn geteuid() -> u32;
 }
 
 const FIELD_PATH: u8 = 1;
@@ -381,6 +402,19 @@ pub fn read_message<R: Read>(stream: &mut R) -> io::Result<DBusMessage> {
     let serial = u32::from_le_bytes([fixed[8], fixed[9], fixed[10], fixed[11]]);
     let fields_len = u32::from_le_bytes([fixed[12], fixed[13], fixed[14], fixed[15]]) as usize;
 
+    if fields_len > MAX_HEADER_FIELDS_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("D-Bus header fields length {fields_len} exceeds limit {MAX_HEADER_FIELDS_BYTES}"),
+        ));
+    }
+    if body_len > MAX_BODY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("D-Bus body length {body_len} exceeds limit {MAX_BODY_BYTES}"),
+        ));
+    }
+
     let pad = (8 - (fields_len % 8)) % 8;
     let mut hdr_buf = vec![0u8; fields_len + pad];
     stream.read_exact(&mut hdr_buf)?;
@@ -466,30 +500,185 @@ pub fn sasl_client_auth(stream: &mut UnixStream, uid: u32) -> io::Result<bool> {
     Ok(unix_fd_ok)
 }
 
+/// Query and verify kernel-attested `SO_PEERCRED` credentials (same effective UID or root).
+pub fn verify_peer_cred(stream: &UnixStream) -> io::Result<UCred> {
+    let mut cred = UCred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<UCred>() as u32;
+    let rc = unsafe {
+        getsockopt(
+            stream.as_raw_fd(),
+            SOL_SOCKET,
+            SO_PEERCRED,
+            &mut cred as *mut UCred as *mut u8,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != std::mem::size_of::<UCred>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected SO_PEERCRED size: {len}"),
+        ));
+    }
+    let my_uid = unsafe { geteuid() };
+    if cred.uid != my_uid && cred.uid != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("SO_PEERCRED uid mismatch: peer={} server={my_uid}", cred.uid),
+        ));
+    }
+    Ok(cred)
+}
+
+/// Decode D-Bus SASL `EXTERNAL` hex-encoded decimal UID bytes.
+pub fn decode_hex_uid(hex: &str) -> io::Result<u32> {
+    let hex = hex.trim();
+    if hex.is_empty() || hex.len() > 64 || hex.len() % 2 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid hex-encoded SASL EXTERNAL uid",
+        ));
+    }
+    let bytes = hex.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i < bytes.len() {
+        let pair = std::str::from_utf8(&bytes[i..i + 2]).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "non-utf8 hex uid")
+        })?;
+        let b = u8::from_str_radix(pair, 16).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "bad hex digit in uid")
+        })?;
+        decoded.push(b);
+        i += 2;
+    }
+    let s = std::str::from_utf8(&decoded).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "non-utf8 decoded uid")
+    })?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "non-decimal decoded uid",
+        ));
+    }
+    s.parse::<u32>().map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "uid overflow")
+    })
+}
+
+/// Read a single unbuffered SASL line so pipelined bytes after `BEGIN\r\n` remain unread.
+pub fn read_auth_line(stream: &mut UnixStream) -> io::Result<Option<String>> {
+    let mut buf = Vec::with_capacity(64);
+    let mut b = [0u8; 1];
+    loop {
+        match stream.read(&mut b) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            Ok(_) => {
+                buf.push(b[0]);
+                if b[0] == b'\n' {
+                    break;
+                }
+                if buf.len() >= MAX_AUTH_LINE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "SASL auth line too long",
+                    ));
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 /// Perform server-side D-Bus SASL `EXTERNAL` handshake for standalone `--listen` mode.
-pub fn sasl_server_auth(stream: &mut UnixStream) -> io::Result<()> {
+/// Verifies `SO_PEERCRED` (same effective UID or root), checks any provided `EXTERNAL`
+/// hex UID against the kernel-attested peer UID, and returns `true` if `NEGOTIATE_UNIX_FD`
+/// succeeded (`AGREE_UNIX_FD`).
+pub fn sasl_server_auth(stream: &mut UnixStream) -> io::Result<bool> {
+    let peer = verify_peer_cred(stream)?;
     let mut nul = [0u8; 1];
     stream.read_exact(&mut nul)?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
+    if nul[0] != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing SASL NUL byte",
+        ));
+    }
+    let mut authenticated = false;
+    let mut awaiting_data = false;
+    let mut unix_fd_negotiated = false;
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
+        let Some(line) = read_auth_line(stream)? else {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "auth closed"));
-        }
+        };
         let trimmed = line.trim();
-        if trimmed.starts_with("AUTH") {
-            stream.write_all(b"OK 64726f69646c696e75786c6f67696e31\r\n")?;
-            stream.flush()?;
+        if trimmed == "AUTH EXTERNAL" {
+            awaiting_data = true;
+            authenticated = false;
+            unix_fd_negotiated = false;
+            stream.write_all(b"DATA\r\n")?;
+        } else if let Some(hex) = trimmed.strip_prefix("AUTH EXTERNAL ") {
+            awaiting_data = false;
+            unix_fd_negotiated = false;
+            if matches!(decode_hex_uid(hex), Ok(uid) if uid == peer.uid) {
+                authenticated = true;
+                stream.write_all(b"OK 64726f69646c696e75786c6f67696e31\r\n")?;
+            } else {
+                authenticated = false;
+                stream.write_all(b"REJECTED EXTERNAL\r\n")?;
+            }
+        } else if trimmed == "DATA" {
+            if awaiting_data {
+                awaiting_data = false;
+                authenticated = true;
+                stream.write_all(b"OK 64726f69646c696e75786c6f67696e31\r\n")?;
+            } else {
+                stream.write_all(b"REJECTED EXTERNAL\r\n")?;
+            }
+        } else if let Some(hex) = trimmed.strip_prefix("DATA ") {
+            if awaiting_data && matches!(decode_hex_uid(hex), Ok(uid) if uid == peer.uid) {
+                awaiting_data = false;
+                authenticated = true;
+                stream.write_all(b"OK 64726f69646c696e75786c6f67696e31\r\n")?;
+            } else {
+                awaiting_data = false;
+                authenticated = false;
+                stream.write_all(b"REJECTED EXTERNAL\r\n")?;
+            }
         } else if trimmed == "NEGOTIATE_UNIX_FD" {
-            stream.write_all(b"ERROR\r\n")?;
-            stream.flush()?;
+            if authenticated {
+                unix_fd_negotiated = true;
+                stream.write_all(b"AGREE_UNIX_FD\r\n")?;
+            } else {
+                stream.write_all(b"ERROR\r\n")?;
+            }
         } else if trimmed == "BEGIN" {
-            return Ok(());
+            if authenticated {
+                stream.flush()?;
+                return Ok(unix_fd_negotiated);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SASL BEGIN before successful EXTERNAL auth",
+            ));
         } else {
+            awaiting_data = false;
+            authenticated = false;
             stream.write_all(b"REJECTED EXTERNAL\r\n")?;
-            stream.flush()?;
         }
+        stream.flush()?;
     }
 }

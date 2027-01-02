@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 
 use crate::dbus_wire::{
-    send_message, DBusMessage, Reader, Writer, MSG_ERROR, MSG_METHOD_CALL, MSG_METHOD_RETURN,
+    decode_hex_uid, read_auth_line, send_message, verify_peer_cred, DBusMessage, Reader, Writer,
+    MAX_BODY_BYTES, MAX_HEADER_FIELDS_BYTES, MSG_ERROR, MSG_METHOD_CALL, MSG_METHOD_RETURN,
     MSG_SIGNAL,
 };
 
@@ -128,6 +129,18 @@ fn read_message_drain_fds(stream: &UnixStream) -> io::Result<DBusMessage> {
     let body_len = u32::from_le_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]) as usize;
     let serial = u32::from_le_bytes([fixed[8], fixed[9], fixed[10], fixed[11]]);
     let fields_len = u32::from_le_bytes([fixed[12], fixed[13], fixed[14], fixed[15]]) as usize;
+    if fields_len > MAX_HEADER_FIELDS_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("D-Bus header fields length {fields_len} exceeds limit {MAX_HEADER_FIELDS_BYTES}"),
+        ));
+    }
+    if body_len > MAX_BODY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("D-Bus body length {body_len} exceeds limit {MAX_BODY_BYTES}"),
+        ));
+    }
     let pad = (8 - (fields_len % 8)) % 8;
     let mut hdr_buf = vec![0u8; fields_len + pad];
     recv_exact_drain_fds(stream, &mut hdr_buf)?;
@@ -182,65 +195,78 @@ const SERVER_GUID: &str = "64726f69646c696e757873636f706531";
 
 static NEXT_JOB_ID: AtomicU32 = AtomicU32::new(1);
 
-fn read_auth_line(stream: &mut UnixStream) -> io::Result<Option<String>> {
-    let mut buf = Vec::with_capacity(64);
-    let mut b = [0u8; 1];
-    loop {
-        match stream.read(&mut b) {
-            Ok(0) => {
-                if buf.is_empty() {
-                    return Ok(None);
-                }
-                break;
-            }
-            Ok(_) => {
-                buf.push(b[0]);
-                if b[0] == b'\n' || buf.len() >= 4096 {
-                    break;
-                }
-            }
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
-}
-
-/// Unbuffered server-side SASL handshake handling `sd-bus`'s pipelined
+/// Unbuffered server-side SASL `EXTERNAL` handshake enforcing `SO_PEERCRED`
+/// (same effective UID or root) and handling `sd-bus`'s pipelined
 /// `AUTH EXTERNAL\r\nDATA\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n` sequence.
-/// Rejects `NEGOTIATE_UNIX_FD` so callers pass `PIDs` inline without `SCM_RIGHTS`.
+/// Replies `AGREE_UNIX_FD` so `systemd-run` completes negotiation; any
+/// `SCM_RIGHTS` PIDFDs sent on the socket are drained and closed on receive.
 fn sasl_peer_auth(stream: &mut UnixStream) -> io::Result<()> {
+    let peer = verify_peer_cred(stream)?;
     let mut nul = [0u8; 1];
     stream.read_exact(&mut nul)?;
+    if nul[0] != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing SASL NUL byte",
+        ));
+    }
     let mut awaiting_data = false;
+    let mut authenticated = false;
     loop {
         let Some(line) = read_auth_line(stream)? else {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "auth closed"));
         };
         let trimmed = line.trim();
-        if trimmed == "AUTH" {
-            awaiting_data = false;
-            stream.write_all(b"REJECTED EXTERNAL ANONYMOUS\r\n")?;
-        } else if trimmed == "AUTH EXTERNAL" {
+        if trimmed == "AUTH EXTERNAL" {
             awaiting_data = true;
+            authenticated = false;
             stream.write_all(b"DATA\r\n")?;
-        } else if trimmed.starts_with("AUTH EXTERNAL ") || trimmed.starts_with("AUTH ANONYMOUS") {
+        } else if let Some(hex) = trimmed.strip_prefix("AUTH EXTERNAL ") {
             awaiting_data = false;
-            stream.write_all(format!("OK {SERVER_GUID}\r\n").as_bytes())?;
-        } else if trimmed == "DATA" || trimmed.starts_with("DATA ") {
-            if awaiting_data {
-                awaiting_data = false;
+            if matches!(decode_hex_uid(hex), Ok(uid) if uid == peer.uid) {
+                authenticated = true;
                 stream.write_all(format!("OK {SERVER_GUID}\r\n").as_bytes())?;
             } else {
-                stream.write_all(b"REJECTED EXTERNAL ANONYMOUS\r\n")?;
+                authenticated = false;
+                stream.write_all(b"REJECTED EXTERNAL\r\n")?;
+            }
+        } else if trimmed == "DATA" {
+            if awaiting_data {
+                awaiting_data = false;
+                authenticated = true;
+                stream.write_all(format!("OK {SERVER_GUID}\r\n").as_bytes())?;
+            } else {
+                stream.write_all(b"REJECTED EXTERNAL\r\n")?;
+            }
+        } else if let Some(hex) = trimmed.strip_prefix("DATA ") {
+            if awaiting_data && matches!(decode_hex_uid(hex), Ok(uid) if uid == peer.uid) {
+                awaiting_data = false;
+                authenticated = true;
+                stream.write_all(format!("OK {SERVER_GUID}\r\n").as_bytes())?;
+            } else {
+                awaiting_data = false;
+                authenticated = false;
+                stream.write_all(b"REJECTED EXTERNAL\r\n")?;
             }
         } else if trimmed == "NEGOTIATE_UNIX_FD" {
-            stream.write_all(b"AGREE_UNIX_FD\r\n")?;
+            if authenticated {
+                stream.write_all(b"AGREE_UNIX_FD\r\n")?;
+            } else {
+                stream.write_all(b"ERROR\r\n")?;
+            }
         } else if trimmed == "BEGIN" {
-            stream.flush()?;
-            return Ok(());
+            if authenticated {
+                stream.flush()?;
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SASL BEGIN before successful EXTERNAL auth",
+            ));
         } else {
-            stream.write_all(b"REJECTED EXTERNAL ANONYMOUS\r\n")?;
+            awaiting_data = false;
+            authenticated = false;
+            stream.write_all(b"REJECTED EXTERNAL\r\n")?;
         }
         stream.flush()?;
     }

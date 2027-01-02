@@ -579,7 +579,11 @@ fn handle_properties_get_all(state: &LoginState, req: &DBusMessage, path: &str) 
     reply_ok(state, req, "a{sv}", w.buf, Vec::new())
 }
 
-fn handle_create_session(state: &LoginState, req: &DBusMessage) -> DispatchResult {
+fn handle_create_session(
+    state: &LoginState,
+    req: &DBusMessage,
+    unix_fd_negotiated: bool,
+) -> DispatchResult {
     let mut r = Reader::new(&req.body);
     let parsed = (|| -> io::Result<(u32, u32, String, String, String, String, u32, bool)> {
         let uid = r.read_u32()?;
@@ -614,7 +618,7 @@ fn handle_create_session(state: &LoginState, req: &DBusMessage) -> DispatchResul
         }
     };
 
-    if !state.unix_fd_negotiated.load(Ordering::Relaxed) {
+    if !unix_fd_negotiated {
         return DispatchResult {
             reply: Some(reply_err(
                 state,
@@ -777,6 +781,18 @@ fn set_session_locked(state: &LoginState, id: Option<&str>, locked: bool) {
 }
 
 fn dispatch(state: &LoginState, req: &DBusMessage) -> DispatchResult {
+    dispatch_with_unix_fd(
+        state,
+        req,
+        state.unix_fd_negotiated.load(Ordering::Relaxed),
+    )
+}
+
+fn dispatch_with_unix_fd(
+    state: &LoginState,
+    req: &DBusMessage,
+    unix_fd_negotiated: bool,
+) -> DispatchResult {
     let empty = DispatchResult {
         reply: None,
         signals: Vec::new(),
@@ -852,7 +868,9 @@ fn dispatch(state: &LoginState, req: &DBusMessage) -> DispatchResult {
     }
 
     match (path, iface, member) {
-        (PATH_MANAGER, IFACE_MANAGER, "CreateSession") => handle_create_session(state, req),
+        (PATH_MANAGER, IFACE_MANAGER, "CreateSession") => {
+            handle_create_session(state, req, unix_fd_negotiated)
+        }
         (PATH_MANAGER, IFACE_MANAGER, "ReleaseSession") => handle_release_session(state, req),
         (PATH_MANAGER, IFACE_MANAGER, "GetSession") => {
             let mut r = Reader::new(&req.body);
@@ -1053,7 +1071,7 @@ fn serve_bus_connection(mut stream: UnixStream, state: Arc<LoginState>) -> io::R
 }
 
 fn serve_standalone_client(mut stream: UnixStream, state: Arc<LoginState>) -> io::Result<()> {
-    sasl_server_auth(&mut stream)?;
+    let unix_fd_ok = sasl_server_auth(&mut stream)?;
     loop {
         let msg = read_message(&mut stream)?;
         if msg.destination.as_deref() == Some("org.freedesktop.DBus")
@@ -1065,7 +1083,7 @@ fn serve_standalone_client(mut stream: UnixStream, state: Arc<LoginState>) -> io
             send_message(&mut stream, &reply)?;
             continue;
         }
-        let res = dispatch(&state, &msg);
+        let res = dispatch_with_unix_fd(&state, &msg, unix_fd_ok);
         send_dispatch_result(&mut stream, res)?;
     }
 }
