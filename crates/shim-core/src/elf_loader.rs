@@ -73,10 +73,16 @@ impl LoaderState {
         }
     }
 
-    fn record_next(&mut self, addr: usize, len: usize) {
-        if self.next_count < MAX_TRACKED_RANGES && len > 0 {
+    fn record_next(&mut self, addr: usize, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        if self.next_count < MAX_TRACKED_RANGES {
             self.next_ranges[self.next_count] = MappedRange { addr, len };
             self.next_count += 1;
+            true
+        } else {
+            false
         }
     }
 
@@ -154,8 +160,221 @@ fn align_down(v: usize, page_size: usize) -> usize {
 }
 
 #[inline]
-fn align_up(v: usize, page_size: usize) -> usize {
-    (v.saturating_add(page_size - 1)) & !(page_size - 1)
+fn align_up_checked(v: usize, page_size: usize) -> Option<usize> {
+    v.checked_add(page_size - 1).map(|x| x & !(page_size - 1))
+}
+
+#[inline]
+fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+fn range_covered_by_prev(start: usize, end: usize, prev: &[MappedRange]) -> bool {
+    let mut cur = start;
+    while cur < end {
+        let mut best_end = cur;
+        let mut i = 0;
+        while i < prev.len() {
+            let p = prev[i];
+            if p.len > 0 {
+                let p_end = p.addr.saturating_add(p.len);
+                if p.addr <= cur && p_end > best_end {
+                    best_end = p_end;
+                }
+            }
+            i += 1;
+        }
+        if best_end == cur {
+            return false;
+        }
+        cur = best_end;
+    }
+    true
+}
+
+#[inline]
+fn hex_digit(b: u8) -> Option<usize> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as usize),
+        b'a'..=b'f' => Some((b - b'a' + 10) as usize),
+        b'A'..=b'F' => Some((b - b'A' + 10) as usize),
+        _ => None,
+    }
+}
+
+/// Reject `ET_EXEC` fixed-address segments that collide with `shim-core`'s own
+/// runtime mappings (while permitting self-execve over `loader.prev_ranges`).
+fn check_et_exec_collisions(
+    phdrs: &[Elf64Phdr],
+    loader: &LoaderState,
+    page_size: usize,
+) -> Result<(), isize> {
+    let mut segs = [EMPTY_RANGE; 64];
+    let mut seg_count = 0usize;
+    let mut i = 0usize;
+    while i < phdrs.len() && seg_count < segs.len() {
+        let ph = &phdrs[i];
+        if ph.p_type == PT_LOAD && ph.p_memsz > 0 {
+            let vaddr = ph.p_vaddr as usize;
+            let end_raw = vaddr.checked_add(ph.p_memsz as usize).ok_or(-ENOEXEC)?;
+            let start = align_down(vaddr, page_size);
+            let end = align_up_checked(end_raw, page_size).ok_or(-ENOEXEC)?;
+            if start == 0 || end <= start {
+                return Err(-ENOMEM);
+            }
+            segs[seg_count] = MappedRange {
+                addr: start,
+                len: end - start,
+            };
+            seg_count += 1;
+        }
+        i += 1;
+    }
+
+    // Explicit guards for trampoline code, LoaderState, and active stack page
+    // even if `/proc/self/maps` is unavailable.
+    let svc_start = align_down(svc_addr(), page_size);
+    let svc_end_raw = svc_addr().checked_add(WHITELIST_IP_OFFSET).ok_or(-ENOMEM)?;
+    let svc_end = align_up_checked(svc_end_raw, page_size).ok_or(-ENOMEM)?;
+
+    let loader_addr = loader as *const LoaderState as usize;
+    let loader_start = align_down(loader_addr, page_size);
+    let loader_end_raw = loader_addr
+        .checked_add(core::mem::size_of::<LoaderState>())
+        .ok_or(-ENOMEM)?;
+    let loader_end = align_up_checked(loader_end_raw, page_size).ok_or(-ENOMEM)?;
+
+    let stack_probe = 0u8;
+    let sp_addr = core::ptr::addr_of!(stack_probe) as usize;
+    let sp_start = align_down(sp_addr, page_size);
+    let sp_end = align_up_checked(sp_addr.saturating_add(1), page_size).ok_or(-ENOMEM)?;
+
+    i = 0;
+    while i < seg_count {
+        let s_start = segs[i].addr;
+        let s_end = s_start.saturating_add(segs[i].len);
+        if ranges_overlap(s_start, s_end, svc_start, svc_end)
+            || ranges_overlap(s_start, s_end, loader_start, loader_end)
+            || ranges_overlap(s_start, s_end, sp_start, sp_end)
+        {
+            return Err(-ENOMEM);
+        }
+        i += 1;
+    }
+
+    let fd = unsafe {
+        sc4(
+            SYS_OPENAT,
+            AT_FDCWD as usize,
+            b"/proc/self/maps\0".as_ptr() as usize,
+            O_RDONLY | O_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Ok(());
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MapsState {
+        StartAddr,
+        EndAddr,
+        SkipRest,
+    }
+
+    let mut state = MapsState::StartAddr;
+    let mut cur_start = 0usize;
+    let mut cur_end = 0usize;
+    let mut digits = 0usize;
+    let mut buf = [0u8; 512];
+    let prev = &loader.prev_ranges[..loader.prev_count];
+
+    loop {
+        let n = unsafe { sc3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len()) };
+        if n < 0 {
+            if n == -EINTR {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        let mut bi = 0usize;
+        while bi < n as usize {
+            let b = buf[bi];
+            bi += 1;
+            if b == b'\n' {
+                state = MapsState::StartAddr;
+                cur_start = 0;
+                cur_end = 0;
+                digits = 0;
+                continue;
+            }
+            match state {
+                MapsState::StartAddr => {
+                    if b == b'-' && digits > 0 {
+                        state = MapsState::EndAddr;
+                        cur_end = 0;
+                        digits = 0;
+                    } else if let Some(d) = hex_digit(b) {
+                        match cur_start.checked_mul(16).and_then(|v| v.checked_add(d)) {
+                            Some(next) => {
+                                cur_start = next;
+                                digits += 1;
+                            }
+                            None => state = MapsState::SkipRest,
+                        }
+                    } else {
+                        state = MapsState::SkipRest;
+                    }
+                }
+                MapsState::EndAddr => {
+                    if (b == b' ' || b == b'\t') && digits > 0 {
+                        if cur_end > cur_start {
+                            let mut si = 0usize;
+                            while si < seg_count {
+                                let s_start = segs[si].addr;
+                                let s_end = s_start.saturating_add(segs[si].len);
+                                if ranges_overlap(s_start, s_end, cur_start, cur_end) {
+                                    let ov_start = s_start.max(cur_start);
+                                    let ov_end = s_end.min(cur_end);
+                                    if !range_covered_by_prev(ov_start, ov_end, prev) {
+                                        unsafe { let _ = sc1(SYS_CLOSE, fd as usize); }
+                                        return Err(-ENOMEM);
+                                    }
+                                }
+                                si += 1;
+                            }
+                        }
+                        state = MapsState::SkipRest;
+                    } else if let Some(d) = hex_digit(b) {
+                        match cur_end.checked_mul(16).and_then(|v| v.checked_add(d)) {
+                            Some(next) => {
+                                cur_end = next;
+                                digits += 1;
+                            }
+                            None => state = MapsState::SkipRest,
+                        }
+                    } else {
+                        state = MapsState::SkipRest;
+                    }
+                }
+                MapsState::SkipRest => {}
+            }
+        }
+    }
+
+    unsafe { let _ = sc1(SYS_CLOSE, fd as usize); }
+    Ok(())
+}
+
+#[inline]
+fn abort_exec(loader: &mut LoaderState, raw_stack_base: usize, total_stack_size: usize) {
+    unsafe {
+        let _ = sc2(SYS_MUNMAP, raw_stack_base, total_stack_size);
+    }
+    loader.abort_next_ranges();
 }
 
 #[inline]
@@ -247,8 +466,19 @@ fn map_elf_segments(
     while i < ehdr.e_phnum as usize {
         let ph = &phdrs[i];
         if ph.p_type == PT_LOAD && ph.p_memsz > 0 {
-            let start = align_down(ph.p_vaddr as usize, page_size);
-            let end = align_up((ph.p_vaddr as usize).saturating_add(ph.p_memsz as usize), page_size);
+            if ph.p_filesz > ph.p_memsz {
+                return Err(-ENOEXEC);
+            }
+            let vaddr = ph.p_vaddr as usize;
+            let end_raw = vaddr.checked_add(ph.p_memsz as usize).ok_or(-ENOEXEC)?;
+            let _ = (ph.p_offset as usize)
+                .checked_add(ph.p_filesz as usize)
+                .ok_or(-ENOEXEC)?;
+            let start = align_down(vaddr, page_size);
+            let end = align_up_checked(end_raw, page_size).ok_or(-ENOEXEC)?;
+            if end <= start {
+                return Err(-ENOEXEC);
+            }
             if start < min_vaddr {
                 min_vaddr = start;
             }
@@ -286,9 +516,13 @@ fn map_elf_segments(
         if base < 0 {
             return Err(base);
         }
-        loader.record_next(base as usize, total_span);
+        if !loader.record_next(base as usize, total_span) {
+            unsafe { let _ = sc2(SYS_MUNMAP, base as usize, total_span); }
+            return Err(-ENOMEM);
+        }
         (base as usize).wrapping_sub(min_vaddr)
     } else if ehdr.e_type == ET_EXEC {
+        check_et_exec_collisions(&phdrs[..ehdr.e_phnum as usize], loader, page_size)?;
         0
     } else {
         return Err(-ENOEXEC);
@@ -301,15 +535,15 @@ fn map_elf_segments(
     while i < ehdr.e_phnum as usize {
         let ph = &phdrs[i];
         if ph.p_type == PT_LOAD && ph.p_memsz > 0 {
-            let seg_start = align_down(load_bias.wrapping_add(ph.p_vaddr as usize), page_size);
-            let seg_end = align_up(
-                load_bias
-                    .wrapping_add(ph.p_vaddr as usize)
-                    .saturating_add(ph.p_memsz as usize),
-                page_size,
-            );
-            let seg_len = seg_end - seg_start;
             let dst_addr = load_bias.wrapping_add(ph.p_vaddr as usize);
+            let seg_end_raw = dst_addr.checked_add(ph.p_memsz as usize).ok_or(-ENOEXEC)?;
+            let data_end = dst_addr.checked_add(ph.p_filesz as usize).ok_or(-ENOEXEC)?;
+            let seg_start = align_down(dst_addr, page_size);
+            let seg_end = align_up_checked(seg_end_raw, page_size).ok_or(-ENOEXEC)?;
+            if seg_end <= seg_start {
+                return Err(-ENOEXEC);
+            }
+            let seg_len = seg_end - seg_start;
             let final_prot = prot_from_pflags(ph.p_flags);
 
             let aligned_for_file = ph.p_filesz > 0
@@ -318,10 +552,10 @@ fn map_elf_segments(
             let mut file_backed_ok = false;
             if aligned_for_file {
                 let file_off = align_down(ph.p_offset as usize, page_size);
-                let file_end = align_up(
-                    (ph.p_offset as usize).saturating_add(ph.p_filesz as usize),
-                    page_size,
-                );
+                let file_end_raw = (ph.p_offset as usize)
+                    .checked_add(ph.p_filesz as usize)
+                    .ok_or(-ENOEXEC)?;
+                let file_end = align_up_checked(file_end_raw, page_size).ok_or(-ENOEXEC)?;
                 let file_len = (file_end - file_off).min(seg_len);
                 let mapped = unsafe {
                     sc6(
@@ -336,7 +570,6 @@ fn map_elf_segments(
                 };
                 if mapped >= 0 {
                     // Zero partial .bss tail inside the final file-backed writable page.
-                    let data_end = dst_addr.saturating_add(ph.p_filesz as usize);
                     let mapped_end = seg_start.saturating_add(file_len);
                     if (final_prot & PROT_WRITE) != 0 && data_end < mapped_end {
                         unsafe {
@@ -356,6 +589,9 @@ fn map_elf_segments(
                             )
                         };
                         if bss < 0 {
+                            if ehdr.e_type == ET_EXEC {
+                                unsafe { let _ = sc2(SYS_MUNMAP, seg_start, file_len); }
+                            }
                             return Err(bss);
                         }
                     }
@@ -382,19 +618,28 @@ fn map_elf_segments(
                     let dst = unsafe {
                         core::slice::from_raw_parts_mut(dst_addr as *mut u8, ph.p_filesz as usize)
                     };
-                    read_exact_at(fd, ph.p_offset, dst)?;
+                    if let Err(e) = read_exact_at(fd, ph.p_offset, dst) {
+                        if ehdr.e_type == ET_EXEC {
+                            unsafe { let _ = sc2(SYS_MUNMAP, seg_start, seg_len); }
+                        }
+                        return Err(e);
+                    }
                 }
                 if (final_prot & PROT_EXEC) != 0 {
                     unsafe { flush_icache(seg_start, seg_len); }
                 }
                 let mp = unsafe { sc3(SYS_MPROTECT, seg_start, seg_len, final_prot) };
                 if mp < 0 {
+                    if ehdr.e_type == ET_EXEC {
+                        unsafe { let _ = sc2(SYS_MUNMAP, seg_start, seg_len); }
+                    }
                     return Err(mp);
                 }
             }
 
-            if ehdr.e_type == ET_EXEC {
-                loader.record_next(seg_start, seg_len);
+            if ehdr.e_type == ET_EXEC && !loader.record_next(seg_start, seg_len) {
+                unsafe { let _ = sc2(SYS_MUNMAP, seg_start, seg_len); }
+                return Err(-ENOMEM);
             }
 
             // Track runtime PHDR address if e_phoff lies inside this load segment.
@@ -495,8 +740,9 @@ fn read_host_auxv() -> (usize, u64, u64) {
 
 /// Push a NUL-terminated string downward on the stack buffer and return its runtime address.
 fn push_str(sp: &mut usize, base_lo: usize, s: &[u8]) -> Result<u64, isize> {
-    let need = s.len() + 1;
-    if *sp < base_lo.saturating_add(need) {
+    let need = s.len().checked_add(1).ok_or(-E2BIG)?;
+    let floor = base_lo.checked_add(need).ok_or(-E2BIG)?;
+    if *sp < floor {
         return Err(-E2BIG);
     }
     *sp -= need;
@@ -701,6 +947,8 @@ pub fn load_guest_exec(
 
     // Apply virtual S_ISUID/S_ISGID on the resolved ELF binary (never on #! scripts).
     // Unrecorded system binaries default to owner 0:0 (matching patch_stat).
+    let orig_euid = creds.euid;
+    let orig_egid = creds.egid;
     let mut suid_applied = false;
     let mut sgid_applied = false;
     if allow_suid {
@@ -731,6 +979,10 @@ pub fn load_guest_exec(
             }
         }
     }
+    let is_secure = creds.euid != creds.uid
+        || creds.egid != creds.gid
+        || (suid_applied && creds.euid != orig_euid)
+        || (sgid_applied && creds.egid != orig_egid);
 
     let (host_page_size, hwcap, hwcap2) = read_host_auxv();
 
@@ -800,23 +1052,40 @@ pub fn load_guest_exec(
         (_main_bias.wrapping_add(main_ehdr.e_entry as usize) as u64, 0u64)
     };
 
-    // Allocate fresh 16-byte-aligned arm64 guest stack
-    let stack_base = unsafe {
+    // Allocate fresh 16-byte-aligned arm64 guest stack with a PROT_NONE guard page below it.
+    // Use host page size from auxv with a 16 KiB safe minimum guard size.
+    let guard_size = host_page_size.max(16384);
+    let total_stack_size = match guard_size.checked_add(GUEST_STACK_SIZE) {
+        Some(n) => n,
+        None => {
+            loader.abort_next_ranges();
+            return Err(-ENOMEM);
+        }
+    };
+    let raw_stack_base = unsafe {
         sc6(
             SYS_MMAP,
             0,
-            GUEST_STACK_SIZE,
-            PROT_READ | PROT_WRITE,
+            total_stack_size,
+            PROT_NONE,
             MAP_PRIVATE | MAP_ANONYMOUS,
             usize::MAX,
             0,
         )
     };
-    if stack_base < 0 {
+    if raw_stack_base < 0 {
         loader.abort_next_ranges();
-        return Err(stack_base);
+        return Err(raw_stack_base);
     }
-    let stack_lo = stack_base as usize;
+    let raw_stack_addr = raw_stack_base as usize;
+    let stack_lo = raw_stack_addr + guard_size;
+    let stack_mp = unsafe {
+        sc3(SYS_MPROTECT, stack_lo, GUEST_STACK_SIZE, PROT_READ | PROT_WRITE)
+    };
+    if stack_mp < 0 {
+        abort_exec(loader, raw_stack_addr, total_stack_size);
+        return Err(stack_mp);
+    }
     let mut sp = stack_lo + GUEST_STACK_SIZE;
 
     // Push AT_RANDOM (16 bytes)
@@ -846,11 +1115,11 @@ pub fn load_guest_exec(
 
     let platform_ptr = match push_str(&mut sp, stack_lo, b"aarch64") {
         Ok(p) => p,
-        Err(e) => { loader.abort_next_ranges(); return Err(e); }
+        Err(e) => { abort_exec(loader, raw_stack_addr, total_stack_size); return Err(e); }
     };
     let execfn_ptr = match push_str(&mut sp, stack_lo, &guest_canon[..guest_canon_len]) {
         Ok(p) => p,
-        Err(e) => { loader.abort_next_ranges(); return Err(e); }
+        Err(e) => { abort_exec(loader, raw_stack_addr, total_stack_size); return Err(e); }
     };
 
     // Push argv strings
@@ -861,11 +1130,12 @@ pub fn load_guest_exec(
         let s = &arg_arena[arg_offs[idx]..arg_offs[idx] + arg_lens[idx]];
         argv_ptrs[idx] = match push_str(&mut sp, stack_lo, s) {
             Ok(p) => p,
-            Err(e) => { loader.abort_next_ranges(); return Err(e); }
+            Err(e) => { abort_exec(loader, raw_stack_addr, total_stack_size); return Err(e); }
         };
     }
 
-    // Push envp strings (injecting LD_PRELOAD if configured and absent)
+    // Push envp strings (injecting LD_PRELOAD if configured and absent;
+    // suppress both caller and configured LD_PRELOAD on secure/virtual-SUID exec).
     let mut has_preload = false;
     let env_count_in = orig_envp.len().min(MAX_EXEC_ENVS - 1);
     let mut envp_ptrs = [0u64; MAX_EXEC_ENVS];
@@ -874,21 +1144,24 @@ pub fn load_guest_exec(
     while idx > 0 {
         idx -= 1;
         if starts_with(orig_envp[idx], b"LD_PRELOAD=") {
+            if is_secure {
+                continue;
+            }
             has_preload = true;
         }
         envp_ptrs[env_out] = match push_str(&mut sp, stack_lo, orig_envp[idx]) {
             Ok(p) => p,
-            Err(e) => { loader.abort_next_ranges(); return Err(e); }
+            Err(e) => { abort_exec(loader, raw_stack_addr, total_stack_size); return Err(e); }
         };
         env_out += 1;
     }
-    if !has_preload && loader.preload_len > 0 {
+    if !is_secure && !has_preload && loader.preload_len > 0 {
         let mut line = [0u8; 280];
         let p = copy_slice(&mut line, 0, b"LD_PRELOAD=").unwrap_or(0);
         if let Some(end) = copy_slice(&mut line, p, &loader.preload_path[..loader.preload_len]) {
             envp_ptrs[env_out] = match push_str(&mut sp, stack_lo, &line[..end]) {
                 Ok(p) => p,
-                Err(e) => { loader.abort_next_ranges(); return Err(e); }
+                Err(e) => { abort_exec(loader, raw_stack_addr, total_stack_size); return Err(e); }
             };
             env_out += 1;
         }
@@ -907,7 +1180,7 @@ pub fn load_guest_exec(
         (AT_GID, creds.gid as u64),
         (AT_EGID, creds.egid as u64),
         (AT_CLKTCK, 100),
-        (AT_SECURE, 0),
+        (AT_SECURE, if is_secure { 1 } else { 0 }),
         (AT_HWCAP, hwcap),
         (AT_HWCAP2, hwcap2),
         (AT_RANDOM, at_random_ptr),
@@ -919,15 +1192,27 @@ pub fn load_guest_exec(
     let words = 1 + arg_count + 1 + env_out + 1 + (auxv.len() + 1) * 2;
     sp &= !15usize;
     let frame_bytes = words * 8;
-    // Ensure final sp is 16-byte aligned.
-    if (frame_bytes & 15) != 0 {
-        sp -= 8;
-    }
-    sp -= frame_bytes;
-    if sp < stack_lo {
-        loader.abort_next_ranges();
+    // Ensure final sp is 16-byte aligned and stays strictly inside [stack_lo, stack_lo + GUEST_STACK_SIZE).
+    let frame_pad = if (frame_bytes & 15) != 0 { 8 } else { 0 };
+    let need = match frame_bytes.checked_add(frame_pad) {
+        Some(n) => n,
+        None => {
+            abort_exec(loader, raw_stack_addr, total_stack_size);
+            return Err(-E2BIG);
+        }
+    };
+    let frame_floor = match stack_lo.checked_add(need) {
+        Some(f) => f,
+        None => {
+            abort_exec(loader, raw_stack_addr, total_stack_size);
+            return Err(-E2BIG);
+        }
+    };
+    if sp < frame_floor {
+        abort_exec(loader, raw_stack_addr, total_stack_size);
         return Err(-E2BIG);
     }
+    sp -= need;
 
     unsafe {
         let mut cursor = sp as *mut u64;

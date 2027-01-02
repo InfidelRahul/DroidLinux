@@ -1001,29 +1001,109 @@ impl VfsState {
                 SYS_OPENAT,
                 AT_FDCWD as usize,
                 lower_path.as_ptr() as usize,
-                O_RDONLY | O_CLOEXEC,
+                O_RDONLY | O_NOFOLLOW | O_CLOEXEC,
                 0,
             )
         };
         if src_fd < 0 {
             return Err(src_fd);
         }
+        if lst.st_size < 0 {
+            unsafe { let _ = sc1(SYS_CLOSE, src_fd as usize); }
+            return Err(-EIO);
+        }
+        let expected_size = lst.st_size as u64;
         let mode = (lst.st_mode & 0o0777) | 0o600;
-        let dst_fd = unsafe {
-            sc4(
-                SYS_OPENAT,
-                AT_FDCWD as usize,
-                upper_path.as_ptr() as usize,
-                O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC,
-                mode as usize,
-            )
-        };
+        let pid = unsafe { sc0(SYS_GETPID) };
+        let tid = unsafe { sc0(SYS_GETTID) };
+        let pid_u = if pid > 0 { pid as u64 } else { 0 };
+        let tid_u = if tid > 0 { tid as u64 } else { 0 };
+
+        // Write into a unique sibling temp file and atomically publish via RENAME_NOREPLACE
+        // so concurrent readers or errors never expose a partial copy-up.
+        let mut tmp_path = [0u8; PATH_MAX_LEN];
+        let mut dst_fd: isize = -EEXIST;
+        let mut attempt: u64 = 0;
+        while attempt < 16 {
+            let mut suffix = [0u8; 96];
+            let mut nbuf = [0u8; 20];
+            let mut spos = match copy_slice(&mut suffix, 0, b"/.dl_cu.") {
+                Some(p) => p,
+                None => {
+                    unsafe { let _ = sc1(SYS_CLOSE, src_fd as usize); }
+                    return Err(-ENAMETOOLONG);
+                }
+            };
+            spos = match copy_slice(&mut suffix, spos, fmt_u64(pid_u, &mut nbuf)) {
+                Some(p) => p,
+                None => {
+                    unsafe { let _ = sc1(SYS_CLOSE, src_fd as usize); }
+                    return Err(-ENAMETOOLONG);
+                }
+            };
+            spos = match copy_slice(&mut suffix, spos, b".") {
+                Some(p) => p,
+                None => {
+                    unsafe { let _ = sc1(SYS_CLOSE, src_fd as usize); }
+                    return Err(-ENAMETOOLONG);
+                }
+            };
+            spos = match copy_slice(&mut suffix, spos, fmt_u64(tid_u, &mut nbuf)) {
+                Some(p) => p,
+                None => {
+                    unsafe { let _ = sc1(SYS_CLOSE, src_fd as usize); }
+                    return Err(-ENAMETOOLONG);
+                }
+            };
+            spos = match copy_slice(&mut suffix, spos, b".") {
+                Some(p) => p,
+                None => {
+                    unsafe { let _ = sc1(SYS_CLOSE, src_fd as usize); }
+                    return Err(-ENAMETOOLONG);
+                }
+            };
+            spos = match copy_slice(&mut suffix, spos, fmt_u64(attempt, &mut nbuf)) {
+                Some(p) => p,
+                None => {
+                    unsafe { let _ = sc1(SYS_CLOSE, src_fd as usize); }
+                    return Err(-ENAMETOOLONG);
+                }
+            };
+            if let Err(e) = join_host_path(
+                &mut tmp_path,
+                &self.upper_host[..self.upper_host_len],
+                parent,
+                &suffix[..spos],
+            ) {
+                unsafe { let _ = sc1(SYS_CLOSE, src_fd as usize); }
+                return Err(e);
+            }
+            let fd = unsafe {
+                sc4(
+                    SYS_OPENAT,
+                    AT_FDCWD as usize,
+                    tmp_path.as_ptr() as usize,
+                    O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC,
+                    mode as usize,
+                )
+            };
+            if fd >= 0 {
+                dst_fd = fd;
+                break;
+            }
+            if fd != -EEXIST {
+                unsafe { let _ = sc1(SYS_CLOSE, src_fd as usize); }
+                return Err(fd);
+            }
+            attempt += 1;
+        }
         if dst_fd < 0 {
             unsafe { let _ = sc1(SYS_CLOSE, src_fd as usize); }
             return Err(dst_fd);
         }
 
         let mut buf = [0u8; 4096];
+        let mut copied: u64 = 0;
         loop {
             let n = unsafe { sc3(SYS_READ, src_fd as usize, buf.as_mut_ptr() as usize, buf.len()) };
             if n < 0 {
@@ -1033,21 +1113,22 @@ impl VfsState {
                 unsafe {
                     let _ = sc1(SYS_CLOSE, src_fd as usize);
                     let _ = sc1(SYS_CLOSE, dst_fd as usize);
-                    let _ = sc3(SYS_UNLINKAT, AT_FDCWD as usize, upper_path.as_ptr() as usize, 0);
+                    let _ = sc3(SYS_UNLINKAT, AT_FDCWD as usize, tmp_path.as_ptr() as usize, 0);
                 }
                 return Err(n);
             }
             if n == 0 {
                 break;
             }
+            let n_usize = n as usize;
             let mut off = 0usize;
-            while off < n as usize {
+            while off < n_usize {
                 let w = unsafe {
                     sc3(
                         SYS_WRITE,
                         dst_fd as usize,
                         buf.as_ptr().add(off) as usize,
-                        n as usize - off,
+                        n_usize - off,
                     )
                 };
                 if w < 0 {
@@ -1057,23 +1138,69 @@ impl VfsState {
                     unsafe {
                         let _ = sc1(SYS_CLOSE, src_fd as usize);
                         let _ = sc1(SYS_CLOSE, dst_fd as usize);
-                        let _ = sc3(SYS_UNLINKAT, AT_FDCWD as usize, upper_path.as_ptr() as usize, 0);
+                        let _ = sc3(SYS_UNLINKAT, AT_FDCWD as usize, tmp_path.as_ptr() as usize, 0);
                     }
                     return Err(w);
                 }
+                if w == 0 {
+                    unsafe {
+                        let _ = sc1(SYS_CLOSE, src_fd as usize);
+                        let _ = sc1(SYS_CLOSE, dst_fd as usize);
+                        let _ = sc3(SYS_UNLINKAT, AT_FDCWD as usize, tmp_path.as_ptr() as usize, 0);
+                    }
+                    return Err(-EIO);
+                }
                 off += w as usize;
             }
+            copied = match copied.checked_add(n_usize as u64) {
+                Some(v) => v,
+                None => {
+                    unsafe {
+                        let _ = sc1(SYS_CLOSE, src_fd as usize);
+                        let _ = sc1(SYS_CLOSE, dst_fd as usize);
+                        let _ = sc3(SYS_UNLINKAT, AT_FDCWD as usize, tmp_path.as_ptr() as usize, 0);
+                    }
+                    return Err(-EIO);
+                }
+            };
+        }
+        unsafe { let _ = sc1(SYS_CLOSE, src_fd as usize); }
+        if copied != expected_size {
+            unsafe {
+                let _ = sc1(SYS_CLOSE, dst_fd as usize);
+                let _ = sc3(SYS_UNLINKAT, AT_FDCWD as usize, tmp_path.as_ptr() as usize, 0);
+            }
+            return Err(-EIO);
         }
         unsafe {
-            let _ = sc1(SYS_CLOSE, src_fd as usize);
-            let _ = sc1(SYS_CLOSE, dst_fd as usize);
-            let _ = sc4(
-                SYS_FCHMODAT,
+            let _ = sc2(SYS_FCHMOD, dst_fd as usize, (lst.st_mode & 0o0777) as usize);
+        }
+        let close_dst = unsafe { sc1(SYS_CLOSE, dst_fd as usize) };
+        if close_dst < 0 {
+            unsafe {
+                let _ = sc3(SYS_UNLINKAT, AT_FDCWD as usize, tmp_path.as_ptr() as usize, 0);
+            }
+            return Err(close_dst);
+        }
+        const RENAME_NOREPLACE: usize = 1;
+        let rn = unsafe {
+            sc5(
+                SYS_RENAMEAT2,
+                AT_FDCWD as usize,
+                tmp_path.as_ptr() as usize,
                 AT_FDCWD as usize,
                 upper_path.as_ptr() as usize,
-                (lst.st_mode & 0o0777) as usize,
-                0,
-            );
+                RENAME_NOREPLACE,
+            )
+        };
+        if rn < 0 {
+            unsafe {
+                let _ = sc3(SYS_UNLINKAT, AT_FDCWD as usize, tmp_path.as_ptr() as usize, 0);
+            }
+            if rn == -EEXIST {
+                return Ok(());
+            }
+            return Err(rn);
         }
         let _ = ulen;
         Ok(())
@@ -1105,6 +1232,44 @@ impl VfsState {
                 AT_SYMLINK_NOFOLLOW,
             ) == 0
         }
+    }
+
+    /// Create `.wh..wh..opq` inside `upper/<norm_dir>` so lower entries in that directory
+    /// are hidden (e.g. after `rmdir` + `mkdir` or directory `rename` over a lower dir).
+    pub fn create_opaque_marker(&self, norm_dir: &[u8]) -> Result<(), isize> {
+        if !self.overlay_active {
+            return Ok(());
+        }
+        let mut end = norm_dir.len();
+        while end > 0 && norm_dir[end - 1] == b'/' {
+            end -= 1;
+        }
+        let rel = &norm_dir[..end];
+        self.ensure_upper_dir(rel)?;
+        let mut opq = [0u8; PATH_MAX_LEN];
+        let _ = join_host_path(
+            &mut opq,
+            &self.upper_host[..self.upper_host_len],
+            rel,
+            b"/.wh..wh..opq",
+        )?;
+        let fd = unsafe {
+            sc4(
+                SYS_OPENAT,
+                AT_FDCWD as usize,
+                opq.as_ptr() as usize,
+                O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(fd);
+        }
+        let close_rc = unsafe { sc1(SYS_CLOSE, fd as usize) };
+        if close_rc < 0 {
+            return Err(close_rc);
+        }
+        Ok(())
     }
 
     /// Create `.wh.<basename>` whiteout in `upper` (OverlayFS unlink of a lower-only file).
