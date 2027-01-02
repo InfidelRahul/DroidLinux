@@ -40,7 +40,10 @@ jobs:
       - name: Host tests (non-Android crates)
         working-directory: DL
         run: cargo test --workspace --exclude shim-core --exclude dl-platform-android --exclude android-jni
-      - name: Cross-check preload-fastpath full glibc
+      - name: Cross-check aarch64 runtime crates
+        working-directory: DL
+        run: cargo check -p host-probe -p fakeroot-shm -p shim-core --target aarch64-unknown-linux-gnu
+      - name: Cross-check quarantined preload-fastpath full glibc
         working-directory: DL
         run: cargo build --release -p preload-fastpath --target aarch64-unknown-linux-gnu
       - name: Verify DLDesktop compliance checks and SBOM
@@ -97,8 +100,13 @@ jobs:
           export DL_XKBCOMMON_LIB_DIR="$PWD/../dl-desktop/target/android-deps/lib"
           cargo check -p dl-platform-android --target aarch64-linux-android
           cargo build --release -p android-jni --features android-jni/dl-compositor --target aarch64-linux-android
-          cargo build --release -p shim-core --target aarch64-linux-android
+          cargo build --release -p shim-core -p host-probe -p gpu-host -p logind-shim --target aarch64-linux-android
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
           install -m 0755 target/aarch64-linux-android/release/libdesktop_host.so android/app/src/main/jniLibs/arm64-v8a/libdesktop_host.so
+          install -m 0755 target/aarch64-linux-android/release/linuxshim android/app/src/main/jniLibs/arm64-v8a/liblinuxshim.so
+          install -m 0755 target/aarch64-linux-android/release/host-probe android/app/src/main/jniLibs/arm64-v8a/libhostprobe.so
+          install -m 0755 target/aarch64-linux-android/release/gpu-host android/app/src/main/jniLibs/arm64-v8a/libgpuhost.so
+          install -m 0755 target/aarch64-linux-android/release/logind-shim android/app/src/main/jniLibs/arm64-v8a/liblogindshim.so
       - name: Build Android debug APK via committed Gradle wrapper
         working-directory: DL/android
         run: |
