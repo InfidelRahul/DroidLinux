@@ -5,7 +5,7 @@
 //! fails with `exec xz: Permission denied`.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -16,6 +16,9 @@ use tar::{Archive, EntryType};
 const XZ_MAGIC: [u8; 6] = [0xFD, b'7', b'z', b'X', b'Z', 0x00];
 const GZ_MAGIC: [u8; 2] = [0x1F, 0x8B];
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const MAX_ENTRIES: u64 = 500_000;
+const MAX_SINGLE_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024 * 1024; // 32 GiB
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ArchiveFormat {
@@ -26,9 +29,15 @@ enum ArchiveFormat {
 
 fn detect_format(file: &mut File) -> Result<ArchiveFormat, String> {
     let mut magic = [0u8; 6];
-    let n = file
-        .read(&mut magic)
-        .map_err(|e| format!("failed to read archive header: {e}"))?;
+    let mut n = 0usize;
+    while n < magic.len() {
+        match file.read(&mut magic[n..]) {
+            Ok(0) => break,
+            Ok(read) => n += read,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("failed to read archive header: {e}")),
+        }
+    }
     file.seek(SeekFrom::Start(0))
         .map_err(|e| format!("failed to rewind archive: {e}"))?;
 
@@ -132,6 +141,44 @@ fn write_progress(progress_path: Option<&Path>, files: u64, bytes: u64) {
     }
 }
 
+fn copy_bounded<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    bytes_done: u64,
+    label: &str,
+) -> Result<u64, String> {
+    let remaining_total = MAX_TOTAL_BYTES.saturating_sub(bytes_done);
+    let file_cap = MAX_SINGLE_FILE_BYTES.min(remaining_total);
+    let mut written: u64 = 0;
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read {label} failed: {e}")),
+        };
+        if n == 0 {
+            break;
+        }
+        let n_u64 = n as u64;
+        if n_u64 > file_cap.saturating_sub(written) {
+            if written.saturating_add(n_u64) > MAX_SINGLE_FILE_BYTES {
+                return Err(format!(
+                    "{label} exceeds maximum single-file size ({MAX_SINGLE_FILE_BYTES} bytes)"
+                ));
+            }
+            return Err(format!(
+                "archive exceeds maximum extracted size ({MAX_TOTAL_BYTES} bytes)"
+            ));
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("write {label} failed: {e}"))?;
+        written += n_u64;
+    }
+    Ok(written)
+}
+
 fn extract_tar_stream<R: Read>(
     reader: R,
     dest: &Path,
@@ -145,10 +192,16 @@ fn extract_tar_stream<R: Read>(
         .entries()
         .map_err(|e| format!("failed to read tar entries: {e}"))?;
 
+    let mut entry_count: u64 = 0;
     let mut files_done: u64 = 0;
     let mut bytes_done: u64 = 0;
 
     for entry_res in entries {
+        if entry_count >= MAX_ENTRIES {
+            return Err(format!("archive exceeds maximum entry limit ({MAX_ENTRIES})"));
+        }
+        entry_count += 1;
+
         let mut entry = entry_res.map_err(|e| format!("corrupt tar entry: {e}"))?;
         let raw_path = entry
             .path()
@@ -167,9 +220,23 @@ fn extract_tar_stream<R: Read>(
                 fs::create_dir_all(&target)
                     .map_err(|e| format!("mkdir {} failed: {e}", target.display()))?;
                 // Keep directories owner-rwx during extraction so child entries succeed.
+                // Android/SELinux may strip setuid/setgid/sticky bits on app storage; tolerate chmod failure.
                 let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode | 0o700));
             }
             EntryType::Regular | EntryType::Continuous => {
+                if let Ok(declared_size) = entry.header().size() {
+                    if declared_size > MAX_SINGLE_FILE_BYTES {
+                        return Err(format!(
+                            "{} exceeds maximum single-file size ({MAX_SINGLE_FILE_BYTES} bytes)",
+                            target.display()
+                        ));
+                    }
+                    if bytes_done.saturating_add(declared_size) > MAX_TOTAL_BYTES {
+                        return Err(format!(
+                            "archive exceeds maximum extracted size ({MAX_TOTAL_BYTES} bytes)"
+                        ));
+                    }
+                }
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)
                         .map_err(|e| format!("mkdir parent {} failed: {e}", parent.display()))?;
@@ -179,43 +246,133 @@ fn extract_tar_stream<R: Read>(
                 }
                 let mut out = File::create(&target)
                     .map_err(|e| format!("create {} failed: {e}", target.display()))?;
-                let written = io::copy(&mut entry, &mut out)
-                    .map_err(|e| format!("write {} failed: {e}", target.display()))?;
+                let target_label = target.display().to_string();
+                let written = match copy_bounded(&mut entry, &mut out, bytes_done, &target_label) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        let _ = fs::remove_file(&target);
+                        return Err(err);
+                    }
+                };
+                // Android/SELinux may strip setuid/setgid bits on untrusted_app storage; tolerate chmod failure.
                 let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode));
-                bytes_done += written;
+                bytes_done = bytes_done
+                    .checked_add(written)
+                    .filter(|&total| total <= MAX_TOTAL_BYTES)
+                    .ok_or_else(|| {
+                        format!("archive exceeds maximum extracted size ({MAX_TOTAL_BYTES} bytes)")
+                    })?;
                 files_done += 1;
             }
             EntryType::Symlink => {
-                if let Ok(Some(link_name)) = entry.link_name() {
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)
-                            .map_err(|e| format!("mkdir parent {} failed: {e}", parent.display()))?;
-                    }
-                    if fs::symlink_metadata(&target).is_ok() {
-                        let _ = fs::remove_file(&target);
-                    }
-                    // Preserve guest symlink targets verbatim (they resolve inside shim-core VFS).
-                    let _ = symlink(link_name.as_ref(), &target);
-                    files_done += 1;
+                let link_name = entry
+                    .link_name()
+                    .map_err(|e| format!("invalid symlink target for {}: {e}", target.display()))?
+                    .ok_or_else(|| format!("missing symlink target for {}", target.display()))?;
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("mkdir parent {} failed: {e}", parent.display()))?;
                 }
+                if fs::symlink_metadata(&target).is_ok() {
+                    let _ = fs::remove_file(&target);
+                }
+                // Preserve guest symlink targets verbatim (they resolve inside shim-core VFS).
+                symlink(link_name.as_ref(), &target).map_err(|e| {
+                    format!(
+                        "symlink {} -> {} failed: {e}",
+                        target.display(),
+                        link_name.display()
+                    )
+                })?;
+                files_done += 1;
             }
             EntryType::Link => {
-                if let Ok(Some(link_name)) = entry.link_name() {
-                    let link_rel = clean_rel_path(link_name.as_ref())?;
-                    let src = safe_target_path(dest, &link_rel)?;
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)
-                            .map_err(|e| format!("mkdir parent {} failed: {e}", parent.display()))?;
-                    }
-                    if fs::symlink_metadata(&target).is_ok() {
-                        let _ = fs::remove_file(&target);
-                    }
-                    if fs::hard_link(&src, &target).is_err() && src.is_file() {
-                        // Android SELinux can deny hard_link in untrusted_app; fall back to copy.
-                        let _ = fs::copy(&src, &target);
-                    }
-                    files_done += 1;
+                let link_name = entry
+                    .link_name()
+                    .map_err(|e| format!("invalid hardlink target for {}: {e}", target.display()))?
+                    .ok_or_else(|| format!("missing hardlink target for {}", target.display()))?;
+                let link_rel = clean_rel_path(link_name.as_ref())?;
+                if link_rel.as_os_str().is_empty() {
+                    return Err(format!("empty hardlink target for {}", target.display()));
                 }
+                let src = safe_target_path(dest, &link_rel)?;
+                let src_rel = src.strip_prefix(dest).map_err(|_| {
+                    format!("blocked hardlink source outside destination root: {}", src.display())
+                })?;
+                if src_rel.as_os_str().is_empty()
+                    || !src_rel.components().all(|c| matches!(c, Component::Normal(_)))
+                {
+                    return Err(format!("blocked invalid hardlink source: {}", src.display()));
+                }
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("mkdir parent {} failed: {e}", parent.display()))?;
+                }
+                if fs::symlink_metadata(&target).is_ok() {
+                    let _ = fs::remove_file(&target);
+                }
+                if let Err(hl_err) = fs::hard_link(&src, &target) {
+                    // Android SELinux can deny hard_link in untrusted_app; fall back to copying
+                    // only regular files (inspect via symlink_metadata so a leaf symlink cannot escape).
+                    let src_meta = fs::symlink_metadata(&src).map_err(|e| {
+                        format!(
+                            "hardlink {} -> {} failed ({hl_err}) and source metadata failed: {e}",
+                            target.display(),
+                            src.display()
+                        )
+                    })?;
+                    if !src_meta.file_type().is_file() {
+                        return Err(format!(
+                            "hardlink copy fallback rejected non-regular source {} (hard_link error: {hl_err})",
+                            src.display()
+                        ));
+                    }
+                    if src_meta.len() > MAX_SINGLE_FILE_BYTES {
+                        return Err(format!(
+                            "{} exceeds maximum single-file size ({MAX_SINGLE_FILE_BYTES} bytes)",
+                            src.display()
+                        ));
+                    }
+                    if bytes_done.saturating_add(src_meta.len()) > MAX_TOTAL_BYTES {
+                        return Err(format!(
+                            "archive exceeds maximum extracted size ({MAX_TOTAL_BYTES} bytes)"
+                        ));
+                    }
+                    let mut src_file = File::open(&src).map_err(|e| {
+                        format!(
+                            "hardlink {} -> {} failed ({hl_err}) and open source failed: {e}",
+                            target.display(),
+                            src.display()
+                        )
+                    })?;
+                    let mut out = File::create(&target).map_err(|e| {
+                        format!(
+                            "hardlink {} -> {} failed ({hl_err}) and create target failed: {e}",
+                            target.display(),
+                            src.display()
+                        )
+                    })?;
+                    let target_label = target.display().to_string();
+                    let written = match copy_bounded(&mut src_file, &mut out, bytes_done, &target_label) {
+                        Ok(w) => w,
+                        Err(err) => {
+                            let _ = fs::remove_file(&target);
+                            return Err(format!("hardlink copy fallback failed ({hl_err}): {err}"));
+                        }
+                    };
+                    // Android/SELinux may strip setuid/setgid bits on untrusted_app storage; tolerate chmod failure.
+                    let _ = fs::set_permissions(
+                        &target,
+                        fs::Permissions::from_mode(src_meta.permissions().mode() & 0o7777),
+                    );
+                    bytes_done = bytes_done
+                        .checked_add(written)
+                        .filter(|&total| total <= MAX_TOTAL_BYTES)
+                        .ok_or_else(|| {
+                            format!("archive exceeds maximum extracted size ({MAX_TOTAL_BYTES} bytes)")
+                        })?;
+                }
+                files_done += 1;
             }
             EntryType::Char | EntryType::Block | EntryType::Fifo => {
                 // Unrooted Android forbids mknod; DroidLinux bind-mounts required /dev nodes.

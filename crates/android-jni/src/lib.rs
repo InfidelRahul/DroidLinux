@@ -10,10 +10,10 @@
 mod dl_host;
 mod rootfs_extract;
 
-use std::ffi::{c_void, CStr, CString};
+use std::ffi::{c_void, CStr};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Component, Path};
 #[cfg(not(feature = "dl-compositor"))]
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(not(feature = "dl-compositor"))]
@@ -60,7 +60,7 @@ extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
 }
 
-#[cfg_attr(feature = "dl-compositor", allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) struct AndroidGfxApi {
     pub(crate) from_surface: extern "C" fn(JNIEnv, JObject) -> *mut c_void,
     pub(crate) release_window: extern "C" fn(*mut c_void),
@@ -240,38 +240,16 @@ impl SurfaceTarget {
         }
     }
 
-    fn submit_dmabuf(&self, fd: i32, acquire_fence_fd: i32) {
-        let mut ctrl = self.control.lock().unwrap();
-        if ctrl.is_null() {
-            if let Some(create) = self.api.sc_create_from_window {
-                *ctrl = create(self.window, b"DroidLinux\0".as_ptr());
-            }
+    fn submit_dmabuf(&self, fd: i32, acquire_fence_fd: i32, log_path: Option<&str>) -> bool {
+        if !DMABUF_ERR_LOGGED.swap(true, Ordering::Relaxed) {
+            append_diag(
+                log_path,
+                &format!(
+                    "dmabuf ERR unsupported legacy path: raw DMA-BUF fd={fd} (acquire_fence_fd={acquire_fence_fd}) cannot be passed to AHardwareBuffer_recvHandleFromUnixSocket, which expects a Unix domain socket fd"
+                ),
+            );
         }
-        if ctrl.is_null() {
-            return;
-        }
-        let (Some(tx_create), Some(tx_set), Some(tx_apply), Some(tx_del), Some(ahb_recv)) = (
-            self.api.tx_create,
-            self.api.tx_set_buffer,
-            self.api.tx_apply,
-            self.api.tx_delete,
-            self.api.ahb_recv,
-        ) else {
-            return;
-        };
-        let mut ahb: *mut c_void = core::ptr::null_mut();
-        if ahb_recv(fd, &mut ahb) != 0 || ahb.is_null() {
-            return;
-        }
-        let tx = tx_create();
-        if !tx.is_null() {
-            tx_set(tx, *ctrl, ahb, acquire_fence_fd);
-            tx_apply(tx);
-            tx_del(tx);
-        }
-        if let Some(rel) = self.api.ahb_release {
-            rel(ahb);
-        }
+        false
     }
 }
 
@@ -316,6 +294,8 @@ static PENDING_TARGET: Mutex<Option<SurfaceTarget>> = Mutex::new(None);
 static BLIT_COUNT: AtomicU32 = AtomicU32::new(0);
 #[cfg(not(feature = "dl-compositor"))]
 static BLIT_ERR_LOGGED: AtomicBool = AtomicBool::new(false);
+#[cfg(not(feature = "dl-compositor"))]
+static DMABUF_ERR_LOGGED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn append_diag(log_path: Option<&str>, msg: &str) {
     if let Some(p) = log_path {
@@ -343,6 +323,30 @@ unsafe fn jstring_to_string(env: JNIEnv, s: JString) -> String {
     res
 }
 
+fn encode_modified_utf8(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len().saturating_add(1));
+    let mut tmp = [0u8; 4];
+    for ch in s.chars() {
+        let code = ch as u32;
+        if code == 0 {
+            out.extend_from_slice(&[0xC0, 0x80]);
+        } else if code <= 0xFFFF {
+            out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+        } else {
+            let v = code - 0x10000;
+            let high = 0xD800 + (v >> 10);
+            let low = 0xDC00 + (v & 0x3FF);
+            for u in [high, low] {
+                out.push((0xE0 | ((u >> 12) & 0x0F)) as u8);
+                out.push((0x80 | ((u >> 6) & 0x3F)) as u8);
+                out.push((0x80 | (u & 0x3F)) as u8);
+            }
+        }
+    }
+    out.push(0);
+    out
+}
+
 unsafe fn string_to_jstring(env: JNIEnv, s: &str) -> JString {
     if env.is_null() {
         return core::ptr::null_mut();
@@ -350,8 +354,8 @@ unsafe fn string_to_jstring(env: JNIEnv, s: &str) -> JString {
     let table = *env;
     let new_utf: extern "C" fn(JNIEnv, *const i8) -> JString =
         core::mem::transmute(*table.add(JNI_NEW_STRING_UTF));
-    let cs = CString::new(s).unwrap_or_else(|_| CString::new("error").unwrap());
-    new_utf(env, cs.as_ptr() as *const i8)
+    let mutf8 = encode_modified_utf8(s);
+    new_utf(env, mutf8.as_ptr() as *const i8)
 }
 
 #[cfg(not(feature = "dl-compositor"))]
@@ -402,6 +406,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStartHost(
     };
     BLIT_COUNT.store(0, Ordering::Relaxed);
     BLIT_ERR_LOGGED.store(false, Ordering::Relaxed);
+    DMABUF_ERR_LOGGED.store(false, Ordering::Relaxed);
     let mut host_guard = match HOST.lock() {
         Ok(g) => g,
         Err(_) => return 0,
@@ -436,7 +441,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStartHost(
         FramePayload::DmaBuf { fd, acquire_fence_fd, .. } => {
             if let Ok(guard) = cb_target.lock() {
                 if let Some(ref surf) = *guard {
-                    surf.submit_dmabuf(fd, acquire_fence_fd);
+                    let _ = surf.submit_dmabuf(fd, acquire_fence_fd, Some(&cb_log_path));
                 }
             }
         }
@@ -627,7 +632,7 @@ pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeVsync(
     frame_time_ms: i64,
 ) {
     #[cfg(feature = "dl-compositor")]
-    dl_host::vsync(frame_time_ms as u32);
+    dl_host::vsync(frame_time_ms.clamp(0, u32::MAX as i64) as u32);
     #[cfg(not(feature = "dl-compositor"))]
     let _ = frame_time_ms;
 }
@@ -883,17 +888,78 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeResetOverlay
         return 0;
     }
     let path = Path::new(&upper);
-    let trash = format!("{upper}.reset-tmp");
-    let trash_path = Path::new(&trash);
-    let _ = fs::remove_dir_all(trash_path);
-    let renamed = path.exists() && fs::rename(path, trash_path).is_ok();
-    if fs::create_dir_all(path).is_err() {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir | Component::Prefix(_)))
+    {
+        return 0;
+    }
+    let Some(base) = path.file_name().and_then(|n| n.to_str()) else {
+        return 0;
+    };
+    if base != "lower" && base != "upper" {
+        return 0;
+    }
+    let Some(parent) = path.parent() else {
+        return 0;
+    };
+    // Refuse filesystem roots and direct children of `/` (e.g. `/`, `/lower`, `/upper`).
+    if parent.as_os_str().is_empty() || parent.parent().is_none() {
+        return 0;
+    }
+    match fs::symlink_metadata(parent) {
+        Ok(pmeta) => {
+            if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+                return 0;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return 0,
+    }
+    // Strip any trailing slash so `symlink_metadata` inspects the leaf itself instead of following it.
+    let clean_path = parent.join(base);
+    let path_exists = match fs::symlink_metadata(&clean_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return 0;
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return 0,
+    };
+    let trash_path = parent.join(format!("{base}.reset-tmp"));
+    match fs::symlink_metadata(&trash_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return 0;
+            }
+            if fs::remove_dir_all(&trash_path).is_err() {
+                return 0;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return 0,
+    }
+    let renamed = if path_exists {
+        if fs::rename(&clean_path, &trash_path).is_err() {
+            return 0;
+        }
+        true
+    } else {
+        false
+    };
+    if fs::create_dir_all(&clean_path).is_err() {
+        if renamed {
+            let _ = fs::rename(&trash_path, &clean_path);
+        }
         return 0;
     }
     if renamed {
         // Reap old upper dir asynchronously so UI reset returns immediately (< 50 ms).
         thread::spawn(move || {
-            let _ = fs::remove_dir_all(&trash);
+            let _ = fs::remove_dir_all(&trash_path);
         });
     }
     1

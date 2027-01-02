@@ -30,8 +30,9 @@ struct RawWindowOwner {
     window: *mut c_void,
 }
 
-// SAFETY: `window` is released solely via `Drop` after `CompositorHandle::detach_native_window()`
-// has synchronously returned, guaranteeing no concurrent EGL/window access.
+// SAFETY: `window` is released solely via `Drop` after `HostCommand::DetachNativeWindow`
+// has been explicitly acknowledged (otherwise parked in `DL_LEAKED_WINDOWS`),
+// guaranteeing no concurrent EGL/window access.
 unsafe impl Send for RawWindowOwner {}
 
 impl Drop for RawWindowOwner {
@@ -66,6 +67,86 @@ static DL_PENDING_SAFE_AREA: Mutex<(u32, u32, u32, u32)> = Mutex::new((0, 0, 0, 
 static DL_PENDING_NOTCH: Mutex<Option<(u32, u32, u32, u32)>> = Mutex::new(None);
 static DL_PENDING_WP_DARK: Mutex<Option<(u32, u32, Vec<u8>)>> = Mutex::new(None);
 static DL_PENDING_WP_LIGHT: Mutex<Option<(u32, u32, Vec<u8>)>> = Mutex::new(None);
+static DL_LEAKED_WINDOWS: Mutex<Vec<RawWindowOwner>> = Mutex::new(Vec::new());
+static AUDIO_BRIDGE_RUNNING: AtomicBool = AtomicBool::new(false);
+static VAAPI_BRIDGE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn ensure_aux_bridges(run_dir: &str, log_path: &str) -> bool {
+    let aaudio_sock = PathBuf::from(format!("{run_dir}/aaudio.sock"));
+    if AUDIO_BRIDGE_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        // Only removing stale socket on first/respawn transition when no in-process bridge runs.
+        let _ = std::fs::remove_file(&aaudio_sock);
+        let a_dir = run_dir.to_owned();
+        let a_log = log_path.to_owned();
+        thread::spawn(move || {
+            if let Err(err) = run_audio_bridge(&a_dir) {
+                append_diag(Some(&a_log), &format!("dl.ERROR audio_bridge exited: {err}"));
+            }
+            AUDIO_BRIDGE_RUNNING.store(false, Ordering::Release);
+        });
+    }
+    if VAAPI_BRIDGE_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let v_dir = run_dir.to_owned();
+        let v_log = log_path.to_owned();
+        thread::spawn(move || {
+            if let Err(err) = run_vaapi_bridge(&v_dir) {
+                append_diag(Some(&v_log), &format!("dl.ERROR vaapi_bridge exited: {err}"));
+            }
+            VAAPI_BRIDGE_RUNNING.store(false, Ordering::Release);
+        });
+    }
+
+    // Wait briefly for `run_audio_bridge` to bind `aaudio.sock` (or exit on error) before
+    // advertising `caps.system.audio` to the compositor.
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < deadline {
+        if aaudio_sock.exists() && AUDIO_BRIDGE_RUNNING.load(Ordering::Acquire) {
+            return true;
+        }
+        if !AUDIO_BRIDGE_RUNNING.load(Ordering::Acquire) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    aaudio_sock.exists() && AUDIO_BRIDGE_RUNNING.load(Ordering::Acquire)
+}
+
+fn detach_native_window_ack(handle: &CompositorHandle) -> Result<(), &'static str> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    handle
+        .send(HostCommand::DetachNativeWindow { ack: tx })
+        .map_err(|_| "compositor command channel closed before detach ack")?;
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(()) => Ok(()),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err("detach_native_window timed out after 2s")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("detach_native_window ack channel disconnected without ack")
+        }
+    }
+}
+
+fn park_leaked_window(owner: RawWindowOwner, log_path: Option<&str>, reason: &str) {
+    let ptr = owner.window as usize;
+    append_diag(
+        log_path,
+        &format!("dl.ERROR ANativeWindow leak-parked ptr=0x{ptr:x} to prevent UAF: {reason}"),
+    );
+    eprintln!(
+        "dl_host: ERROR ANativeWindow 0x{ptr:x} parked without release to prevent UAF: {reason}"
+    );
+    DL_LEAKED_WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(owner);
+}
 
 fn elapsed_ms(start: Instant) -> u32 {
     start.elapsed().as_millis() as u32
@@ -223,13 +304,15 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
         Insets::new(st, sr, sb, sl),
     );
     let scale_120 = output.scale_120;
-    let caps = probe_android_host_capabilities(run_dir);
+    let log_path = format!("{run_dir}/wayland.log");
+    let audio_ready = ensure_aux_bridges(run_dir, &log_path);
+    let mut caps = probe_android_host_capabilities(run_dir);
+    caps.system.audio = audio_ready;
 
     let frames = Arc::new(AtomicU64::new(0));
     let clients = Arc::new(AtomicU64::new(0));
     let guest_clipboard = Arc::new(Mutex::new(None));
     let gpu_diag_json = Arc::new(Mutex::new(String::from("{}")));
-    let log_path = format!("{run_dir}/wayland.log");
 
     let ev_frames = Arc::clone(&frames);
     let ev_clients = Arc::clone(&clients);
@@ -332,14 +415,6 @@ pub fn start(run_dir: &str, width: u32, height: u32, refresh_hz: u32) -> bool {
         if let Err(err) = server.run() {
             append_diag(Some(&run_log), &format!("dl.ERROR loop exited: {err}"));
         }
-    });
-    let a_dir = run_dir.to_owned();
-    thread::spawn(move || {
-        let _ = run_audio_bridge(&a_dir);
-    });
-    let v_dir = run_dir.to_owned();
-    thread::spawn(move || {
-        let _ = run_vaapi_bridge(&v_dir);
     });
 
     let sync_stop = Arc::new(AtomicBool::new(false));
@@ -478,10 +553,17 @@ pub fn stop() {
     if let Some(mut st) = old {
         st.sync_stop.store(true, Ordering::Release);
         // Detach EGLSurface synchronously before shutdown or transferring ownership.
-        st.handle.detach_native_window();
+        let detach_res = detach_native_window_ack(&st.handle);
         st.handle.shutdown();
         if let Some(owner) = st.active_window.take() {
-            *DL_PENDING_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(owner);
+            match detach_res {
+                Ok(()) => {
+                    *DL_PENDING_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(owner);
+                }
+                Err(reason) => {
+                    park_leaked_window(owner, Some(&st.log_path), reason);
+                }
+            }
         }
     }
 }
@@ -495,9 +577,11 @@ pub unsafe fn attach_surface(env: JNIEnv, surface: JObject) {
     let owner = RawWindowOwner { api, window };
     let mut guard = DL_HOST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref mut st) = *guard {
-        if st.active_window.is_some() {
-            st.handle.detach_native_window();
-            st.active_window = None;
+        if let Some(prev) = st.active_window.take() {
+            match detach_native_window_ack(&st.handle) {
+                Ok(()) => drop(prev),
+                Err(reason) => park_leaked_window(prev, Some(&st.log_path), reason),
+            }
         }
         let res = st.handle.attach_native_window(owner.window);
         if let Err(err) = res {
@@ -514,9 +598,25 @@ pub unsafe fn attach_surface(env: JNIEnv, surface: JObject) {
 pub fn detach_surface() {
     let mut guard = DL_HOST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref mut st) = *guard {
-        st.handle.detach_native_window();
-        st.active_window = None;
-        append_diag(Some(&st.log_path), "dl.surface detached");
+        let detach_res = detach_native_window_ack(&st.handle);
+        if let Some(owner) = st.active_window.take() {
+            match detach_res {
+                Ok(()) => {
+                    drop(owner);
+                    append_diag(Some(&st.log_path), "dl.surface detached");
+                }
+                Err(reason) => {
+                    park_leaked_window(owner, Some(&st.log_path), reason);
+                }
+            }
+        } else if let Err(reason) = detach_res {
+            append_diag(
+                Some(&st.log_path),
+                &format!("dl.ERROR detach_surface without active_window: {reason}"),
+            );
+        } else {
+            append_diag(Some(&st.log_path), "dl.surface detached");
+        }
     }
     *DL_PENDING_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
