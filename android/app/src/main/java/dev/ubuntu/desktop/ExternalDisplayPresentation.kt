@@ -40,7 +40,7 @@ class ExternalDisplayPresentation(
         val hz = refreshHz()
         // Phone cutout/safe-area insets do not apply to an external monitor.
         NativeBridge.nativeSetSafeArea(0, 0, 0, 0)
-        NativeBridge.nativeSetNotch(0, 0, 0)
+        NativeBridge.nativeSetNotch(0, 0, 0, 0)
         inputHandler.setOutputBounds(metrics.widthPixels, metrics.heightPixels)
         NativeBridge.nativeUpdateOutput(metrics.widthPixels, metrics.heightPixels, hz)
     }
@@ -53,7 +53,7 @@ class ExternalDisplayPresentation(
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         val hz = refreshHz()
         NativeBridge.nativeSetSafeArea(0, 0, 0, 0)
-        NativeBridge.nativeSetNotch(0, 0, 0)
+        NativeBridge.nativeSetNotch(0, 0, 0, 0)
         inputHandler.setOutputBounds(width, height)
         NativeBridge.nativeUpdateOutput(width, height, hz)
     }
