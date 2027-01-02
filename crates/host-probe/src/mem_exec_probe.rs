@@ -14,7 +14,20 @@ use crate::syscall::{
 //   ret  (x30)      -> 0xD65F_03C0
 const STUB_CODE: [u32; 2] = [0x5280_0540, 0xD65F_03C0];
 const EXPECTED_RET: u32 = 42;
-const PAGE_SIZE: usize = 4096;
+const DEFAULT_PAGE_SIZE: usize = 4096;
+
+#[inline]
+fn validated_page_size(ps: usize) -> usize {
+    if ps >= DEFAULT_PAGE_SIZE && ps.is_power_of_two() {
+        ps
+    } else {
+        DEFAULT_PAGE_SIZE
+    }
+}
+
+fn detect_page_size() -> usize {
+    validated_page_size(crate::env_probe::read_page_size_from_auxv())
+}
 
 #[derive(Clone, Debug)]
 pub struct ExecTestResult {
@@ -112,6 +125,7 @@ struct ExecShared {
     errno: i32,
     ret_val: u32,
     map_flags: usize,
+    page_size: usize,
 }
 
 unsafe fn write_stub(dst: *mut u8) {
@@ -122,12 +136,13 @@ unsafe fn write_stub(dst: *mut u8) {
 
 extern "C" fn child_anon_rw_to_rx(arg: *mut u8) -> i32 {
     let out = unsafe { &mut *(arg as *mut ExecShared) };
+    let page_size = validated_page_size(out.page_size);
     unsafe {
         out.step = 1; // mmap_rw
         let addr = match decode_ret(sc6(
             SYS_MMAP,
             0,
-            PAGE_SIZE,
+            page_size,
             PROT_READ | PROT_WRITE,
             MAP_PRIVATE | MAP_ANONYMOUS,
             usize::MAX,
@@ -144,9 +159,9 @@ extern "C" fn child_anon_rw_to_rx(arg: *mut u8) -> i32 {
         write_stub(addr as *mut u8);
 
         out.step = 5; // mprotect_rx
-        if let Err(e) = decode_ret(sc3(SYS_MPROTECT, addr, PAGE_SIZE, PROT_READ | PROT_EXEC)) {
+        if let Err(e) = decode_ret(sc3(SYS_MPROTECT, addr, page_size, PROT_READ | PROT_EXEC)) {
             out.errno = e;
-            let _ = sc2(SYS_MUNMAP, addr, PAGE_SIZE);
+            let _ = sc2(SYS_MUNMAP, addr, page_size);
             return 2;
         }
 
@@ -154,13 +169,14 @@ extern "C" fn child_anon_rw_to_rx(arg: *mut u8) -> i32 {
         let f: extern "C" fn() -> u32 = core::mem::transmute(addr);
         out.ret_val = f();
         out.step = 8;
-        let _ = sc2(SYS_MUNMAP, addr, PAGE_SIZE);
+        let _ = sc2(SYS_MUNMAP, addr, page_size);
     }
     0
 }
 
 extern "C" fn child_memfd_exec(arg: *mut u8) -> i32 {
     let out = unsafe { &mut *(arg as *mut ExecShared) };
+    let page_size = validated_page_size(out.page_size);
     let name = b"droidlinux-probe\0";
     unsafe {
         out.step = 2; // memfd_create
@@ -173,7 +189,7 @@ extern "C" fn child_memfd_exec(arg: *mut u8) -> i32 {
         };
 
         out.step = 3; // ftruncate
-        if let Err(e) = decode_ret(sc2(SYS_FTRUNCATE, fd, PAGE_SIZE)) {
+        if let Err(e) = decode_ret(sc2(SYS_FTRUNCATE, fd, page_size)) {
             out.errno = e;
             let _ = sc1(SYS_CLOSE, fd);
             return 2;
@@ -200,7 +216,7 @@ extern "C" fn child_memfd_exec(arg: *mut u8) -> i32 {
         let addr = match decode_ret(sc6(
             SYS_MMAP,
             0,
-            PAGE_SIZE,
+            page_size,
             PROT_READ | PROT_EXEC,
             out.map_flags,
             fd,
@@ -220,7 +236,7 @@ extern "C" fn child_memfd_exec(arg: *mut u8) -> i32 {
         out.ret_val = f();
         out.step = 8;
 
-        let _ = sc2(SYS_MUNMAP, addr, PAGE_SIZE);
+        let _ = sc2(SYS_MUNMAP, addr, page_size);
         let _ = sc1(SYS_CLOSE, fd);
     }
     0
@@ -228,12 +244,13 @@ extern "C" fn child_memfd_exec(arg: *mut u8) -> i32 {
 
 extern "C" fn child_anon_rwx(arg: *mut u8) -> i32 {
     let out = unsafe { &mut *(arg as *mut ExecShared) };
+    let page_size = validated_page_size(out.page_size);
     unsafe {
         out.step = 6; // mmap_rx (actually RWX)
         let addr = match decode_ret(sc6(
             SYS_MMAP,
             0,
-            PAGE_SIZE,
+            page_size,
             PROT_READ | PROT_WRITE | PROT_EXEC,
             MAP_PRIVATE | MAP_ANONYMOUS,
             usize::MAX,
@@ -251,7 +268,7 @@ extern "C" fn child_anon_rwx(arg: *mut u8) -> i32 {
         let f: extern "C" fn() -> u32 = core::mem::transmute(addr);
         out.ret_val = f();
         out.step = 8;
-        let _ = sc2(SYS_MUNMAP, addr, PAGE_SIZE);
+        let _ = sc2(SYS_MUNMAP, addr, page_size);
     }
     0
 }
@@ -264,7 +281,11 @@ pub struct MemExecReport {
     pub anon_rwx_info: ExecTestResult,
 }
 
-fn run_exec_child(entry: extern "C" fn(*mut u8) -> i32, map_flags: usize) -> ExecTestResult {
+fn run_exec_child(
+    entry: extern "C" fn(*mut u8) -> i32,
+    map_flags: usize,
+    page_size: usize,
+) -> ExecTestResult {
     unsafe {
         let shared = match alloc_shared::<ExecShared>() {
             Ok(p) => p,
@@ -280,6 +301,7 @@ fn run_exec_child(entry: extern "C" fn(*mut u8) -> i32, map_flags: usize) -> Exe
             }
         };
         (*shared).map_flags = map_flags;
+        (*shared).page_size = page_size;
         let wait = run_in_child(entry, shared as *mut u8);
         let snap = *shared;
         free_shared(shared);
@@ -288,10 +310,11 @@ fn run_exec_child(entry: extern "C" fn(*mut u8) -> i32, map_flags: usize) -> Exe
 }
 
 pub fn run_mem_exec_probe() -> MemExecReport {
+    let page_size = detect_page_size();
     MemExecReport {
-        anon_rw_to_rx: run_exec_child(child_anon_rw_to_rx, MAP_PRIVATE | MAP_ANONYMOUS),
-        memfd_exec_private: run_exec_child(child_memfd_exec, MAP_PRIVATE),
-        memfd_exec_shared: run_exec_child(child_memfd_exec, MAP_SHARED),
-        anon_rwx_info: run_exec_child(child_anon_rwx, MAP_PRIVATE | MAP_ANONYMOUS),
+        anon_rw_to_rx: run_exec_child(child_anon_rw_to_rx, MAP_PRIVATE | MAP_ANONYMOUS, page_size),
+        memfd_exec_private: run_exec_child(child_memfd_exec, MAP_PRIVATE, page_size),
+        memfd_exec_shared: run_exec_child(child_memfd_exec, MAP_SHARED, page_size),
+        anon_rwx_info: run_exec_child(child_anon_rwx, MAP_PRIVATE | MAP_ANONYMOUS, page_size),
     }
 }

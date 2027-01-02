@@ -372,8 +372,10 @@ fn read_small_file(path: &[u8]) -> Option<String> {
     }
 }
 
-fn read_page_size_from_auxv() -> usize {
+pub(crate) fn read_page_size_from_auxv() -> usize {
     const AT_PAGESZ: u64 = 6;
+    const EINTR: i32 = 4;
+    const ENTRY_SIZE: usize = 16;
     unsafe {
         let fd = match decode_ret(sc4(
             SYS_OPENAT,
@@ -386,19 +388,53 @@ fn read_page_size_from_auxv() -> usize {
             Err(_) => return 0,
         };
         let mut buf = [0u8; 1024];
+        let mut filled = 0usize;
         let mut page_size = 0usize;
-        if let Ok(n) = decode_ret(sc3(SYS_READ, fd, buf.as_mut_ptr() as usize, buf.len())) {
-            for chunk in buf[..n].chunks_exact(16) {
-                let key = u64::from_ne_bytes(chunk[0..8].try_into().unwrap());
-                let val = u64::from_ne_bytes(chunk[8..16].try_into().unwrap());
-                if key == AT_PAGESZ {
-                    page_size = val as usize;
-                    break;
-                }
-                if key == 0 {
-                    break;
+        'outer: loop {
+            let mut eof = false;
+            while filled < buf.len() {
+                match decode_ret(sc3(
+                    SYS_READ,
+                    fd,
+                    buf[filled..].as_mut_ptr() as usize,
+                    buf.len() - filled,
+                )) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => filled += n,
+                    Err(EINTR) => continue,
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
                 }
             }
+            let complete = (filled / ENTRY_SIZE) * ENTRY_SIZE;
+            for chunk in buf[..complete].chunks_exact(ENTRY_SIZE) {
+                let mut key_bytes = [0u8; 8];
+                let mut val_bytes = [0u8; 8];
+                key_bytes.copy_from_slice(&chunk[0..8]);
+                val_bytes.copy_from_slice(&chunk[8..16]);
+                let key = u64::from_ne_bytes(key_bytes);
+                let val = u64::from_ne_bytes(val_bytes);
+                if key == AT_PAGESZ {
+                    page_size = val as usize;
+                    break 'outer;
+                }
+                if key == 0 {
+                    break 'outer;
+                }
+            }
+            if eof {
+                break;
+            }
+            let rem = filled - complete;
+            if rem > 0 {
+                buf.copy_within(complete..filled, 0);
+            }
+            filled = rem;
         }
         let _ = sc1(SYS_CLOSE, fd);
         page_size
