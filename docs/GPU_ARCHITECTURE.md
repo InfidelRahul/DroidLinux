@@ -62,7 +62,19 @@ DroidLinux owns:
 
 ---
 
-## 3. Verification & Diagnostics
+## 3. Multi-Vendor Capability Matrix & Command Transport (Phase E)
 
-- Live CLI probe: `libgpuhost.so --probe` outputs structured JSON (legacy `kgsl_rw`/`dma_heap_r`/`mali_rw`/`device` keys preserved plus full Vulkan/EGL capability matrix and `venus_supported`).
-- Live compositor snapshot: `dl-compositor` writes `<runDir>/gpu-diag.json` (`0644`), exposed to Kotlin via `NativeBridge.nativeGetGpuDiagnostics()` and displayed by `dl-monitor`.
+`gpu-host` selects backends strictly from runtime capabilities (not GPU brand strings):
+- **Adreno (`/dev/kgsl-3d0` rw):** Path A `turnip-zink-kgsl` when non-software; emits `turnip-driver-not-staged` workaround when Turnip `.so`/ICD is not yet present in the rootfs.
+- **Mali (`/dev/mali0` rw), PowerVR, Xclipse:** Path B `host-direct-gpu` when `EGL_ANDROID_image_native_buffer` + `EGL_ANDROID_native_fence_sync` are present; otherwise explicit software fallback (`llvmpipe-software`).
+- **Conventional Linux (`/dev/dri/renderD128` rw):** Probed via `dri_render_rw` (native DRM/KMS/GBM path owned by `DLDesktop/crates/dl-compositor/src/native_linux.rs`).
+- **GLES2 fallback in `probe_egl()`:** Tries GLES3 context first, then falls back to GLES2 so older mobile GPUs still report driver metadata.
+- **Socket hardening:** `gpu-host.sock` validates `SO_PEERCRED` struct length + UID (logging rejections), caps concurrent clients at `16`, and enforces 2s read/write timeouts.
+- **Versioned command-ring contract (`crates/gpu-host/src/transport.rs`):** Defines pointer-free `DLGC` v1 24-byte LE headers (`GpuOpcode`), 4 MiB payload cap, explicit fence flags, and wrapping SPSC `RingCursor` math (unit-tested). `proxy_status` remains honestly `"stub"` until a real Bionic GPU worker binds and passes live multi-vendor verification.
+
+---
+
+## 4. Verification & Diagnostics
+
+- Live CLI probe: `libgpuhost.so --probe` outputs structured JSON (legacy `kgsl_rw`/`dma_heap_r`/`mali_rw`/`device` keys preserved plus `dri_render_rw`, Vulkan/EGL capability matrix, and `venus_supported`).
+- Live compositor snapshot: `dl-compositor` writes `<runDir>/gpu-diag.json` (`0644`), exposed to Kotlin via `NativeBridge.nativeGetGpuDiagnostics()` (surfaced in `DesktopActivity` → `GPU Diagnostics`) and displayed by `dl-monitor`.
