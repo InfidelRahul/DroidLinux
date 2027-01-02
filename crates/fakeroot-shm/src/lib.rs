@@ -9,14 +9,20 @@
 compile_error!("fakeroot-shm targets aarch64 Linux/Android only");
 
 use core::arch::global_asm;
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 const SYS_OPENAT: usize = 56;
 const SYS_CLOSE: usize = 57;
 const SYS_READ: usize = 63;
 const SYS_WRITE: usize = 64;
+const SYS_LSEEK: usize = 62;
+const SYS_UNLINKAT: usize = 35;
+const SYS_RENAMEAT: usize = 38;
 const SYS_FTRUNCATE: usize = 46;
 const SYS_FUTEX: usize = 98;
+const SYS_KILL: usize = 129;
+const SYS_GETPID: usize = 172;
 const SYS_MUNMAP: usize = 215;
 const SYS_MMAP: usize = 222;
 const SYS_MEMFD_CREATE: usize = 279;
@@ -25,16 +31,29 @@ const AT_FDCWD: usize = (-100isize) as usize;
 const O_RDONLY: usize = 0;
 const O_WRONLY: usize = 1;
 const O_CREAT: usize = 0o100;
-const O_TRUNC: usize = 0o1000;
+const O_EXCL: usize = 0o200;
 const O_CLOEXEC: usize = 0x80000;
+const O_NOFOLLOW: usize = 0x0020_0000;
 const MFD_CLOEXEC: usize = 0x1;
 const PROT_READ: usize = 0x1;
 const PROT_WRITE: usize = 0x2;
 const MAP_SHARED: usize = 0x1;
+const EINTR: isize = 4;
+const EIO: isize = 5;
+const ESRCH: isize = 3;
+const EBADMSG: isize = 74;
+const ETIMEDOUT: isize = 110;
+const EINVAL: isize = 22;
 
 // Use non-private futex ops because SharedArena is MAP_SHARED across forked processes.
 const FUTEX_WAIT: usize = 0;
 const FUTEX_WAKE: usize = 1;
+
+#[repr(C)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
 
 pub const ARENA_MAGIC: [u8; 4] = *b"DLFR";
 pub const ARENA_VERSION: u32 = 1;
@@ -112,15 +131,20 @@ pub struct SharedArena {
     pub magic: [u8; 4],
     pub version: u32,
     pub lock: AtomicU32, // 0 = unlocked, 1 = locked, 2 = contended
-    pub count: u32,
+    count: UnsafeCell<u32>,
     pub capacity: u32,
     pub default_uid: u32,
     pub default_gid: u32,
-    /// Reserved slot preserving `#[repr(C)]` layout compatibility with existing `fakeroot.bin`.
-    pub _reserved_pid1: u32,
-    pub entries: [MetaEntry; TABLE_CAPACITY],
-    pub pid_creds: [PidCredEntry; PID_CRED_CAPACITY],
+    /// Host PID holding `lock` (`0` when unlocked); preserves `#[repr(C)]` layout
+    /// with existing `fakeroot.bin` while enabling dead-owner lock recovery.
+    pub lock_owner_pid: AtomicU32,
+    entries: UnsafeCell<[MetaEntry; TABLE_CAPACITY]>,
+    pid_creds: UnsafeCell<[PidCredEntry; PID_CRED_CAPACITY]>,
 }
+
+// SAFETY: All mutable fields (`count`, `entries`, `pid_creds`) are accessed exclusively
+// while holding the cross-process futex `lock` (and `init_in_place` requires `&mut self`).
+unsafe impl Sync for SharedArena {}
 
 pub const ARENA_BYTES: usize = core::mem::size_of::<SharedArena>();
 
@@ -134,8 +158,7 @@ fn hash_dev_ino(dev: u64, ino: u64) -> usize {
 }
 
 #[inline]
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     let mut i = 0;
     while i < data.len() {
         crc ^= data[i] as u32;
@@ -147,7 +170,40 @@ fn crc32(data: &[u8]) -> u32 {
         }
         i += 1;
     }
-    !crc
+    crc
+}
+
+#[inline]
+fn crc32(data: &[u8]) -> u32 {
+    !crc32_update(0xFFFF_FFFFu32, data)
+}
+
+unsafe fn write_all_fd(fd: usize, mut data: &[u8]) -> Result<(), isize> {
+    while !data.is_empty() {
+        let w = dl_fr_syscall(SYS_WRITE, fd, data.as_ptr() as usize, data.len(), 0, 0, 0);
+        if w == -EINTR {
+            continue;
+        }
+        if w <= 0 {
+            return Err(if w < 0 { w } else { -EIO });
+        }
+        data = &data[w as usize..];
+    }
+    Ok(())
+}
+
+unsafe fn read_exact_fd(fd: usize, mut dst: &mut [u8]) -> Result<(), isize> {
+    while !dst.is_empty() {
+        let r = dl_fr_syscall(SYS_READ, fd, dst.as_mut_ptr() as usize, dst.len(), 0, 0, 0);
+        if r == -EINTR {
+            continue;
+        }
+        if r <= 0 {
+            return Err(if r < 0 { r } else { -EIO });
+        }
+        dst = &mut dst[r as usize..];
+    }
+    Ok(())
 }
 
 impl SharedArena {
@@ -155,49 +211,90 @@ impl SharedArena {
         self.magic = ARENA_MAGIC;
         self.version = ARENA_VERSION;
         self.lock = AtomicU32::new(0);
-        self.count = 0;
+        *self.count.get_mut() = 0;
         self.capacity = TABLE_CAPACITY as u32;
         self.default_uid = default_uid;
         self.default_gid = default_gid;
-        self._reserved_pid1 = 0;
+        self.lock_owner_pid = AtomicU32::new(0);
+        let entries = self.entries.get_mut();
         let mut i = 0;
         while i < TABLE_CAPACITY {
-            self.entries[i] = EMPTY_ENTRY;
+            entries[i] = EMPTY_ENTRY;
             i += 1;
         }
+        let pid_creds = self.pid_creds.get_mut();
         let mut k = 0;
         while k < PID_CRED_CAPACITY {
-            self.pid_creds[k] = EMPTY_PID_CRED;
+            pid_creds[k] = EMPTY_PID_CRED;
             k += 1;
         }
     }
 
     #[inline]
+    fn self_pid_u32() -> u32 {
+        let pid = unsafe { dl_fr_syscall(SYS_GETPID, 0, 0, 0, 0, 0, 0) };
+        if pid > 0 { pid as u32 } else { 0 }
+    }
+
+    #[inline]
     fn acquire(&self) {
+        let me = Self::self_pid_u32();
         if self
             .lock
             .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
+            self.lock_owner_pid.store(me, Ordering::Release);
             return;
         }
         let mut spins = 0u32;
+        let wait_ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: 200_000_000, // 200 ms bounded wait for dead-owner recovery
+        };
         loop {
             if self.lock.swap(2, Ordering::Acquire) == 0 {
+                self.lock_owner_pid.store(me, Ordering::Release);
                 return;
             }
             spins += 1;
             if spins > 64 {
-                unsafe {
-                    let _ = dl_fr_syscall(
+                let rc = unsafe {
+                    dl_fr_syscall(
                         SYS_FUTEX,
                         &self.lock as *const AtomicU32 as usize,
                         FUTEX_WAIT,
                         2,
+                        &wait_ts as *const Timespec as usize,
                         0,
                         0,
-                        0,
-                    );
+                    )
+                };
+                if rc == -ETIMEDOUT {
+                    let owner = self.lock_owner_pid.load(Ordering::Acquire);
+                    if owner != 0 && owner != me {
+                        // Only reclaim if the entire owning process is gone (ESRCH).
+                        let alive = unsafe { dl_fr_syscall(SYS_KILL, owner as usize, 0, 0, 0, 0, 0) };
+                        if alive == -ESRCH
+                            && self
+                                .lock_owner_pid
+                                .compare_exchange(owner, 0, Ordering::AcqRel, Ordering::Relaxed)
+                                .is_ok()
+                        {
+                            self.lock.store(0, Ordering::Release);
+                            unsafe {
+                                let _ = dl_fr_syscall(
+                                    SYS_FUTEX,
+                                    &self.lock as *const AtomicU32 as usize,
+                                    FUTEX_WAKE,
+                                    1,
+                                    0,
+                                    0,
+                                    0,
+                                );
+                            }
+                        }
+                    }
                 }
                 spins = 0;
             } else {
@@ -208,6 +305,7 @@ impl SharedArena {
 
     #[inline]
     fn release(&self) {
+        self.lock_owner_pid.store(0, Ordering::Release);
         if self.lock.swap(0, Ordering::Release) == 2 {
             unsafe {
                 let _ = dl_fr_syscall(
@@ -223,29 +321,52 @@ impl SharedArena {
         }
     }
 
-    pub fn set_pid_cred(&mut self, pid: u32, uid: u32, gid: u32) {
+    pub fn set_pid_cred(&self, pid: u32, uid: u32, gid: u32) {
         if pid == 0 {
             return;
         }
         self.acquire();
+        // SAFETY: `lock` held exclusively across processes.
+        let pid_creds = unsafe { &mut *self.pid_creds.get() };
         let start = (pid.wrapping_mul(0x9E37_79B1) as usize) & (PID_CRED_CAPACITY - 1);
         let mut i = 0;
         let mut empty_slot = None;
         while i < PID_CRED_CAPACITY {
             let idx = (start + i) & (PID_CRED_CAPACITY - 1);
-            if self.pid_creds[idx].pid == pid {
-                self.pid_creds[idx].uid = uid;
-                self.pid_creds[idx].gid = gid;
+            if pid_creds[idx].pid == pid {
+                pid_creds[idx].uid = uid;
+                pid_creds[idx].gid = gid;
                 self.release();
                 return;
             }
-            if self.pid_creds[idx].pid == 0 && empty_slot.is_none() {
+            if pid_creds[idx].pid == 0 && empty_slot.is_none() {
                 empty_slot = Some(idx);
             }
             i += 1;
         }
         let slot = empty_slot.unwrap_or(start);
-        self.pid_creds[slot] = PidCredEntry { pid, uid, gid };
+        pid_creds[slot] = PidCredEntry { pid, uid, gid };
+        self.release();
+    }
+
+    /// Remove an exited process's virtual credential entry (prevents stale PID reuse).
+    pub fn remove_pid_cred(&self, pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        self.acquire();
+        // SAFETY: `lock` held exclusively across processes.
+        let pid_creds = unsafe { &mut *self.pid_creds.get() };
+        let start = (pid.wrapping_mul(0x9E37_79B1) as usize) & (PID_CRED_CAPACITY - 1);
+        let mut i = 0;
+        while i < PID_CRED_CAPACITY {
+            let idx = (start + i) & (PID_CRED_CAPACITY - 1);
+            if pid_creds[idx].pid == pid {
+                pid_creds[idx] = EMPTY_PID_CRED;
+                break;
+            }
+            i += 1;
+        }
         self.release();
     }
 
@@ -254,12 +375,14 @@ impl SharedArena {
             return None;
         }
         self.acquire();
+        // SAFETY: `lock` held exclusively across processes.
+        let pid_creds = unsafe { &*self.pid_creds.get() };
         let start = (pid.wrapping_mul(0x9E37_79B1) as usize) & (PID_CRED_CAPACITY - 1);
         let mut i = 0;
         let mut res = None;
         while i < PID_CRED_CAPACITY {
             let idx = (start + i) & (PID_CRED_CAPACITY - 1);
-            let e = self.pid_creds[idx];
+            let e = pid_creds[idx];
             if e.pid == pid {
                 res = Some((e.uid, e.gid));
                 break;
@@ -273,11 +396,13 @@ impl SharedArena {
     /// Look up stored virtual metadata for `(dev, ino)`.
     pub fn get(&self, dev: u64, ino: u64) -> Option<MetaEntry> {
         self.acquire();
+        // SAFETY: `lock` held exclusively across processes.
+        let entries = unsafe { &*self.entries.get() };
         let mut idx = hash_dev_ino(dev, ino);
         let mut found = None;
         let mut probes = 0usize;
         while probes < TABLE_CAPACITY {
-            let e = self.entries[idx];
+            let e = entries[idx];
             if e.state == 0 {
                 break;
             }
@@ -294,7 +419,7 @@ impl SharedArena {
 
     /// Insert or update virtual metadata fields selected by `mask` (`MASK_*`).
     pub fn upsert(
-        &mut self,
+        &self,
         dev: u64,
         ino: u64,
         uid: u32,
@@ -304,11 +429,14 @@ impl SharedArena {
         mask: u32,
     ) -> bool {
         self.acquire();
+        // SAFETY: `lock` held exclusively across processes.
+        let entries = unsafe { &mut *self.entries.get() };
+        let count_ptr = self.count.get();
         let mut idx = hash_dev_ino(dev, ino);
         let mut ok = false;
         let mut probes = 0usize;
         while probes < TABLE_CAPACITY {
-            let e = &mut self.entries[idx];
+            let e = &mut entries[idx];
             if e.state == 0 {
                 e.state = 1;
                 e.dev = dev;
@@ -319,7 +447,9 @@ impl SharedArena {
                 // a directory or symlink's real kernel S_IFMT with S_IFREG (0o100644).
                 e.mode = if (mask & MASK_MODE) != 0 { mode } else { 0 };
                 e.rdev = if (mask & MASK_RDEV) != 0 { rdev } else { 0 };
-                self.count = self.count.saturating_add(1);
+                unsafe {
+                    *count_ptr = (*count_ptr).saturating_add(1);
+                }
                 ok = true;
                 break;
             }
@@ -346,15 +476,28 @@ impl SharedArena {
         ok
     }
 
-    /// Persist occupied entries to a NUL-terminated path (`files/fakeroot.bin`).
+    /// Atomically persist occupied entries to a NUL-terminated path (`files/fakeroot.bin`)
+    /// via `<path>.tmp` + `renameat`.
+    ///
+    /// **Pre-seccomp only:** Uses `dl_fr_syscall`, which is outside `shim-core`'s
+    /// whitelisted `svc` IP; never invoke after seccomp activation.
     /// File format: `[magic:4][version:4][count:4][crc32:4][entries: count * sizeof(MetaEntry)]`.
     pub fn save_to_path(&self, path_nul: &[u8]) -> Result<u32, isize> {
+        let path_len = path_nul.iter().position(|&b| b == 0).unwrap_or(path_nul.len());
+        if path_len == 0 || path_len + 5 > 512 {
+            return Err(-EINVAL);
+        }
+        let mut tmp_path = [0u8; 512];
+        tmp_path[..path_len].copy_from_slice(&path_nul[..path_len]);
+        tmp_path[path_len..path_len + 5].copy_from_slice(b".tmp\0");
+        let _ = unsafe { dl_fr_syscall(SYS_UNLINKAT, AT_FDCWD, tmp_path.as_ptr() as usize, 0, 0, 0, 0) };
+
         let fd = unsafe {
             dl_fr_syscall(
                 SYS_OPENAT,
                 AT_FDCWD,
-                path_nul.as_ptr() as usize,
-                O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC,
+                tmp_path.as_ptr() as usize,
+                O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC,
                 0o600,
                 0,
                 0,
@@ -363,70 +506,104 @@ impl SharedArena {
         if fd < 0 {
             return Err(fd);
         }
-        self.acquire();
+        let fd_u = fd as usize;
         let entry_size = core::mem::size_of::<MetaEntry>();
         let mut header = [0u8; 16];
         header[0..4].copy_from_slice(&ARENA_MAGIC);
         header[4..8].copy_from_slice(&ARENA_VERSION.to_le_bytes());
 
-        // Write placeholder header first, then stream occupied entries while computing CRC32.
+        let cleanup_fail = |err: isize| -> Result<u32, isize> {
+            unsafe {
+                let _ = dl_fr_syscall(SYS_CLOSE, fd_u, 0, 0, 0, 0, 0);
+                let _ = dl_fr_syscall(SYS_UNLINKAT, AT_FDCWD, tmp_path.as_ptr() as usize, 0, 0, 0, 0);
+            }
+            Err(err)
+        };
+
+        if let Err(e) = unsafe { write_all_fd(fd_u, &header) } {
+            return cleanup_fail(e);
+        }
+
+        // Snapshot entries in small stack batches so `lock` is not held across file writes.
         let mut crc = 0xFFFF_FFFFu32;
         let mut written_count = 0u32;
-        unsafe {
-            let _ = dl_fr_syscall(SYS_WRITE, fd as usize, header.as_ptr() as usize, 16, 0, 0, 0);
-        }
-        let mut i = 0;
-        while i < TABLE_CAPACITY {
-            let e = &self.entries[i];
-            if e.state == 1 {
-                let raw = unsafe {
-                    core::slice::from_raw_parts(e as *const MetaEntry as *const u8, entry_size)
-                };
-                // Fold into running CRC32
-                let mut j = 0;
-                while j < raw.len() {
-                    crc ^= raw[j] as u32;
-                    let mut b = 0;
-                    while b < 8 {
-                        let m = (crc & 1).wrapping_neg();
-                        crc = (crc >> 1) ^ (0xEDB8_8320 & m);
-                        b += 1;
-                    }
-                    j += 1;
+        let mut batch = [EMPTY_ENTRY; 16];
+        let mut cursor = 0usize;
+        while cursor < TABLE_CAPACITY {
+            let mut batch_n = 0usize;
+            self.acquire();
+            // SAFETY: `lock` held exclusively across processes.
+            let entries = unsafe { &*self.entries.get() };
+            while cursor < TABLE_CAPACITY && batch_n < batch.len() {
+                let e = entries[cursor];
+                cursor += 1;
+                if e.state == 1 {
+                    batch[batch_n] = e;
+                    batch_n += 1;
                 }
-                let w = unsafe {
-                    dl_fr_syscall(SYS_WRITE, fd as usize, raw.as_ptr() as usize, raw.len(), 0, 0, 0)
+            }
+            self.release();
+            let mut k = 0usize;
+            while k < batch_n {
+                let raw = unsafe {
+                    core::slice::from_raw_parts(&batch[k] as *const MetaEntry as *const u8, entry_size)
                 };
-                if w != raw.len() as isize {
-                    self.release();
-                    unsafe { let _ = dl_fr_syscall(SYS_CLOSE, fd as usize, 0, 0, 0, 0, 0); }
-                    return Err(if w < 0 { w } else { -5 });
+                crc = crc32_update(crc, raw);
+                if let Err(e) = unsafe { write_all_fd(fd_u, raw) } {
+                    return cleanup_fail(e);
                 }
                 written_count += 1;
+                k += 1;
             }
-            i += 1;
         }
-        self.release();
 
-        // Seek back to 0 and patch count + CRC32 (via lseek=62).
         header[8..12].copy_from_slice(&written_count.to_le_bytes());
         header[12..16].copy_from_slice(&(!crc).to_le_bytes());
-        unsafe {
-            let _ = dl_fr_syscall(62, fd as usize, 0, 0, 0, 0, 0); // SYS_lseek SEEK_SET
-            let _ = dl_fr_syscall(SYS_WRITE, fd as usize, header.as_ptr() as usize, 16, 0, 0, 0);
-            let _ = dl_fr_syscall(SYS_CLOSE, fd as usize, 0, 0, 0, 0, 0);
+        let seek_rc = unsafe { dl_fr_syscall(SYS_LSEEK, fd_u, 0, 0, 0, 0, 0) };
+        if seek_rc < 0 {
+            return cleanup_fail(seek_rc);
+        }
+        if let Err(e) = unsafe { write_all_fd(fd_u, &header) } {
+            return cleanup_fail(e);
+        }
+        let close_rc = unsafe { dl_fr_syscall(SYS_CLOSE, fd_u, 0, 0, 0, 0, 0) };
+        if close_rc < 0 {
+            unsafe {
+                let _ = dl_fr_syscall(SYS_UNLINKAT, AT_FDCWD, tmp_path.as_ptr() as usize, 0, 0, 0, 0);
+            }
+            return Err(close_rc);
+        }
+        let ren_rc = unsafe {
+            dl_fr_syscall(
+                SYS_RENAMEAT,
+                AT_FDCWD,
+                tmp_path.as_ptr() as usize,
+                AT_FDCWD,
+                path_nul.as_ptr() as usize,
+                0,
+                0,
+            )
+        };
+        if ren_rc < 0 {
+            unsafe {
+                let _ = dl_fr_syscall(SYS_UNLINKAT, AT_FDCWD, tmp_path.as_ptr() as usize, 0, 0, 0, 0);
+            }
+            return Err(ren_rc);
         }
         Ok(written_count)
     }
 
-    /// Load entries from `files/fakeroot.bin`, validating magic, version, and CRC32.
-    pub fn load_from_path(&mut self, path_nul: &[u8]) -> Result<u32, isize> {
+    /// Load entries from `files/fakeroot.bin`, validating magic, version, and CRC32
+    /// **before** inserting any entry into the shared arena (two-pass, zero-heap).
+    ///
+    /// **Pre-seccomp only:** Uses `dl_fr_syscall`; never invoke after seccomp activation.
+    pub fn load_from_path(&self, path_nul: &[u8]) -> Result<u32, isize> {
         let fd = unsafe {
             dl_fr_syscall(
                 SYS_OPENAT,
                 AT_FDCWD,
                 path_nul.as_ptr() as usize,
-                O_RDONLY | O_CLOEXEC,
+                O_RDONLY | O_NOFOLLOW | O_CLOEXEC,
                 0,
                 0,
                 0,
@@ -435,61 +612,66 @@ impl SharedArena {
         if fd < 0 {
             return Err(fd);
         }
+        let fd_u = fd as usize;
         let mut header = [0u8; 16];
-        let hn = unsafe { dl_fr_syscall(SYS_READ, fd as usize, header.as_mut_ptr() as usize, 16, 0, 0, 0) };
-        if hn != 16 {
-            unsafe { let _ = dl_fr_syscall(SYS_CLOSE, fd as usize, 0, 0, 0, 0, 0); }
-            return Err(-22);
+        if let Err(e) = unsafe { read_exact_fd(fd_u, &mut header) } {
+            unsafe { let _ = dl_fr_syscall(SYS_CLOSE, fd_u, 0, 0, 0, 0, 0); }
+            return Err(e);
         }
         if header[0..4] != ARENA_MAGIC
             || u32::from_le_bytes([header[4], header[5], header[6], header[7]]) != ARENA_VERSION
         {
-            unsafe { let _ = dl_fr_syscall(SYS_CLOSE, fd as usize, 0, 0, 0, 0, 0); }
-            return Err(-22);
+            unsafe { let _ = dl_fr_syscall(SYS_CLOSE, fd_u, 0, 0, 0, 0, 0); }
+            return Err(-EINVAL);
         }
         let count = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
         let expected_crc = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
         if count as usize > TABLE_CAPACITY {
-            unsafe { let _ = dl_fr_syscall(SYS_CLOSE, fd as usize, 0, 0, 0, 0, 0); }
-            return Err(-22);
+            unsafe { let _ = dl_fr_syscall(SYS_CLOSE, fd_u, 0, 0, 0, 0, 0); }
+            return Err(-EINVAL);
         }
 
         let entry_size = core::mem::size_of::<MetaEntry>();
-        let mut crc = 0xFFFF_FFFFu32;
-        let mut loaded = 0u32;
         let mut buf = [0u8; core::mem::size_of::<MetaEntry>()];
+
+        // Pass 1: verify complete CRC32 before mutating the arena.
+        let mut crc = 0xFFFF_FFFFu32;
         let mut i = 0u32;
         while i < count {
-            let rn = unsafe {
-                dl_fr_syscall(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, entry_size, 0, 0, 0)
-            };
-            if rn != entry_size as isize {
-                unsafe { let _ = dl_fr_syscall(SYS_CLOSE, fd as usize, 0, 0, 0, 0, 0); }
-                return Err(-5);
+            if let Err(e) = unsafe { read_exact_fd(fd_u, &mut buf[..entry_size]) } {
+                unsafe { let _ = dl_fr_syscall(SYS_CLOSE, fd_u, 0, 0, 0, 0, 0); }
+                return Err(e);
             }
-            let mut j = 0;
-            while j < buf.len() {
-                crc ^= buf[j] as u32;
-                let mut b = 0;
-                while b < 8 {
-                    let m = (crc & 1).wrapping_neg();
-                    crc = (crc >> 1) ^ (0xEDB8_8320 & m);
-                    b += 1;
-                }
-                j += 1;
+            crc = crc32_update(crc, &buf[..entry_size]);
+            i += 1;
+        }
+        if (!crc) != expected_crc {
+            unsafe { let _ = dl_fr_syscall(SYS_CLOSE, fd_u, 0, 0, 0, 0, 0); }
+            return Err(-EBADMSG);
+        }
+
+        // Pass 2: seek back to payload start and insert verified entries.
+        let seek_rc = unsafe { dl_fr_syscall(SYS_LSEEK, fd_u, 16, 0, 0, 0, 0) };
+        if seek_rc < 0 {
+            unsafe { let _ = dl_fr_syscall(SYS_CLOSE, fd_u, 0, 0, 0, 0, 0); }
+            return Err(seek_rc);
+        }
+        let mut loaded = 0u32;
+        i = 0;
+        while i < count {
+            if let Err(e) = unsafe { read_exact_fd(fd_u, &mut buf[..entry_size]) } {
+                unsafe { let _ = dl_fr_syscall(SYS_CLOSE, fd_u, 0, 0, 0, 0, 0); }
+                return Err(e);
             }
             let e: MetaEntry = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const MetaEntry) };
             if e.state == 1 {
-                self.upsert(e.dev, e.ino, e.uid, e.gid, e.mode, e.rdev, 0b1111);
-                loaded += 1;
+                if self.upsert(e.dev, e.ino, e.uid, e.gid, e.mode, e.rdev, 0b1111) {
+                    loaded += 1;
+                }
             }
             i += 1;
         }
-        unsafe { let _ = dl_fr_syscall(SYS_CLOSE, fd as usize, 0, 0, 0, 0, 0); }
-        let _ = crc32; // reserved for standalone buffer verification helper
-        if (!crc) != expected_crc {
-            return Err(-74); // EBADMSG
-        }
+        unsafe { let _ = dl_fr_syscall(SYS_CLOSE, fd_u, 0, 0, 0, 0, 0); }
         Ok(loaded)
     }
 }

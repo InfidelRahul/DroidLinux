@@ -57,7 +57,7 @@ extern "C" fn hook_set(
     if ptr.is_null() {
         return -1;
     }
-    let arena = unsafe { &mut *ptr };
+    let arena = unsafe { &*ptr };
     if arena.upsert(dev, ino, uid, gid, mode, rdev, mask) {
         0
     } else {
@@ -74,7 +74,9 @@ pub fn init_arena(
     let ptr = match existing_fd {
         Some(fd) => map_existing_arena(fd)?,
         None => {
-            let (_fd, p) = create_memfd_arena(state.creds.euid, state.creds.egid)?;
+            let (fd, p) = create_memfd_arena(state.creds.euid, state.creds.egid)?;
+            // The MAP_SHARED mapping stays valid after closing the memfd, avoiding an fd leak.
+            let _ = unsafe { crate::syscall::sc1(crate::abi::SYS_CLOSE, fd as usize) };
             p
         }
     };
