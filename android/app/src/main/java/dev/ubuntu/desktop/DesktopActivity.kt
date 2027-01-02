@@ -876,13 +876,29 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         if (extDisplay != null && presentation == null) {
             trackpadMode = true
             stopVsync()
+            // Detach phone surface cleanly before attaching external display surface.
+            runCatching { NativeBridge.nativeDetachSurface() }
+            runCatching { File(rootfs.runDir, "display-count.txt").writeText("2\n") }
             if (sessionActive) trackpadBanner.visibility = View.VISIBLE
-            presentation = ExternalDisplayPresentation(this, extDisplay, inputHandler).also { it.show() }
+            presentation = ExternalDisplayPresentation(
+                this,
+                extDisplay,
+                inputHandler,
+                onSurfaceReady = { runOnUiThread { startVsync() } },
+                onSurfaceLost = { runOnUiThread { stopVsync() } },
+            ).also { it.show() }
         } else if (extDisplay == null && presentation != null) {
+            stopVsync()
             presentation?.dismiss()
             presentation = null
             trackpadMode = false
             trackpadBanner.visibility = View.GONE
+            runCatching { File(rootfs.runDir, "display-count.txt").writeText("1\n") }
+            val (w, h) = currentOutputSize()
+            val hz = targetGuestHz()
+            inputHandler.setOutputBounds(w, h)
+            runCatching { NativeBridge.nativeUpdateOutput(w, h, hz) }
+            surfaceView.requestApplyInsets()
             if (surfaceView.holder.surface.isValid) {
                 runCatching { NativeBridge.nativeAttachSurface(surfaceView.holder.surface) }
                 startVsync()
