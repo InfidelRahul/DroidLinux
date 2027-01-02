@@ -11,6 +11,8 @@
 //!   Command proxying for non-KGSL GPUs remains honestly marked `proxy_status="stub"` until
 //!   a standalone host transport passes feasibility on target hardware.
 
+mod transport;
+
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -18,7 +20,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
+
+const MAX_GPU_CLIENTS: usize = 16;
+static ACTIVE_CLIENTS: AtomicUsize = AtomicUsize::new(0);
 
 const RTLD_LAZY: c_int = 1;
 const SOL_SOCKET: c_int = 1;
@@ -323,6 +330,7 @@ struct GpuCaps {
     kgsl_rw: bool,
     dma_heap_r: bool,
     mali_rw: bool,
+    dri_render_rw: bool,
     venus_supported: bool,
     fallback_reason: Option<String>,
     workarounds: Vec<&'static str>,
@@ -473,7 +481,7 @@ fn format_caps_json(caps: &GpuCaps) -> String {
         concat!(
             "{{\"path\":\"{}\",\"backend\":\"{}\",\"active_backend\":\"{}\",",
             "\"proxy_status\":\"{}\",\"hardware_accelerated\":{},",
-            "\"kgsl_rw\":{},\"dma_heap_r\":{},\"mali_rw\":{},",
+            "\"kgsl_rw\":{},\"dma_heap_r\":{},\"mali_rw\":{},\"dri_render_rw\":{},",
             "\"venus_supported\":{},\"device\":\"{}\",\"gpu_device\":\"{}\",",
             "\"vendor\":\"0x{:04x}\",\"device_id\":\"0x{:04x}\",",
             "\"driver_id\":{},\"driver_name\":\"{}\",\"driver_info\":\"{}\",",
@@ -502,6 +510,7 @@ fn format_caps_json(caps: &GpuCaps) -> String {
         caps.kgsl_rw,
         caps.dma_heap_r,
         caps.mali_rw,
+        caps.dri_render_rw,
         caps.venus_supported,
         json_escape(dev),
         json_escape(dev),
@@ -950,9 +959,13 @@ fn probe_egl() -> EglProbe {
         let mut ncfg = 0;
         if choose_config(dpy, attrs.as_ptr(), &mut cfg, 1, &mut ncfg) != 0 && ncfg > 0 && !cfg.is_null() {
             let pattrs = [EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE];
-            let cattrs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
+            let cattrs_es3 = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
+            let cattrs_es2 = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
             let ps = create_pbuffer(dpy, cfg, pattrs.as_ptr());
-            let ctx = create_ctx(dpy, cfg, EGL_NO_CONTEXT, cattrs.as_ptr());
+            let mut ctx = create_ctx(dpy, cfg, EGL_NO_CONTEXT, cattrs_es3.as_ptr());
+            if ctx == EGL_NO_CONTEXT {
+                ctx = create_ctx(dpy, cfg, EGL_NO_CONTEXT, cattrs_es2.as_ptr());
+            }
             if ps != EGL_NO_SURFACE && ctx != EGL_NO_CONTEXT && make_current(dpy, ps, ps, ctx) != 0 {
                 if !gl.is_null() {
                     let gl_get_string: Option<extern "C" fn(c_uint) -> *const c_char> =
@@ -1004,10 +1017,16 @@ fn detect_caps() -> GpuCaps {
     let kgsl_rw = can_open_rw("/dev/kgsl-3d0");
     let dma_heap_r = can_open_r("/dev/dma_heap/system");
     let mali_rw = can_open_rw("/dev/mali0");
+    let dri_render_rw = can_open_rw("/dev/dri/renderD128");
     let vk = probe_vulkan();
     let egl = probe_egl();
-    let (path, backend, hardware_accelerated, venus_supported, fallback_reason, workarounds) =
+    let (path, backend, hardware_accelerated, venus_supported, fallback_reason, mut workarounds) =
         select_backend(kgsl_rw, mali_rw, &vk, &egl);
+    let turnip_present = Path::new("/usr/lib/aarch64-linux-gnu/libvulkan_freedreno.so").exists()
+        || Path::new("/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json").exists();
+    if kgsl_rw && backend == "turnip-zink-kgsl" && !turnip_present {
+        workarounds.push("turnip-driver-not-staged");
+    }
     let _ = VK_EXT_SYNC_EXPORTABLE | VK_EXT_SYNC_IMPORTABLE;
     GpuCaps {
         path,
@@ -1017,6 +1036,7 @@ fn detect_caps() -> GpuCaps {
         kgsl_rw,
         dma_heap_r,
         mali_rw,
+        dri_render_rw,
         venus_supported,
         fallback_reason,
         workarounds,
@@ -1051,10 +1071,19 @@ fn verify_peer(stream: &UnixStream, expected_uid: u32) -> bool {
             &mut len,
         )
     };
-    rc == 0 && cred.uid == expected_uid
+    let ok = rc == 0 && len as usize == core::mem::size_of::<UCred>() && cred.uid == expected_uid;
+    if !ok {
+        eprintln!(
+            "gpu-host: rejected peer pid={} uid={} (expected uid={}, rc={rc}, len={len})",
+            cred.pid, cred.uid, expected_uid
+        );
+    }
+    ok
 }
 
 fn handle_client(mut stream: UnixStream, caps: GpuCaps) -> io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let mut hdr = [0u8; 8];
     while stream.read_exact(&mut hdr).is_ok() {
         if hdr[0..4] != MAGIC {
@@ -1126,9 +1155,15 @@ fn main() {
             if !verify_peer(&stream, uid) {
                 continue;
             }
+            if ACTIVE_CLIENTS.fetch_add(1, Ordering::AcqRel) >= MAX_GPU_CLIENTS {
+                ACTIVE_CLIENTS.fetch_sub(1, Ordering::AcqRel);
+                eprintln!("gpu-host: rejecting client (cap {MAX_GPU_CLIENTS} reached)");
+                continue;
+            }
             let c = caps.clone();
             thread::spawn(move || {
                 let _ = handle_client(stream, c);
+                ACTIVE_CLIENTS.fetch_sub(1, Ordering::AcqRel);
             });
         }
     }
@@ -1217,6 +1252,7 @@ mod tests {
             kgsl_rw: true,
             dma_heap_r: true,
             mali_rw: false,
+            dri_render_rw: false,
             venus_supported: false,
             fallback_reason: None,
             workarounds: vec!["disable-buffer-age"],
