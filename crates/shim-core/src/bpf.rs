@@ -22,6 +22,12 @@ const OFF_ARG0_LO: u32 = 16;
 const OFF_ARG1_LO: u32 = 24;
 const OFF_ARG2_LO: u32 = 32;
 
+// Local aarch64 syscall numbers (asm-generic/unistd.h) not yet exported by `crate::abi`.
+pub(crate) const SYS_RECVMMSG: usize = 243;
+pub(crate) const SYS_SENDMMSG: usize = 269;
+pub(crate) const SYS_CLOSE_RANGE: usize = 436;
+pub(crate) const SYS_FCHMODAT2: usize = 452;
+
 /// Syscalls always trapped by `shim-core`.
 pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
     // VFS / filesystem paths
@@ -43,6 +49,7 @@ pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
     SYS_MKNODAT,
     SYS_FCHMOD,
     SYS_FCHMODAT,
+    SYS_FCHMODAT2,
     SYS_FCHOWN,
     SYS_FCHOWNAT,
     SYS_UTIMENSAT,
@@ -53,6 +60,7 @@ pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
     SYS_FCHDIR,
     SYS_GETCWD,
     SYS_CHROOT,
+    SYS_CLOSE_RANGE,
     // Process / execution
     SYS_EXECVE,
     SYS_EXECVEAT,
@@ -99,6 +107,8 @@ pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
     SYS_GETSOCKOPT,
     SYS_SENDMSG,
     SYS_RECVMSG,
+    SYS_SENDMMSG,
+    SYS_RECVMMSG,
     SYS_MOUNT,
     SYS_UMOUNT2,
     SYS_PIVOT_ROOT,

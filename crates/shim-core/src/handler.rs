@@ -6,7 +6,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{fence, AtomicI32, AtomicU32, Ordering};
 
 use crate::abi::*;
-use crate::bpf::install_seccomp;
+use crate::bpf::{install_seccomp, SYS_CLOSE_RANGE, SYS_FCHMODAT2, SYS_RECVMMSG, SYS_SENDMMSG};
 use crate::elf_loader::{
     load_guest_exec, CredValues, LoaderState, ARG_ARENA_SIZE, ENV_ARENA_SIZE, MAX_EXEC_ARGS,
     MAX_EXEC_ENVS,
@@ -955,6 +955,142 @@ unsafe fn is_shim_internal_fd(state: &ShimState, fd: i32) -> bool {
     // with a pipe or socket (e.g. GLib g_spawn child_err_pipe), let close_cloexec_fds close it.
     let fl = sc3(SYS_FCNTL, fd as usize, F_GETFL, 0);
     fl >= 0 && (fl as usize & O_PATH) != 0
+}
+
+/// Collect active, verified `O_PATH` internal dirfds owned by `VfsState`, sorted ascending.
+unsafe fn collect_shim_internal_fds(state: &ShimState, out: &mut [u32; 9]) -> usize {
+    let mut cands = [0i32; 9];
+    cands[0] = state.vfs.rootfs_fd;
+    cands[1] = state.vfs.lower_fd;
+    cands[2] = state.vfs.upper_fd;
+    let mut i = 0usize;
+    while i < state.vfs.prefix_cache.len() {
+        cands[3 + i] = state.vfs.prefix_cache[i].fd;
+        i += 1;
+    }
+    let mut n = 0usize;
+    let mut ci = 0usize;
+    while ci < cands.len() {
+        let fd = cands[ci];
+        ci += 1;
+        if fd < 0 || !is_shim_internal_fd(state, fd) {
+            continue;
+        }
+        let ufd = fd as u32;
+        let mut dup = false;
+        let mut j = 0usize;
+        while j < n {
+            if out[j] == ufd {
+                dup = true;
+                break;
+            }
+            j += 1;
+        }
+        if !dup {
+            let mut k = n;
+            while k > 0 && out[k - 1] > ufd {
+                out[k] = out[k - 1];
+                k -= 1;
+            }
+            out[k] = ufd;
+            n += 1;
+        }
+    }
+    n
+}
+
+fn deactivate_dir_merges_in_range(state: &mut ShimState, first: u32, last: u32) {
+    let mut j = 0usize;
+    while j < MAX_DIR_MERGES {
+        let entry = &mut state.dir_merges[j];
+        if entry.active && entry.fd >= 0 {
+            let fd = entry.fd as u32;
+            if fd >= first && fd <= last {
+                entry.active = false;
+            }
+        }
+        j += 1;
+    }
+}
+
+/// Split `close_range(first, last, flags)` around active internal `O_PATH` dirfds
+/// (normally relocated to `>= vfs::INTERNAL_FD_MIN`) so guest fds close or become
+/// `FD_CLOEXEC` while `shim-core`'s handles remain intact.
+unsafe fn do_close_range(state: &mut ShimState, first: u32, last: u32, flags: u32) -> isize {
+    const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
+    const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+    if (flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC)) != 0 || first > last {
+        return -EINVAL;
+    }
+    let mut protected = [0u32; 9];
+    let pcount = collect_shim_internal_fds(state, &mut protected);
+    let mut seg_flags = flags;
+    let mut cur = first;
+    let mut done = false;
+    let mut i = 0usize;
+    while i < pcount {
+        let p = protected[i];
+        i += 1;
+        if p < cur {
+            continue;
+        }
+        if p > last {
+            break;
+        }
+        if cur < p {
+            let seg_end = p - 1;
+            let rc = sc3(SYS_CLOSE_RANGE, cur as usize, seg_end as usize, seg_flags as usize);
+            if rc < 0 {
+                return rc;
+            }
+            seg_flags &= !CLOSE_RANGE_UNSHARE;
+            if (flags & CLOSE_RANGE_CLOEXEC) == 0 {
+                deactivate_dir_merges_in_range(state, cur, seg_end);
+            }
+        }
+        match p.checked_add(1) {
+            Some(next) if next <= last => cur = next,
+            _ => {
+                done = true;
+                break;
+            }
+        }
+    }
+    if !done && cur <= last {
+        let rc = sc3(SYS_CLOSE_RANGE, cur as usize, last as usize, seg_flags as usize);
+        if rc < 0 {
+            return rc;
+        }
+        if (flags & CLOSE_RANGE_CLOEXEC) == 0 {
+            deactivate_dir_merges_in_range(state, cur, last);
+        }
+    }
+    0
+}
+
+unsafe fn do_fchmodat(
+    state: &ShimState,
+    dirfd: usize,
+    path_ptr: *const u8,
+    mode: usize,
+    flags: usize,
+    h1: &mut [u8; PATH_MAX_LEN],
+    g1: &mut [u8; PATH_MAX_LEN],
+) -> isize {
+    match resolve_simple(state, dirfd as i32, path_ptr, (flags & AT_SYMLINK_NOFOLLOW) == 0, true, h1, g1) {
+        Ok((ResolvedKind::HostPath, _, _)) => {
+            if let Some(set_hook) = state.set_hook {
+                let mut st = Stat::default();
+                if sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, h1.as_ptr() as usize, &mut st as *mut Stat as usize, flags) == 0 {
+                    set_hook(st.st_dev, st.st_ino, 0, 0, (st.st_mode & S_IFMT) | (mode as u32 & 0o7777), 0, 0b0100);
+                }
+            }
+            sc4(SYS_FCHMODAT, AT_FDCWD as usize, h1.as_ptr() as usize, mode & 0o0777, flags)
+        }
+        Ok((ResolvedKind::RelativeDirFd, _, _)) => sc4(SYS_FCHMODAT, dirfd, h1.as_ptr() as usize, mode & 0o0777, flags),
+        Ok(_) => 0,
+        Err(e) => e,
+    }
 }
 
 fn parse_fd_name(name: &[u8]) -> Option<i32> {
@@ -2312,20 +2448,114 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             }
             sc2(SYS_FCHMOD, a[0], safe_mode)
         }
-        SYS_FCHMODAT => {
-            match resolve_simple(state, a[0] as i32, a[1] as *const u8, (a[3] & AT_SYMLINK_NOFOLLOW) == 0, true, &mut h1, &mut g1) {
-                Ok((ResolvedKind::HostPath, _, _)) => {
+        SYS_CLOSE_RANGE => do_close_range(state, a[0] as u32, a[1] as u32, a[2] as u32),
+        SYS_FCHMODAT => do_fchmodat(state, a[0], a[1] as *const u8, a[2], a[3], &mut h1, &mut g1),
+        SYS_FCHMODAT2 => {
+            let flags = a[3];
+            let safe_mode = a[2] & 0o0777;
+            if (flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) != 0 {
+                return (-EINVAL, false);
+            }
+            let empty_path =
+                (flags & AT_EMPTY_PATH) != 0 && a[1] != 0 && *(a[1] as *const u8) == 0;
+            if empty_path {
+                let mut rc = sc4(SYS_FCHMODAT2, a[0], a[1], safe_mode, flags);
+                if rc == -ENOSYS {
+                    rc = sc2(SYS_FCHMOD, a[0], safe_mode);
+                }
+                if rc == 0 {
                     if let Some(set_hook) = state.set_hook {
                         let mut st = Stat::default();
-                        if sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, h1.as_ptr() as usize, &mut st as *mut Stat as usize, a[3]) == 0 {
-                            set_hook(st.st_dev, st.st_ino, 0, 0, (st.st_mode & S_IFMT) | (a[2] as u32 & 0o7777), 0, 0b0100);
+                        if sc2(SYS_FSTAT, a[0], &mut st as *mut Stat as usize) == 0 {
+                            set_hook(
+                                st.st_dev,
+                                st.st_ino,
+                                0,
+                                0,
+                                (st.st_mode & S_IFMT) | (a[2] as u32 & 0o7777),
+                                0,
+                                0b0100,
+                            );
                         }
                     }
-                    sc4(SYS_FCHMODAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2] & 0o0777, a[3])
                 }
-                Ok((ResolvedKind::RelativeDirFd, _, _)) => sc4(SYS_FCHMODAT, a[0], h1.as_ptr() as usize, a[2] & 0o0777, a[3]),
-                Ok(_) => 0,
-                Err(e) => e,
+                rc
+            } else if flags == 0 {
+                do_fchmodat(state, a[0], a[1] as *const u8, a[2], 0, &mut h1, &mut g1)
+            } else {
+                let nofollow = (flags & AT_SYMLINK_NOFOLLOW) != 0;
+                let stat_flags = if nofollow { AT_SYMLINK_NOFOLLOW } else { 0 };
+                match resolve_simple(state, a[0] as i32, a[1] as *const u8, !nofollow, true, &mut h1, &mut g1) {
+                    Ok((ResolvedKind::HostPath, _, _)) => {
+                        let mut st = Stat::default();
+                        let stat_rc = sc4(
+                            SYS_NEWFSTATAT,
+                            AT_FDCWD as usize,
+                            h1.as_ptr() as usize,
+                            &mut st as *mut Stat as usize,
+                            stat_flags,
+                        );
+                        if nofollow {
+                            if stat_rc < 0 {
+                                return (stat_rc, false);
+                            }
+                            if (st.st_mode & S_IFMT) == S_IFLNK {
+                                return (-EOPNOTSUPP, false);
+                            }
+                        }
+                        let mut rc = sc4(SYS_FCHMODAT2, AT_FDCWD as usize, h1.as_ptr() as usize, safe_mode, stat_flags);
+                        if rc == -ENOSYS {
+                            if nofollow {
+                                return (-EOPNOTSUPP, false);
+                            }
+                            rc = sc3(SYS_FCHMODAT, AT_FDCWD as usize, h1.as_ptr() as usize, safe_mode);
+                        }
+                        if rc == 0 && stat_rc == 0 {
+                            if let Some(set_hook) = state.set_hook {
+                                set_hook(
+                                    st.st_dev,
+                                    st.st_ino,
+                                    0,
+                                    0,
+                                    (st.st_mode & S_IFMT) | (a[2] as u32 & 0o7777),
+                                    0,
+                                    0b0100,
+                                );
+                            }
+                        }
+                        rc
+                    }
+                    Ok((ResolvedKind::RelativeDirFd, _, _)) => {
+                        if nofollow {
+                            let mut st = Stat::default();
+                            let stat_rc = sc4(
+                                SYS_NEWFSTATAT,
+                                a[0],
+                                h1.as_ptr() as usize,
+                                &mut st as *mut Stat as usize,
+                                AT_SYMLINK_NOFOLLOW,
+                            );
+                            if stat_rc < 0 {
+                                return (stat_rc, false);
+                            }
+                            if (st.st_mode & S_IFMT) == S_IFLNK {
+                                return (-EOPNOTSUPP, false);
+                            }
+                        }
+                        let rc = sc4(SYS_FCHMODAT2, a[0], h1.as_ptr() as usize, safe_mode, stat_flags);
+                        if rc == -ENOSYS {
+                            if nofollow {
+                                -EOPNOTSUPP
+                            } else {
+                                sc3(SYS_FCHMODAT, a[0], h1.as_ptr() as usize, safe_mode)
+                            }
+                        } else {
+                            rc
+                        }
+                    }
+                    Ok(_) => 0,
+                    Err(e) => e,
+                }
             }
         }
         SYS_FCHOWN => {
@@ -2659,6 +2889,9 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             }
             rc
         }
+        // Return -ENOSYS so glibc/callers fall back to sendmsg/recvmsg, which are
+        // trapped above to rewrite AF_UNIX paths and SCM_CREDENTIALS ucreds.
+        SYS_SENDMMSG | SYS_RECVMMSG => -ENOSYS,
 
         // SysV IPC fallback (memfd-backed)
         SYS_SHMGET => state.sysv.shmget(a[0] as i32, a[1], a[2]),

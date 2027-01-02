@@ -335,12 +335,19 @@ impl VfsState {
     }
 
     /// Look up a pre-opened `O_PATH` dirfd for a normalized absolute guest path.
-    pub fn lookup_cached_prefix(&self, norm_guest: &[u8]) -> Option<(i32, usize)> {
+    /// Validates the cached fd is still an `O_PATH` handle (invalidating the slot if not)
+    /// so guest fd closure or reuse cannot redirect lookups.
+    pub fn lookup_cached_prefix(&mut self, norm_guest: &[u8]) -> Option<(i32, usize)> {
         if self.overlay_active {
             return None;
         }
-        for entry in &self.prefix_cache {
+        for entry in &mut self.prefix_cache {
             if entry.fd >= 0 && starts_with_component(norm_guest, entry.guest_prefix) {
+                let fl = unsafe { sc3(SYS_FCNTL, entry.fd as usize, F_GETFL, 0) };
+                if fl < 0 || (fl as usize & O_PATH) == 0 {
+                    entry.fd = -1;
+                    return None;
+                }
                 let rest = entry.guest_prefix.len();
                 return Some((entry.fd, rest));
             }
@@ -667,15 +674,17 @@ impl VfsState {
                 if has_more && is_proc_or_sys {
                     // Keep walking components so /proc/self/exe, /proc/mounts, and /proc/sys/* match.
                 } else if !has_more || kind == ResolvedKind::HostPath {
-                    // Append any remaining suffix directly to host path for HostPath binds
+                    // Normalize any remaining suffix component-by-component onto HostPath binds
+                    // so `.` collapses and `..` stays clamped at the pass-through base.
                     if has_more && kind == ResolvedKind::HostPath {
                         let rem = &cur[rest_idx..cur_len];
-                        let total = copy_slice(out_host, host_len, rem).ok_or(-ENAMETOOLONG)?;
-                        if total >= PATH_MAX_LEN {
-                            return Err(-ENAMETOOLONG);
-                        }
-                        out_host[total] = 0;
-                        let gn = copy_slice(&mut norm, norm_len, rem).ok_or(-ENAMETOOLONG)?;
+                        let (total, gn) = append_normalized_rem(
+                            out_host,
+                            host_len,
+                            &mut norm,
+                            norm_len,
+                            rem,
+                        )?;
                         let g_out = copy_into_nul(out_guest, &norm[..gn])?;
                         return Ok((kind, total, g_out));
                     }
@@ -1246,13 +1255,16 @@ fn readlink_dirfd(fd: i32, out: &mut [u8; PATH_MAX_LEN]) -> usize {
     }
 }
 
+/// Minimum fd number reserved for relocated internal `O_PATH` dirfds.
+pub(crate) const INTERNAL_FD_MIN: i32 = 900;
+
 /// Move `shim-core`'s internal `O_PATH` directory handles out of low fd numbers
 /// (`3..899`) so guest `g_spawn`/`dup2` child pipes never collide with them.
 fn relocate_internal_fd(fd: i32) -> i32 {
     if fd < 0 {
         return fd;
     }
-    let hi = unsafe { sc3(SYS_FCNTL, fd as usize, F_DUPFD_CLOEXEC, 900) };
+    let hi = unsafe { sc3(SYS_FCNTL, fd as usize, F_DUPFD_CLOEXEC, INTERNAL_FD_MIN as usize) };
     if hi >= 0 {
         unsafe { let _ = sc1(SYS_CLOSE, fd as usize); }
         hi as i32
@@ -1326,6 +1338,69 @@ pub fn starts_with_component(path: &[u8], prefix: &[u8]) -> bool {
         return false;
     }
     path.len() == prefix.len() || path[prefix.len()] == b'/'
+}
+
+/// Normalize `rem` component-by-component onto `out_host[..host_base_len]` and
+/// `norm[..norm_base_len]`, collapsing `.` and clamping `..` strictly at the
+/// pass-through base so traversal can never pop above `host_base_len`.
+fn append_normalized_rem(
+    out_host: &mut [u8; PATH_MAX_LEN],
+    host_base_len: usize,
+    norm: &mut [u8; PATH_MAX_LEN],
+    norm_base_len: usize,
+    rem: &[u8],
+) -> Result<(usize, usize), isize> {
+    let mut h_len = host_base_len;
+    let mut n_len = norm_base_len;
+    let mut i = 0usize;
+    while i < rem.len() {
+        while i < rem.len() && rem[i] == b'/' {
+            i += 1;
+        }
+        if i >= rem.len() {
+            break;
+        }
+        let start = i;
+        while i < rem.len() && rem[i] != b'/' {
+            i += 1;
+        }
+        let comp = &rem[start..i];
+        if eq_bytes(comp, b".") {
+            continue;
+        }
+        if eq_bytes(comp, b"..") {
+            if h_len > host_base_len {
+                while h_len > host_base_len && out_host[h_len - 1] != b'/' {
+                    h_len -= 1;
+                }
+                if h_len > host_base_len {
+                    h_len -= 1;
+                }
+            }
+            if n_len > norm_base_len {
+                while n_len > norm_base_len && norm[n_len - 1] != b'/' {
+                    n_len -= 1;
+                }
+                if n_len > norm_base_len {
+                    n_len -= 1;
+                }
+            }
+            continue;
+        }
+        if h_len > 0 && out_host[h_len - 1] != b'/' {
+            h_len = copy_slice(out_host, h_len, b"/").ok_or(-ENAMETOOLONG)?;
+        }
+        h_len = copy_slice(out_host, h_len, comp).ok_or(-ENAMETOOLONG)?;
+        if n_len > 0 && norm[n_len - 1] != b'/' {
+            n_len = copy_slice(norm, n_len, b"/").ok_or(-ENAMETOOLONG)?;
+        }
+        n_len = copy_slice(norm, n_len, comp).ok_or(-ENAMETOOLONG)?;
+    }
+    if h_len >= PATH_MAX_LEN || n_len >= PATH_MAX_LEN {
+        return Err(-ENAMETOOLONG);
+    }
+    out_host[h_len] = 0;
+    Ok((h_len, n_len))
 }
 
 fn has_remaining_components(rem: &[u8]) -> bool {
