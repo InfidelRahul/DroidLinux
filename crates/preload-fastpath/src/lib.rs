@@ -1,8 +1,11 @@
-//! Phase 4 `LD_PRELOAD` path and UID fast-path accelerator (`libpreload_fastpath.so`).
+//! **QUARANTINED / EXPERIMENTAL (`preload-fastpath`).**
 //!
-//! Translates guest filesystem paths and virtual UID/GID in userspace (~50 ns) via
-//! `dlsym(RTLD_NEXT, ...)` so hot dynamically linked binaries avoid `SIGSYS` traps.
-//! Build inside Ubuntu 26.04's `glibc` environment for production guest injection.
+//! Do **NOT** pair `libpreload_fastpath.so` with `shim-core`: it translates paths to
+//! `<rootfs>/...` before calling `RTLD_NEXT`, which still traps into `shim-core` and
+//! causes double-prefixing (`<rootfs>/<rootfs>/...`). It also skips `.`/`..` clamping on
+//! pass-through prefixes, omits OverlayFS/symlink/`/proc/self/*` handling, calls `dlsym`
+//! uncached, and has a non-variadic `open`/`openat` ABI mismatch. Kept unstaged for
+//! reference until either removed or redesigned alongside `shim-core`.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 
