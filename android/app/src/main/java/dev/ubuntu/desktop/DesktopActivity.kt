@@ -374,6 +374,12 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         )
 
         surfaceContainer = findViewById(R.id.surfaceContainer)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
+        }
         surfaceView = findViewById(R.id.desktopSurface)
         surfaceView.contentDescription = "DLDesktop Wayland desktop display surface"
         val provider = ShellA11yProvider()
@@ -435,7 +441,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
                 dev != null && !dev.isVirtual &&
                     (dev.sources and android.view.InputDevice.SOURCE_MOUSE) == android.view.InputDevice.SOURCE_MOUSE
             }
-            if (hasMouse && !trackpadMode) {
+            if (hasMouse && !trackpadMode && hasWindowFocus()) {
                 surfaceView.requestPointerCapture()
             } else if (!trackpadMode) {
                 inputHandler.resetActiveState()
@@ -501,6 +507,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         DesktopService.onStateChanged = null
         stopVsync()
         handler.removeCallbacks(clipboardPollRunnable)
+        handler.removeCallbacks(bootPollRunnable)
         imeAccessoryBar.releaseAll()
         super.onPause()
     }

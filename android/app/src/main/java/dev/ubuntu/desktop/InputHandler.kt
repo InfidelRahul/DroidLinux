@@ -187,6 +187,7 @@ class InputHandler {
             MotionEvent.ACTION_MOVE -> {
                 for (i in 0 until event.pointerCount) {
                     val id = event.getPointerId(i)
+                    if (id !in activeTouchIds) continue
                     NativeBridge.nativeTouch(id, TOUCH_MOTION, mapX(event.getX(i)), mapY(event.getY(i)))
                 }
             }
@@ -357,9 +358,19 @@ class InputHandler {
         cursorY = mapY(event.y)
         NativeBridge.nativePointerMotion(cursorX, cursorY)
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> NativeBridge.nativePointerButton(BTN_LEFT, true)
-            MotionEvent.ACTION_UP -> NativeBridge.nativePointerButton(BTN_LEFT, false)
-            MotionEvent.ACTION_HOVER_MOVE -> {}
+            MotionEvent.ACTION_BUTTON_PRESS ->
+                NativeBridge.nativePointerButton(mapMouseButton(event.actionButton), true)
+            MotionEvent.ACTION_BUTTON_RELEASE ->
+                NativeBridge.nativePointerButton(mapMouseButton(event.actionButton), false)
+            MotionEvent.ACTION_DOWN -> {
+                val btn = if (event.actionButton != 0) mapMouseButton(event.actionButton) else BTN_LEFT
+                NativeBridge.nativePointerButton(btn, true)
+            }
+            MotionEvent.ACTION_UP -> {
+                val btn = if (event.actionButton != 0) mapMouseButton(event.actionButton) else BTN_LEFT
+                NativeBridge.nativePointerButton(btn, false)
+            }
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {}
             MotionEvent.ACTION_SCROLL -> emitWheelScroll(event)
         }
         return true
