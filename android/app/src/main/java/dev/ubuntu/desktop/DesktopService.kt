@@ -39,6 +39,8 @@ class DesktopService : Service() {
     private lateinit var rootfs: RootfsManager
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
+    private var busShimWatcher: Thread? = null
+    @Volatile
     private var running = false
 
     override fun onCreate() {
@@ -48,7 +50,11 @@ class DesktopService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_SHUTDOWN -> {
                 stopDesktop()
                 stopSelf()
@@ -65,7 +71,8 @@ class DesktopService : Service() {
                 startDesktop(width, height, refresh, seamless, appCmd)
             }
         }
-        return START_STICKY
+        // START_NOT_STICKY: process death drops Activity/Surface context, avoiding Android 14+ FGS restart timeouts.
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -494,14 +501,20 @@ class DesktopService : Service() {
             }
 
             // 4. Attach lightweight non-systemd logind-shim (org.freedesktop.login1 + systemd-scope).
+            busShimWatcher?.interrupt()
             val logindBin = File(nativeDir, "liblogindshim.so")
             if (logindBin.exists()) {
-                Thread({
+                val watcher = Thread({
                     var attempts = 0
-                    while (running && attempts < 200) {
+                    while (running && !Thread.currentThread().isInterrupted && attempts < 200) {
                         if (systemBusSock.exists()) {
-                            runCatching { Thread.sleep(100) }
-                            if (!running) return@Thread
+                            try {
+                                Thread.sleep(100)
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                return@Thread
+                            }
+                            if (!running || Thread.currentThread().isInterrupted) return@Thread
                             appendLog("[service] Attaching logind-shim (uid=$launchUid, user=$launchUser)")
                             spawn(
                                 "logind-shim",
@@ -521,12 +534,21 @@ class DesktopService : Service() {
                             return@Thread
                         }
                         attempts++
-                        runCatching { Thread.sleep(100) }
+                        try {
+                            Thread.sleep(100)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            return@Thread
+                        }
                     }
-                    if (running) {
+                    if (running && !Thread.currentThread().isInterrupted) {
                         appendLog("[service] No system_bus_socket detected; skipping logind-shim")
                     }
-                }, "bus-shim-watcher").start()
+                }, "bus-shim-watcher")
+                busShimWatcher = watcher
+                watcher.start()
+            } else {
+                busShimWatcher = null
             }
 
             val nm = getSystemService(NotificationManager::class.java)
@@ -665,9 +687,40 @@ class DesktopService : Service() {
         if (wasRunning) {
             appendLog("[service] DesktopService stopped")
         }
-        synchronized(childProcs) {
-            childProcs.forEach { runCatching { it.destroy() } }
-            childProcs.clear()
+        busShimWatcher?.interrupt()
+        busShimWatcher = null
+        val procs = synchronized(childProcs) {
+            childProcs.toList().also { childProcs.clear() }
+        }
+        procs.forEach { proc -> runCatching { proc.destroy() } }
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1500)
+        var interrupted = false
+        procs.forEach { proc ->
+            try {
+                val remainingMs = if (interrupted) {
+                    0L
+                } else {
+                    TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).coerceAtLeast(0L)
+                }
+                val exited = if (remainingMs > 0L) {
+                    proc.waitFor(remainingMs, TimeUnit.MILLISECONDS)
+                } else {
+                    !proc.isAlive
+                }
+                if (!exited) {
+                    proc.destroyForcibly()
+                }
+            } catch (_: InterruptedException) {
+                interrupted = true
+                if (proc.isAlive) {
+                    proc.destroyForcibly()
+                }
+            } catch (_: Throwable) {
+                // Best-effort teardown for already-exited child processes.
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt()
         }
         unregisterDnsNetworkCallback()
         runCatching { File(rootfs.runDir, "system_bus_socket").delete() }

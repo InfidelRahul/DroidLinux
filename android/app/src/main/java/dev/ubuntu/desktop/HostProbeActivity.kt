@@ -14,6 +14,8 @@ import android.widget.TextView
 import android.widget.Toast
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Minimal Phase 0 launcher that executes `nativeLibraryDir/libhostprobe.so`
@@ -85,9 +87,48 @@ class HostProbeActivity : Activity() {
                     val process = ProcessBuilder(cmd)
                         .redirectErrorStream(true)
                         .start()
-                    val stdout = process.inputStream.bufferedReader().readText()
-                    val exitCode = process.waitFor()
-                    val text = "$stdout\n[exit_code=$exitCode]"
+                    val outputRef = AtomicReference("")
+                    val readErrRef = AtomicReference<Throwable?>(null)
+                    val reader = Thread({
+                        try {
+                            outputRef.set(process.inputStream.bufferedReader().readText())
+                        } catch (t: Throwable) {
+                            readErrRef.set(t)
+                        }
+                    }, "host-probe-reader")
+                    reader.isDaemon = true
+                    reader.start()
+                    val finished = try {
+                        process.waitFor(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                    } catch (ie: InterruptedException) {
+                        process.destroyForcibly()
+                        runCatching { process.inputStream.close() }
+                        reader.interrupt()
+                        Thread.currentThread().interrupt()
+                        throw ie
+                    }
+                    val text = if (!finished) {
+                        process.destroyForcibly()
+                        runCatching { process.inputStream.close() }
+                        runCatching { process.waitFor(1, TimeUnit.SECONDS) }
+                        runCatching { reader.join(500) }
+                        val partial = outputRef.get()
+                        if (partial.isNotEmpty()) {
+                            "$partial\n[timeout after ${PROBE_TIMEOUT_SECONDS}s]"
+                        } else {
+                            "ERROR: ${probeFile.name} timed out after ${PROBE_TIMEOUT_SECONDS}s"
+                        }
+                    } else {
+                        runCatching { reader.join(1000) }
+                        val stdout = outputRef.get()
+                        val readErr = readErrRef.get()
+                        val exitCode = process.exitValue()
+                        if (readErr != null && stdout.isEmpty()) {
+                            "ERROR reading probe output: ${readErr::class.java.simpleName}: ${readErr.message}\n[exit_code=$exitCode]"
+                        } else {
+                            "$stdout\n[exit_code=$exitCode]"
+                        }
+                    }
                     // Split long logcat lines cleanly so nothing is truncated at 4 KiB.
                     text.lineSequence().forEach { line -> Log.i(TAG, line) }
                     text
@@ -107,5 +148,6 @@ class HostProbeActivity : Activity() {
 
     companion object {
         private const val TAG = "DroidLinuxProbe"
+        private const val PROBE_TIMEOUT_SECONDS = 5L
     }
 }
