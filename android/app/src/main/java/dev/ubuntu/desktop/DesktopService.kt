@@ -204,36 +204,6 @@ class DesktopService : Service() {
         return Triple(outW.coerceAtLeast(320), outH.coerceAtLeast(240), outHz)
     }
 
-    private fun writeHardwareDisplayModes(baseW: Int, baseH: Int) {
-        runCatching {
-            val dm = getSystemService(DisplayManager::class.java)
-            val disp = dm?.getDisplay(Display.DEFAULT_DISPLAY)
-            val portrait = baseH >= baseW
-            val lines = LinkedHashMap<Pair<Int, Int>, Pair<Int, Int>>()
-            disp?.supportedModes?.forEach { m ->
-                val mw = m.physicalWidth
-                val mh = m.physicalHeight
-                val key = if ((mh >= mw) == portrait) mw to mh else mh to mw
-                val hz = kotlin.math.round(m.refreshRate).toInt().coerceIn(30, 360)
-                val prev = lines[key]
-                if (prev == null || hz > prev.first) {
-                    lines[key] = hz to m.modeId
-                }
-            }
-            if (lines.isEmpty()) {
-                val hz = kotlin.math.round(disp?.refreshRate ?: 60f).toInt().coerceIn(30, 360)
-                lines[baseW to baseH] = hz to 0
-            }
-            val text = lines.entries
-                .sortedByDescending { it.key.first.toLong() * it.key.second.toLong() }
-                .joinToString("\n") { (sz, meta) -> "${sz.first}x${sz.second}@${meta.first} ${meta.second}" } + "\n"
-            val tmp = File(rootfs.runDir, "display-modes.txt.tmp")
-            val dst = File(rootfs.runDir, "display-modes.txt")
-            tmp.writeText(text)
-            tmp.renameTo(dst)
-        }
-    }
-
     private fun startDesktop(
         width: Int,
         height: Int,
@@ -292,7 +262,8 @@ class DesktopService : Service() {
             File(rootfs.runDir, "dl-launcher.sock").delete()
             File(rootfs.runDir, "dl-session.sh").delete()
             File(rootfs.runDir, "display-mode.req").delete()
-            writeHardwareDisplayModes(width, height)
+            val dm = getSystemService(DisplayManager::class.java)
+            writeHardwareDisplayModes(dm?.getDisplay(Display.DEFAULT_DISPLAY), rootfs.runDir, width, height)
             val waylandTrace = File(rootfs.runDir, "wayland.log").apply { delete() }
             val sandboxTrace = File(rootfs.runDir, "sandbox.log").apply { delete() }
 
@@ -324,6 +295,7 @@ class DesktopService : Service() {
             val debPack = rootfs.prepareBundledDebs(::appendLog)
             if (shimBin.exists() && rootfs.isRootfsReady() && debPack != null && rootfs.needsDebInstall(debPack)) {
                 appendLog("[service] Installing ${debPack.debFiles.size} bundled .deb package(s) into guest rootfs...")
+                val adminRule = RootfsManager.ADMIN_SUDOERS_RULE.trimEnd('\n')
                 val installScript = File(rootfs.runDir, "dl-install-debs.sh")
                 installScript.writeText(
                     """
@@ -345,9 +317,9 @@ class DesktopService : Service() {
                     fi
                     if id admin >/dev/null 2>&1; then
                         mkdir -p /etc/sudoers.d
-                        if ! grep -qxF 'admin ALL=(ALL:ALL) ALL' /etc/sudoers.d/admin 2>/dev/null; then
+                        if ! grep -qxF '$adminRule' /etc/sudoers.d/admin 2>/dev/null; then
                             rm -f /etc/sudoers.d/admin
-                            printf 'admin ALL=(ALL:ALL) ALL\n' > /etc/sudoers.d/admin
+                            printf '$adminRule\n' > /etc/sudoers.d/admin
                             chmod 0440 /etc/sudoers.d/admin
                         fi
                     fi
@@ -832,5 +804,38 @@ class DesktopService : Service() {
         const val EXTRA_REFRESH_HZ = "refresh_hz"
         const val EXTRA_SEAMLESS = "seamless"
         const val EXTRA_APP_CMD = "app_cmd"
+
+        internal fun writeHardwareDisplayModes(
+            disp: Display?,
+            runDir: File,
+            baseW: Int,
+            baseH: Int,
+        ) {
+            runCatching {
+                val portrait = baseH >= baseW
+                val lines = LinkedHashMap<Pair<Int, Int>, Pair<Int, Int>>()
+                disp?.supportedModes?.forEach { m ->
+                    val mw = m.physicalWidth
+                    val mh = m.physicalHeight
+                    val key = if ((mh >= mw) == portrait) mw to mh else mh to mw
+                    val hz = kotlin.math.round(m.refreshRate).toInt().coerceIn(30, 360)
+                    val prev = lines[key]
+                    if (prev == null || hz > prev.first) {
+                        lines[key] = hz to m.modeId
+                    }
+                }
+                if (lines.isEmpty()) {
+                    val hz = kotlin.math.round(disp?.refreshRate ?: 60f).toInt().coerceIn(30, 360)
+                    lines[baseW to baseH] = hz to 0
+                }
+                val text = lines.entries
+                    .sortedByDescending { it.key.first.toLong() * it.key.second.toLong() }
+                    .joinToString("\n") { (sz, meta) -> "${sz.first}x${sz.second}@${meta.first} ${meta.second}" } + "\n"
+                val tmp = File(runDir, "display-modes.txt.tmp")
+                val dst = File(runDir, "display-modes.txt")
+                tmp.writeText(text)
+                tmp.renameTo(dst)
+            }
+        }
     }
 }

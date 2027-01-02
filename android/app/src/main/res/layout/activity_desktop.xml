@@ -4,7 +4,7 @@
     android:layout_height="match_parent"
     android:background="#FF0D1117">
 
-    <!-- SafeArea container keeps GNOME top bar and dock clear of cutouts and rounded corners -->
+    <!-- SafeArea container keeps the DLDesktop/dl-compositor top bar and dock clear of cutouts and rounded corners -->
     <FrameLayout
         android:id="@+id/surfaceContainer"
         android:layout_width="match_parent"

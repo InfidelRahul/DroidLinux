@@ -930,32 +930,8 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
     }
 
     private fun writeHardwareDisplayModes(baseW: Int, baseH: Int) {
-        runCatching {
-            val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
-            val portrait = baseH >= baseW
-            val lines = LinkedHashMap<Pair<Int, Int>, Pair<Int, Int>>()
-            disp?.supportedModes?.forEach { m ->
-                val mw = m.physicalWidth
-                val mh = m.physicalHeight
-                val key = if ((mh >= mw) == portrait) mw to mh else mh to mw
-                val hz = kotlin.math.round(m.refreshRate).toInt().coerceIn(30, 360)
-                val prev = lines[key]
-                if (prev == null || hz > prev.first) {
-                    lines[key] = hz to m.modeId
-                }
-            }
-            if (lines.isEmpty()) {
-                val hz = kotlin.math.round(disp?.refreshRate ?: 60f).toInt().coerceIn(30, 360)
-                lines[baseW to baseH] = hz to 0
-            }
-            val text = lines.entries
-                .sortedByDescending { it.key.first.toLong() * it.key.second.toLong() }
-                .joinToString("\n") { (sz, meta) -> "${sz.first}x${sz.second}@${meta.first} ${meta.second}" } + "\n"
-            val tmp = File(rootfs.runDir, "display-modes.txt.tmp")
-            val dst = File(rootfs.runDir, "display-modes.txt")
-            tmp.writeText(text)
-            tmp.renameTo(dst)
-        }
+        val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
+        DesktopService.writeHardwareDisplayModes(disp, rootfs.runDir, baseW, baseH)
     }
 
     private fun applyHardwareModeBySize(reqW: Int, reqH: Int) {
@@ -1999,7 +1975,6 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, DisplayManager.Displ
         private const val REQ_PICK_SAF = 2002
         private const val REQ_IMPORT_FILE = 2003
         private const val REQ_EXPORT_FILE = 2004
-        private const val KEY_RES_PCT = "resolution_pct"
         private const val KEY_OUT_W = "output_w"
         private const val KEY_OUT_H = "output_h"
         private const val KEY_REFRESH_MODE = "refresh_mode"

@@ -14,9 +14,9 @@ import kotlin.math.roundToInt
  * trackpad gestures (during external HDMI `Presentation` or `Mouse` chip mode),
  * and hardware keyboard `KeyEvent`s into Wayland input calls on `NativeBridge`.
  *
- * Phone `Touch` mode intentionally drives `wl_pointer` (motion/button + `wl_pointer` v7
- * `axis_source=finger`/`axis_stop`) because `mutter-devkit` unbinds `wl_touch` unless
- * touch emulation is toggled on inside the guest viewer.
+ * When `useNativeTouch` is enabled (`DLDesktop` / `dl-compositor` backend), phone `Touch`
+ * mode forwards real multi-touch `wl_touch` events. Otherwise (fallback backend), it drives
+ * `wl_pointer` (motion/button + `wl_pointer` v7 `axis_source=finger`/`axis_stop`).
  */
 class InputHandler {
     private val mainHandler = Handler(Looper.getMainLooper())

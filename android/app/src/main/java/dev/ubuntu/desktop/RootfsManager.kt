@@ -706,14 +706,20 @@ class RootfsManager(private val context: Context) {
         if (!sudoersDir.isDirectory) sudoersDir.mkdirs()
         runCatching { Os.chmod(sudoersDir.absolutePath, 0x1ed) } // 0755
         val adminRule = File(sudoersDir, "admin")
-        val expected = "admin ALL=(ALL:ALL) ALL\n"
         val current = runCatching { adminRule.readText() }.getOrNull()
-        if (current != expected) {
+        if (current != ADMIN_SUDOERS_RULE) {
+            val tmp = File(sudoersDir, "admin.tmp")
             runCatching {
-                adminRule.writeText(expected)
-                Os.chmod(adminRule.absolutePath, 0x120) // 0440
+                tmp.delete()
+                tmp.writeText(ADMIN_SUDOERS_RULE)
+                Os.chmod(tmp.absolutePath, 0x120) // 0440
+                if (!tmp.renameTo(adminRule)) {
+                    adminRule.delete()
+                    check(tmp.renameTo(adminRule)) { "rename ${tmp.name} to ${adminRule.name} failed" }
+                }
                 log("[service] Configured /etc/sudoers.d/admin for sudo access")
             }.onFailure { err ->
+                tmp.delete()
                 log("[service] WARN: could not write /etc/sudoers.d/admin: ${err.message}")
             }
         }
@@ -915,5 +921,6 @@ class RootfsManager(private val context: Context) {
 
     companion object {
         private const val KEY_SAF_URI = "saf_android_uri"
+        internal const val ADMIN_SUDOERS_RULE = "admin ALL=(ALL:ALL) ALL\n"
     }
 }
