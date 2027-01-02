@@ -65,8 +65,9 @@ pub const TRAPPED_SYSCALLS_CORE: &[usize] = &[
     SYS_EXECVE,
     SYS_EXECVEAT,
     SYS_EXIT_GROUP,
-    // Leave clone/clone3 native (SECCOMP_RET_ALLOW): kernel copies seccomp filter + SIGSYS
-    // handler automatically, whereas trapping clone with child_stack != 0 breaks pthread_create.
+    // Keep CLONE_THREAD native (SECCOMP_RET_ALLOW) for pthread_create; trap all other
+    // SYS_CLONE calls in the prologue below so forked children reset SIGSYS_LOCK, creds,
+    // and sigaltstack safely (and vfork/clone_new stay isolated).
     // Protect shim-core's SIGSYS handler and 512 KiB sigaltstack from guest overrides,
     // and virtualize prctl(PR_GET_AUXV / PR_GET_NAME) so AT_EXECFN never leaks host_exe.
     SYS_SIGALTSTACK,
@@ -164,11 +165,11 @@ pub fn build_filter(
         0
     };
     let nr_count = TRAPPED_SYSCALLS_CORE.len() + TRAPPED_SYSCALLS_STUBS.len() + sysv_count;
-    // Header: 7 insns ([0..7]), clone3/clone special handling: 6 insns ([7..13]),
-    // socket(AF_NETLINK, _, NETLINK_AUDIT|NETLINK_KOBJECT_UEVENT) -> EPROTONOSUPPORT: 6 insns ([13..19]),
-    // ioctl(_, TC*S2, _) -> TRAP (Android SELinux denies termios2 ioctls): 6 insns ([19..25]),
+    // Header: 7 insns ([0..7]), clone3/clone special handling: 4 insns ([7..11]),
+    // socket(AF_NETLINK, _, NETLINK_AUDIT|NETLINK_KOBJECT_UEVENT) -> EPROTONOSUPPORT: 6 insns ([11..17]),
+    // ioctl(_, TC*S2, _) -> TRAP (Android SELinux denies termios2 ioctls): 6 insns ([17..23]),
     // comparisons: nr_count, trailer: ALLOW, TRAP, ENOSYS, EPROTONOSUPPORT (4 insns)
-    let total = 7 + 6 + 6 + 6 + nr_count + 4;
+    let total = 7 + 4 + 6 + 6 + nr_count + 4;
     if total > out.len() {
         return None;
     }
@@ -176,7 +177,7 @@ pub fn build_filter(
     let ip_lo = (whitelist_ip & 0xFFFF_FFFF) as u32;
     let ip_hi = (whitelist_ip >> 32) as u32;
     let clone_check_idx = 7 + 1;
-    let socket_check_idx = 7 + 6;
+    let socket_check_idx = 7 + 4;
     let ioctl_check_idx = socket_check_idx + 6;
     let chain_idx = ioctl_check_idx + 6;
     // Place ALLOW immediately after the comparison chain so the final `jf=0`
@@ -217,7 +218,7 @@ pub fn build_filter(
         jf: 0,
         k: SYS_CLONE3 as u32,
     };
-    // [8] If nr == SYS_CLONE -> inspect flags in arg0; else jump to socket check ([13]).
+    // [8] If nr == SYS_CLONE -> inspect flags in arg0; else jump to socket check ([11]).
     out[clone_check_idx] = SockFilter {
         code: BPF_JMP_JEQ_K,
         jt: 0,
@@ -226,29 +227,15 @@ pub fn build_filter(
     };
     // [9] Load clone flags (args[0] low 32 bits).
     out[9] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_ARG0_LO };
-    // [10] If CLONE_THREAD is set (pthread_create) -> ALLOW natively.
+    // [10] If CLONE_THREAD is set (pthread_create) -> ALLOW natively; else TRAP so the
+    // handler resets SIGSYS_LOCK/creds/sigaltstack in the child and isolates vfork/clone_new.
     out[10] = SockFilter {
         code: BPF_JMP_JSET_K,
         jt: (allow_idx - 11) as u8,
-        jf: 0,
+        jf: (trap_idx - 11) as u8,
         k: CLONE_THREAD as u32,
     };
-    // [11] If CLONE_VM/CLONE_VFORK (without CLONE_THREAD) or CLONE_NEW* is set -> TRAP
-    // so handler isolates vfork/posix_spawn and records namespace creation errors.
-    out[11] = SockFilter {
-        code: BPF_JMP_JSET_K,
-        jt: (trap_idx - 12) as u8,
-        jf: 0,
-        k: (CLONE_VM | CLONE_VFORK | CLONE_NEW_MASK) as u32,
-    };
-    // [12] Plain fork() -> ALLOW natively.
-    out[12] = SockFilter {
-        code: BPF_JMP_JEQ_K,
-        jt: (allow_idx - 13) as u8,
-        jf: (allow_idx - 13) as u8,
-        k: 0,
-    };
-    // [13] If nr == SYS_SOCKET -> inspect (domain, protocol) so NETLINK_AUDIT returns
+    // [11] If nr == SYS_SOCKET -> inspect (domain, protocol) so NETLINK_AUDIT returns
     // EPROTONOSUPPORT instead of Android SELinux EACCES (which makes libpam abort with SYSTEM_ERR).
     out[socket_check_idx] = SockFilter {
         code: BPF_JMP_JEQ_K,
@@ -256,32 +243,32 @@ pub fn build_filter(
         jf: (ioctl_check_idx - (socket_check_idx + 1)) as u8,
         k: SYS_SOCKET as u32,
     };
-    // [14] Load socket domain (args[0] low 32 bits).
+    // [12] Load socket domain (args[0] low 32 bits).
     out[socket_check_idx + 1] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_ARG0_LO };
-    // [15] If domain != AF_NETLINK -> ALLOW natively (zero overhead for TCP/UDP/Unix sockets).
+    // [13] If domain != AF_NETLINK -> ALLOW natively (zero overhead for TCP/UDP/Unix sockets).
     out[socket_check_idx + 2] = SockFilter {
         code: BPF_JMP_JEQ_K,
         jt: 0,
         jf: (allow_idx - (socket_check_idx + 3)) as u8,
         k: AF_NETLINK as u32,
     };
-    // [16] Load socket protocol (args[2] low 32 bits).
+    // [14] Load socket protocol (args[2] low 32 bits).
     out[socket_check_idx + 3] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_ARG2_LO };
-    // [17] If protocol == NETLINK_AUDIT -> EPROTONOSUPPORT.
+    // [15] If protocol == NETLINK_AUDIT -> EPROTONOSUPPORT.
     out[socket_check_idx + 4] = SockFilter {
         code: BPF_JMP_JEQ_K,
         jt: (eprotonosupport_idx - (socket_check_idx + 5)) as u8,
         jf: 0,
         k: NETLINK_AUDIT,
     };
-    // [18] If protocol == NETLINK_KOBJECT_UEVENT -> TRAP (handler returns idle dgram fd for logind).
+    // [16] If protocol == NETLINK_KOBJECT_UEVENT -> TRAP (handler returns idle dgram fd for logind).
     out[socket_check_idx + 5] = SockFilter {
         code: BPF_JMP_JEQ_K,
         jt: (trap_idx - (socket_check_idx + 6)) as u8,
         jf: (allow_idx - (socket_check_idx + 6)) as u8,
         k: NETLINK_KOBJECT_UEVENT,
     };
-    // [19] If nr == SYS_IOCTL -> trap only termios2 ioctls blocked by Android 15 SELinux
+    // [17] If nr == SYS_IOCTL -> trap only termios2 ioctls blocked by Android 15 SELinux
     // (TCGETS2/TCSETS2/TCSETSW2/TCSETSF2) so all other ioctls run natively with zero trap cost.
     out[ioctl_check_idx] = SockFilter {
         code: BPF_JMP_JEQ_K,
@@ -289,9 +276,9 @@ pub fn build_filter(
         jf: (chain_idx - (ioctl_check_idx + 1)) as u8,
         k: SYS_IOCTL as u32,
     };
-    // [20] Load ioctl request code (args[1] low 32 bits).
+    // [18] Load ioctl request code (args[1] low 32 bits).
     out[ioctl_check_idx + 1] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: OFF_ARG1_LO };
-    // [21..25] Trap TCGETS2/TCSETS2/TCSETSW2/TCSETSF2; allow every other ioctl natively.
+    // [19..23] Trap TCGETS2/TCSETS2/TCSETSW2/TCSETSF2; allow every other ioctl natively.
     out[ioctl_check_idx + 2] = SockFilter {
         code: BPF_JMP_JEQ_K,
         jt: (trap_idx - (ioctl_check_idx + 3)) as u8,

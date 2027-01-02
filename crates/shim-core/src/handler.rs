@@ -1078,7 +1078,12 @@ unsafe fn do_fchmodat(
     g1: &mut [u8; PATH_MAX_LEN],
 ) -> isize {
     match resolve_simple(state, dirfd as i32, path_ptr, (flags & AT_SYMLINK_NOFOLLOW) == 0, true, h1, g1) {
-        Ok((ResolvedKind::HostPath, _, _)) => {
+        Ok((ResolvedKind::HostPath, _, glen)) => {
+            if state.vfs.overlay_active {
+                if let Err(e) = state.vfs.copy_up_if_needed(&g1[..glen]) {
+                    return e;
+                }
+            }
             if let Some(set_hook) = state.set_hook {
                 let mut st = Stat::default();
                 if sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, h1.as_ptr() as usize, &mut st as *mut Stat as usize, flags) == 0 {
@@ -1380,7 +1385,8 @@ fn do_execve(
                     env_pos += n;
                     env_count += 1;
                 }
-                Err(_) => continue,
+                Err(e) if e == -ENAMETOOLONG => return -E2BIG,
+                Err(e) => return e,
             }
         }
     }
@@ -2486,15 +2492,45 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                 let nofollow = (flags & AT_SYMLINK_NOFOLLOW) != 0;
                 let stat_flags = if nofollow { AT_SYMLINK_NOFOLLOW } else { 0 };
                 match resolve_simple(state, a[0] as i32, a[1] as *const u8, !nofollow, true, &mut h1, &mut g1) {
-                    Ok((ResolvedKind::HostPath, _, _)) => {
+                    Ok((ResolvedKind::HostPath, _, glen)) => {
                         let mut st = Stat::default();
-                        let stat_rc = sc4(
+                        let mut stat_rc = sc4(
                             SYS_NEWFSTATAT,
                             AT_FDCWD as usize,
                             h1.as_ptr() as usize,
                             &mut st as *mut Stat as usize,
                             stat_flags,
                         );
+                        if stat_rc == -ENOENT && state.vfs.overlay_active {
+                            if nofollow {
+                                let mut lst = Stat::default();
+                                if let Ok((ResolvedKind::HostPath, _, _)) =
+                                    resolve_simple(state, a[0] as i32, a[1] as *const u8, false, false, &mut h2, &mut g2)
+                                {
+                                    if sc4(
+                                        SYS_NEWFSTATAT,
+                                        AT_FDCWD as usize,
+                                        h2.as_ptr() as usize,
+                                        &mut lst as *mut Stat as usize,
+                                        AT_SYMLINK_NOFOLLOW,
+                                    ) == 0
+                                        && (lst.st_mode & S_IFMT) == S_IFLNK
+                                    {
+                                        return (-EOPNOTSUPP, false);
+                                    }
+                                }
+                            }
+                            if let Err(e) = state.vfs.copy_up_if_needed(&g1[..glen]) {
+                                return (e, false);
+                            }
+                            stat_rc = sc4(
+                                SYS_NEWFSTATAT,
+                                AT_FDCWD as usize,
+                                h1.as_ptr() as usize,
+                                &mut st as *mut Stat as usize,
+                                stat_flags,
+                            );
+                        }
                         if nofollow {
                             if stat_rc < 0 {
                                 return (stat_rc, false);
@@ -2588,10 +2624,21 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                 0
             } else {
                 match resolve_simple(state, a[0] as i32, a[1] as *const u8, (a[4] & AT_SYMLINK_NOFOLLOW) == 0, false, &mut h1, &mut g1) {
-                    Ok((ResolvedKind::HostPath, _, _)) => {
+                    Ok((ResolvedKind::HostPath, _, glen)) => {
+                        let mut host_ptr = h1.as_ptr();
+                        if state.vfs.overlay_active {
+                            if let Err(e) = state.vfs.copy_up_if_needed(&g1[..glen]) {
+                                return (e, false);
+                            }
+                            if let Ok((ResolvedKind::HostPath, _, _)) =
+                                state.vfs.resolve(AT_FDCWD, &g1[..glen], false, true, &mut h2, &mut g2)
+                            {
+                                host_ptr = h2.as_ptr();
+                            }
+                        }
                         if let Some(set_hook) = state.set_hook {
                             let mut st = Stat::default();
-                            if sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, h1.as_ptr() as usize, &mut st as *mut Stat as usize, a[4]) == 0 {
+                            if sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, host_ptr as usize, &mut st as *mut Stat as usize, a[4]) == 0 {
                                 let mut mask = 0u32;
                                 if a[2] as i32 != -1 { mask |= 0b0001; }
                                 if a[3] as i32 != -1 { mask |= 0b0010; }
@@ -2609,9 +2656,16 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             if a[1] == 0 {
                 sc4(SYS_UTIMENSAT, a[0], 0, a[2], a[3])
             } else {
-                match resolve_simple(state, a[0] as i32, a[1] as *const u8, (a[3] & AT_SYMLINK_NOFOLLOW) == 0, false, &mut h1, &mut g1) {
+                match resolve_simple(state, a[0] as i32, a[1] as *const u8, (a[3] & AT_SYMLINK_NOFOLLOW) == 0, true, &mut h1, &mut g1) {
                     Ok((ResolvedKind::RelativeDirFd, _, _)) => sc4(SYS_UTIMENSAT, a[0], h1.as_ptr() as usize, a[2], a[3]),
-                    Ok((ResolvedKind::HostPath, _, _)) => sc4(SYS_UTIMENSAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2], a[3]),
+                    Ok((ResolvedKind::HostPath, _, glen)) => {
+                        if state.vfs.overlay_active {
+                            if let Err(e) = state.vfs.copy_up_if_needed(&g1[..glen]) {
+                                return (e, false);
+                            }
+                        }
+                        sc4(SYS_UTIMENSAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2], a[3])
+                    }
                     Ok(_) => 0,
                     Err(e) => e,
                 }
@@ -2793,13 +2847,33 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             }
         }
         SYS_CAPGET => {
-            if a[1] != 0 {
-                let cap = if state.creds.euid == 0 { 0xFFFF_FFFF } else { 0 };
-                let data = CapUserData { effective: cap, permitted: cap, inheritable: 0 };
-                core::ptr::write_unaligned(a[1] as *mut CapUserData, data);
-                core::ptr::write_unaligned((a[1] as *mut CapUserData).add(1), data);
+            const LINUX_CAPABILITY_VERSION_1: u32 = 0x1998_0330;
+            const LINUX_CAPABILITY_VERSION_2: u32 = 0x2007_1026;
+            const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+            if a[0] == 0 {
+                -EFAULT
+            } else {
+                let hdr_ptr = a[0] as *mut u32;
+                let version = core::ptr::read_unaligned(hdr_ptr);
+                let count = match version {
+                    LINUX_CAPABILITY_VERSION_1 => 1usize,
+                    LINUX_CAPABILITY_VERSION_2 | LINUX_CAPABILITY_VERSION_3 => 2usize,
+                    _ => {
+                        core::ptr::write_unaligned(hdr_ptr, LINUX_CAPABILITY_VERSION_3);
+                        return (-EINVAL, false);
+                    }
+                };
+                if a[1] != 0 {
+                    let cap = if state.creds.euid == 0 { 0xFFFF_FFFF } else { 0 };
+                    let data = CapUserData { effective: cap, permitted: cap, inheritable: 0 };
+                    let dst = a[1] as *mut CapUserData;
+                    core::ptr::write_unaligned(dst, data);
+                    if count == 2 {
+                        core::ptr::write_unaligned(dst.add(1), data);
+                    }
+                }
+                0
             }
-            0
         }
         SYS_UNAME => {
             let rc = sc1(SYS_UNAME, a[0]);
@@ -3093,9 +3167,10 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             let flags = a[0];
             let child_stack = a[1];
             let is_newns = (flags & CLONE_NEW_MASK) != 0;
-            if (flags & CLONE_THREAD) == 0 && (flags & (CLONE_VM | CLONE_VFORK)) != 0 {
-                // Convert vfork / posix_spawn(CLONE_VM|CLONE_VFORK) into an isolated COW fork so
-                // child execve never unmaps parent PT_LOAD segments or mutates shared SHIM state.
+            if (flags & CLONE_THREAD) == 0 {
+                // Force every non-CLONE_THREAD clone/fork/vfork/posix_spawn into an isolated
+                // COW fork (CLONE_VM cleared) so parent/child never share SIGSYS_LOCK or SHIM
+                // state, and re-init the child's COW lock copy + creds + sigaltstack cleanly.
                 // Pass child_stack=0 to the kernel so the child finishes rt_sigreturn on its COW
                 // stack copy, then switch ucontext SP to child_stack (when non-zero) for
                 // glibc __clone(fn, child_stack, ...).
@@ -3129,19 +3204,6 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
                 rc
             } else {
                 let rc = sc5(SYS_CLONE, flags, child_stack, a[2], a[3], a[4]);
-                if (flags & CLONE_THREAD) == 0 {
-                    if rc == 0 {
-                        let ctid = sc0(SYS_GETTID) as i32;
-                        SIGSYS_LOCK.reset_in_fork_child(if ctid > 0 { ctid } else { 1 });
-                        publish_self_cred(state);
-                    } else if rc > 0 {
-                        crate::fakeroot_bridge::set_shared_pid_cred(
-                            rc as u32,
-                            state.creds.euid,
-                            state.creds.egid,
-                        );
-                    }
-                }
                 if is_newns && rc != 0 {
                     log_sandbox_call(state, b"clone_new", flags, child_stack, rc);
                 }
