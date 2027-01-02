@@ -10,6 +10,7 @@ use std::os::unix::net::UnixStream;
 const SOL_SOCKET: i32 = 1;
 const SO_PEERCRED: i32 = 17;
 const SCM_RIGHTS: i32 = 1;
+const MSG_NOSIGNAL: i32 = 0x4000;
 const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
 
 #[repr(C)]
@@ -74,6 +75,15 @@ pub fn peer_cred(stream: &UnixStream) -> io::Result<UCred> {
     };
     if rc != 0 {
         return Err(io::Error::last_os_error());
+    }
+    if len as usize != core::mem::size_of::<UCred>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "SO_PEERCRED size mismatch: len={len} expected={}",
+                core::mem::size_of::<UCred>()
+            ),
+        ));
     }
     Ok(cred)
 }
@@ -161,7 +171,25 @@ pub fn send_with_fds(stream: &UnixStream, data: &[u8], fds: &[RawFd]) -> io::Res
         (core::ptr::null_mut(), 0usize)
     } else {
         let hdr_size = core::mem::size_of::<CMsgHdr>();
-        let payload_len = fds.len() * 4;
+        let fd_size = core::mem::size_of::<RawFd>();
+        let max_fds = cmsg_buf.len().saturating_sub(hdr_size) / fd_size;
+        if fds.len() > max_fds {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("too many SCM_RIGHTS fds: {} > {max_fds}", fds.len()),
+            ));
+        }
+        let payload_len = fds.len() * fd_size;
+        let aligned = (hdr_size + payload_len + 7) & !7;
+        if aligned > cmsg_buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "SCM_RIGHTS control buffer overflow: {aligned} > {}",
+                    cmsg_buf.len()
+                ),
+            ));
+        }
         let ch = CMsgHdr {
             cmsg_len: hdr_size + payload_len,
             cmsg_level: SOL_SOCKET,
@@ -170,10 +198,12 @@ pub fn send_with_fds(stream: &UnixStream, data: &[u8], fds: &[RawFd]) -> io::Res
         unsafe {
             core::ptr::write_unaligned(cmsg_buf.as_mut_ptr() as *mut CMsgHdr, ch);
             for (i, &fd) in fds.iter().enumerate() {
-                core::ptr::write_unaligned(cmsg_buf.as_mut_ptr().add(hdr_size + i * 4) as *mut RawFd, fd);
+                core::ptr::write_unaligned(
+                    cmsg_buf.as_mut_ptr().add(hdr_size + i * fd_size) as *mut RawFd,
+                    fd,
+                );
             }
         }
-        let aligned = (hdr_size + payload_len + 7) & !7;
         (cmsg_buf.as_mut_ptr(), aligned)
     };
 
@@ -188,7 +218,7 @@ pub fn send_with_fds(stream: &UnixStream, data: &[u8], fds: &[RawFd]) -> io::Res
         msg_flags: 0,
         _pad1: 0,
     };
-    let n = unsafe { sendmsg(stream.as_raw_fd(), &hdr, 0) };
+    let n = unsafe { sendmsg(stream.as_raw_fd(), &hdr, MSG_NOSIGNAL) };
     if n < 0 {
         return Err(io::Error::last_os_error());
     }

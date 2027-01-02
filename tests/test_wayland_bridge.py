@@ -233,7 +233,8 @@ def main() -> int:
         v.connect(va_sock_path)
         v.sendall(b"DLVA" + struct.pack("<B3sII", 1, b"\x00\x00\x00", 1920, 1080))
         resp_v = v.recv(4)
-        assert resp_v in (b"OKMC", b"OKSW"), f"unexpected vaapi reply: {resp_v!r}"
+        # ERRC is the honest reply when libmediandk.so is present prior to AMediaCodec_configure wiring.
+        assert resp_v in (b"OKMC", b"OKSW", b"ERRC"), f"unexpected vaapi reply: {resp_v!r}"
         v.close()
         print("==> vaapi.sock handshake OK:", resp_v.decode())
 

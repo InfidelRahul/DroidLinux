@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::OnceLock;
 use std::thread;
 
 use crate::wire::verify_peer_uid;
@@ -23,9 +24,12 @@ const RTLD_LAZY: i32 = 1;
 extern "C" {
     fn dlopen(filename: *const u8, flag: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> i32;
     fn geteuid() -> u32;
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
 struct MediaCodecApi {
     create_decoder: extern "C" fn(*const u8) -> *mut c_void,
     delete_codec: extern "C" fn(*mut c_void) -> i32,
@@ -37,6 +41,7 @@ struct MediaCodecApi {
     release_output: extern "C" fn(*mut c_void, usize, bool) -> i32,
 }
 
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Default)]
 struct BufferInfo {
@@ -46,7 +51,13 @@ struct BufferInfo {
     flags: u32,
 }
 
+static MEDIACODEC_API: OnceLock<Option<MediaCodecApi>> = OnceLock::new();
+
 impl MediaCodecApi {
+    fn load() -> Option<&'static Self> {
+        MEDIACODEC_API.get_or_init(Self::try_load).as_ref()
+    }
+
     fn try_load() -> Option<Self> {
         unsafe {
             let handle = dlopen(b"libmediandk.so\0".as_ptr(), RTLD_LAZY);
@@ -57,6 +68,7 @@ impl MediaCodecApi {
                 ($name:expr) => {{
                     let p = dlsym(handle, $name.as_ptr());
                     if p.is_null() {
+                        let _ = dlclose(handle);
                         return None;
                     }
                     core::mem::transmute(p)
@@ -88,7 +100,9 @@ fn codec_mime(codec: u8) -> Option<&'static [u8]> {
 
 /// Handshake (16 bytes):
 /// `[magic:4="DLVA"][codec:1][reserved:3][width:4][height:4]`
-/// Reply (4 bytes): `OKMC` (AMediaCodec ready) or `OKSW` (software fallback mode).
+/// Reply (4 bytes): `OKSW` (software fallback when `libmediandk.so` is absent),
+/// `ERRC` (unsupported codec or `AMediaCodec` configure/output-surface not implemented),
+/// or `ERR!` (bad magic).
 fn handle_vaapi_client(mut stream: UnixStream) -> io::Result<()> {
     let mut hdr = [0u8; 16];
     stream.read_exact(&mut hdr)?;
@@ -96,7 +110,7 @@ fn handle_vaapi_client(mut stream: UnixStream) -> io::Result<()> {
         stream.write_all(b"ERR!")?;
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad DLVA magic"));
     }
-    let mime = match codec_mime(hdr[4]) {
+    let _mime = match codec_mime(hdr[4]) {
         Some(m) => m,
         None => {
             stream.write_all(b"ERRC")?;
@@ -106,18 +120,24 @@ fn handle_vaapi_client(mut stream: UnixStream) -> io::Result<()> {
     let width = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
     let height = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
 
-    let api = MediaCodecApi::try_load();
-    let codec_ptr = api.as_ref().and_then(|a| {
-        let ptr = (a.create_decoder)(mime.as_ptr());
-        if ptr.is_null() {
-            None
-        } else {
-            let _ = (a.start)(ptr);
-            Some(ptr)
-        }
-    });
+    if MediaCodecApi::load().is_some() {
+        eprintln!(
+            "vaapi-bridge: AMediaCodec configure + output-surface is not yet implemented; rejecting codec={:#x} ({width}x{height}) with ERRC",
+            hdr[4]
+        );
+        stream.write_all(b"ERRC")?;
+        stream.flush()?;
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "AMediaCodec configure + output-surface not implemented",
+        ));
+    }
 
-    stream.write_all(if codec_ptr.is_some() { b"OKMC" } else { b"OKSW" })?;
+    eprintln!(
+        "vaapi-bridge: WARNING: libmediandk.so unavailable; advertising software fallback (OKSW) for codec={:#x} ({width}x{height})",
+        hdr[4]
+    );
+    stream.write_all(b"OKSW")?;
     stream.flush()?;
 
     // Framed decode loop: `[pts_us:8][pkt_len:4][bitstream:pkt_len]`
@@ -135,24 +155,7 @@ fn handle_vaapi_client(mut stream: UnixStream) -> io::Result<()> {
             break;
         }
 
-        let mut status = 1u32;
-        if let (Some(ref a), Some(cp)) = (&api, codec_ptr) {
-            let in_idx = (a.dequeue_input)(cp, 5_000);
-            if in_idx >= 0 {
-                let mut cap = 0usize;
-                let dst = (a.get_input_buf)(cp, in_idx as usize, &mut cap);
-                if !dst.is_null() && cap >= len {
-                    unsafe { core::ptr::copy_nonoverlapping(pkt.as_ptr(), dst, len); }
-                    let _ = (a.queue_input)(cp, in_idx as usize, 0, len, pts, 0);
-                }
-            }
-            let mut info = BufferInfo::default();
-            let out_idx = (a.dequeue_output)(cp, &mut info, 2_000);
-            if out_idx >= 0 {
-                let _ = (a.release_output)(cp, out_idx as usize, false);
-                status = 0;
-            }
-        }
+        let status = 1u32;
 
         let mut resp = [0u8; 20];
         resp[0..4].copy_from_slice(&status.to_le_bytes());
@@ -165,9 +168,6 @@ fn handle_vaapi_client(mut stream: UnixStream) -> io::Result<()> {
         stream.flush()?;
     }
 
-    if let (Some(a), Some(cp)) = (api, codec_ptr) {
-        let _ = (a.delete_codec)(cp);
-    }
     Ok(())
 }
 

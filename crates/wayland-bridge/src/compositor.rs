@@ -20,8 +20,26 @@ use std::time::Instant;
 
 use crate::wire::{close_fd, recv_with_fds, send_with_fds, verify_peer_uid, WlEvent, WlReader};
 
+#[cfg(target_arch = "aarch64")]
 const SYS_MEMFD_CREATE: usize = 279;
+#[cfg(target_arch = "x86_64")]
+const SYS_MEMFD_CREATE: usize = 319;
 const MFD_CLOEXEC: usize = 1;
+const O_CLOEXEC: i32 = 0o2000000;
+const MAX_FD_QUEUE: usize = 64;
+
+unsafe fn memfd_create_cloexec(name: *const u8) -> RawFd {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        let raw = syscall(SYS_MEMFD_CREATE, name, MFD_CLOEXEC);
+        if raw < 0 { -1 } else { raw as RawFd }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = name;
+        -1
+    }
+}
 const POLLIN: i16 = 0x0001;
 const POLLOUT: i16 = 0x0004;
 const F_GETFL: i32 = 3;
@@ -262,7 +280,7 @@ extern "C" {
     fn syscall(nr: usize, ...) -> isize;
     fn read(fd: i32, buf: *mut core::ffi::c_void, count: usize) -> isize;
     fn write(fd: i32, buf: *const core::ffi::c_void, count: usize) -> isize;
-    fn pipe(fds: *mut i32) -> i32;
+    fn pipe2(fds: *mut i32, flags: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
 }
 
@@ -553,17 +571,10 @@ fn send_event(stream: &mut UnixStream, ev: WlEvent) -> io::Result<()> {
 }
 
 fn send_keyboard_keymap(stream: &mut UnixStream, keyboard_id: u32) -> io::Result<()> {
-    let fd = unsafe {
-        syscall(
-            SYS_MEMFD_CREATE,
-            b"dl-xkb-keymap\0".as_ptr(),
-            MFD_CLOEXEC,
-        )
-    };
+    let fd = unsafe { memfd_create_cloexec(b"dl-xkb-keymap\0".as_ptr()) };
     if fd < 0 {
         return Ok(());
     }
-    let fd = fd as RawFd;
     unsafe {
         let _ = write(
             fd,
@@ -1185,7 +1196,16 @@ fn handle_client(
         }
         rx_buf.extend_from_slice(&tmp[..n]);
         for fd in fds {
-            fd_queue.push_back(fd);
+            if fd_queue.len() >= MAX_FD_QUEUE {
+                close_fd(fd);
+                wl_trace(
+                    &shared,
+                    trace_count,
+                    &format!("fd_queue full ({MAX_FD_QUEUE}); dropped fd={fd}"),
+                );
+            } else {
+                fd_queue.push_back(fd);
+            }
         }
 
         while rx_buf.len() >= 8 {
@@ -1306,6 +1326,17 @@ fn handle_client(
                 (ObjectKind::Shm, 0) => {
                     if let (Some(pid), Some(size)) = (r.u32(), r.i32()) {
                         let fd = fd_queue.pop_front().unwrap_or(-1);
+                        if fd < 0 || size <= 0 {
+                            wl_trace(
+                                &shared,
+                                trace_count,
+                                &format!("shm.create_pool REJECTED id={pid} fd={fd} size={size}"),
+                            );
+                            if fd >= 0 {
+                                close_fd(fd);
+                            }
+                            continue;
+                        }
                         if shm_trace_count < 6 {
                             shm_trace_count += 1;
                             wl_trace(&shared, trace_count, &format!("shm.create_pool id={pid} fd={fd} size={size}"));
@@ -1314,7 +1345,7 @@ fn handle_client(
                             pid,
                             ObjectKind::ShmPool(Arc::new(ShmPoolData {
                                 fd,
-                                size: AtomicUsize::new(size.max(0) as usize),
+                                size: AtomicUsize::new(size as usize),
                             })),
                         );
                     }
@@ -1324,6 +1355,25 @@ fn handle_client(
                     if let (Some(bid), Some(off), Some(w), Some(h), Some(stride), Some(fmt)) =
                         (r.u32(), r.i32(), r.i32(), r.i32(), r.i32(), r.u32())
                     {
+                        if off < 0 || w <= 0 || h <= 0 || stride <= 0 {
+                            wl_trace(
+                                &shared,
+                                trace_count,
+                                &format!("shm_pool.create_buffer REJECTED id={bid} off={off} {w}x{h} stride={stride}"),
+                            );
+                            continue;
+                        }
+                        let w_u32 = w as u32;
+                        let h_u32 = h as u32;
+                        let stride_u32 = stride as u32;
+                        if stride_u32 < w_u32.saturating_mul(4) {
+                            wl_trace(
+                                &shared,
+                                trace_count,
+                                &format!("shm_pool.create_buffer REJECTED bad stride id={bid} {w_u32}x{h_u32} stride={stride_u32}"),
+                            );
+                            continue;
+                        }
                         if shm_trace_count < 6 {
                             shm_trace_count += 1;
                             wl_trace(&shared, trace_count, &format!("shm_pool.create_buffer id={bid} pool={obj_id} {w}x{h} stride={stride} fmt={fmt}"));
@@ -1332,10 +1382,10 @@ fn handle_client(
                             bid,
                             ObjectKind::BufferShm {
                                 pool,
-                                offset: off.max(0) as usize,
-                                width: w.max(0) as u32,
-                                height: h.max(0) as u32,
-                                stride: stride.max(0) as u32,
+                                offset: off as usize,
+                                width: w_u32,
+                                height: h_u32,
+                                stride: stride_u32,
                                 format: fmt,
                             },
                         );
@@ -1564,14 +1614,22 @@ fn handle_client(
                     let mod_hi = r.u32().unwrap_or(0) as u64;
                     let mod_lo = r.u32().unwrap_or(0) as u64;
                     if let Some(ObjectKind::DmabufParams { fd: f, stride: s, modifier: m, .. }) = objects.get_mut(&obj_id) {
+                        if *f >= 0 {
+                            close_fd(*f);
+                        }
                         *f = fd;
                         *s = stride;
                         *m = (mod_hi << 32) | mod_lo;
+                    } else {
+                        close_fd(fd);
                     }
                 }
                 // zwp_linux_buffer_params_v1.create_immed(buffer_id, width, height, format, flags)
                 (ObjectKind::DmabufParams { fd, stride, modifier, .. }, 3) => {
                     if let (Some(bid), Some(w), Some(h), Some(fmt)) = (r.u32(), r.i32(), r.i32(), r.u32()) {
+                        if let Some(ObjectKind::DmabufParams { fd: pf, .. }) = objects.get_mut(&obj_id) {
+                            *pf = -1;
+                        }
                         objects.insert(
                             bid,
                             ObjectKind::BufferDma {
@@ -1722,7 +1780,7 @@ fn handle_client(
                         if let Some(mime) = chosen {
                             if let Some(_guard) = try_acquire_transfer() {
                                 let mut fds = [0i32; 2];
-                                if unsafe { pipe(fds.as_mut_ptr()) } == 0 {
+                                if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } == 0 {
                                     let (rfd, wfd) = (fds[0], fds[1]);
                                     set_nonblocking(rfd);
                                     let mut ev = WlEvent::new(src_id, 1); // wl_data_source.send
@@ -1989,7 +2047,7 @@ mod tests {
 
     fn receive_offer_text(s: &mut UnixStream, offer_id: u32) -> String {
         let mut fds = [0i32; 2];
-        assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) }, 0);
         let (rfd, wfd) = (fds[0], fds[1]);
         let req = wl_msg(offer_id, 1, &pack_str("text/plain;charset=utf-8"));
         send_with_fds(s, &req, &[wfd]).unwrap();
@@ -2173,7 +2231,7 @@ mod tests {
         c.write_all(&wl_msg(4, 0, &6u32.to_le_bytes())).unwrap(); // create_surface(6)
 
         // Create a 2x2 ARGB8888 memfd with a recognizable pixel pattern.
-        let fd = unsafe { syscall(SYS_MEMFD_CREATE, b"dl-shm-test\0".as_ptr(), MFD_CLOEXEC) as RawFd };
+        let fd = unsafe { memfd_create_cloexec(b"dl-shm-test\0".as_ptr()) };
         assert!(fd >= 0, "memfd_create failed");
         let pixels_in: [u8; 16] = [
             0x44, 0x22, 0xFF, 0xFF, 0x44, 0x22, 0xFF, 0xFF,

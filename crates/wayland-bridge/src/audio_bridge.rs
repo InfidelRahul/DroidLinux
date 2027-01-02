@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::OnceLock;
 use std::thread;
 
 use crate::wire::verify_peer_uid;
@@ -27,10 +28,12 @@ const RTLD_LAZY: i32 = 1;
 extern "C" {
     fn dlopen(filename: *const u8, flag: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> i32;
     fn geteuid() -> u32;
 }
 
 /// Optional dynamically loaded NDK AAudio vtable.
+#[derive(Clone, Copy)]
 struct AAudioApi {
     create_builder: extern "C" fn(*mut *mut c_void) -> i32,
     set_direction: extern "C" fn(*mut c_void, i32),
@@ -46,7 +49,13 @@ struct AAudioApi {
     close: extern "C" fn(*mut c_void) -> i32,
 }
 
+static AAUDIO_API: OnceLock<Option<AAudioApi>> = OnceLock::new();
+
 impl AAudioApi {
+    fn load() -> Option<&'static Self> {
+        AAUDIO_API.get_or_init(Self::try_load).as_ref()
+    }
+
     fn try_load() -> Option<Self> {
         unsafe {
             let handle = dlopen(b"libaaudio.so\0".as_ptr(), RTLD_LAZY);
@@ -57,6 +66,7 @@ impl AAudioApi {
                 ($name:expr) => {{
                     let p = dlsym(handle, $name.as_ptr());
                     if p.is_null() {
+                        let _ = dlclose(handle);
                         return None;
                     }
                     core::mem::transmute(p)
@@ -80,17 +90,27 @@ impl AAudioApi {
     }
 }
 
+enum AAudioOpenResult {
+    Ready(AAudioStreamHandle),
+    Unavailable,
+    Failed(i32),
+}
+
 struct AAudioStreamHandle {
-    api: AAudioApi,
+    api: &'static AAudioApi,
     stream: *mut c_void,
 }
 
 impl AAudioStreamHandle {
-    fn open(direction: u8, sample_rate: i32, channels: i32, format: u8) -> Option<Self> {
-        let api = AAudioApi::try_load()?;
+    fn open(direction: u8, sample_rate: i32, channels: i32, format: u8) -> AAudioOpenResult {
+        let Some(api) = AAudioApi::load() else {
+            return AAudioOpenResult::Unavailable;
+        };
         let mut builder: *mut c_void = core::ptr::null_mut();
-        if (api.create_builder)(&mut builder) != 0 || builder.is_null() {
-            return None;
+        let brc = (api.create_builder)(&mut builder);
+        if brc != 0 || builder.is_null() {
+            eprintln!("aaudio-bridge: AAudio_createStreamBuilder failed: rc={brc}");
+            return AAudioOpenResult::Failed(brc);
         }
         (api.set_direction)(builder, direction as i32);
         (api.set_sample_rate)(builder, sample_rate);
@@ -102,10 +122,16 @@ impl AAudioStreamHandle {
         let rc = (api.open_stream)(builder, &mut stream);
         let _ = (api.delete_builder)(builder);
         if rc != 0 || stream.is_null() {
-            return None;
+            eprintln!("aaudio-bridge: AAudioStreamBuilder_openStream failed: rc={rc}");
+            return AAudioOpenResult::Failed(rc);
         }
-        let _ = (api.request_start)(stream);
-        Some(Self { api, stream })
+        let start_rc = (api.request_start)(stream);
+        if start_rc < 0 {
+            eprintln!("aaudio-bridge: AAudioStream_requestStart failed: rc={start_rc}");
+            let _ = (api.close)(stream);
+            return AAudioOpenResult::Failed(start_rc);
+        }
+        AAudioOpenResult::Ready(Self { api, stream })
     }
 
     fn write_frames(&self, buf: &[u8], frames: i32) -> i32 {
@@ -136,15 +162,57 @@ fn handle_audio_client(mut stream: UnixStream) -> io::Result<()> {
     let format = hdr[5];
     let channels = u16::from_le_bytes([hdr[6], hdr[7]]) as i32;
     let sample_rate = i32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    if direction != DIR_OUTPUT && direction != DIR_INPUT {
+        stream.write_all(b"ERR!")?;
+        stream.flush()?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid audio direction: {direction}"),
+        ));
+    }
+    if format != FMT_PCM_I16 && format != FMT_PCM_FLOAT {
+        stream.write_all(b"ERR!")?;
+        stream.flush()?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid audio format: {format}"),
+        ));
+    }
+    if !(1..=8).contains(&channels) {
+        stream.write_all(b"ERR!")?;
+        stream.flush()?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid channel count: {channels}"),
+        ));
+    }
+    if !(8_000..=192_000).contains(&sample_rate) {
+        stream.write_all(b"ERR!")?;
+        stream.flush()?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid sample rate: {sample_rate}"),
+        ));
+    }
     let bytes_per_sample = if format == FMT_PCM_FLOAT { 4 } else { 2 };
-    let frame_bytes = (channels.max(1) as usize) * bytes_per_sample;
+    let frame_bytes = (channels as usize) * bytes_per_sample;
 
-    let aaudio = AAudioStreamHandle::open(
-        direction,
-        if sample_rate > 0 { sample_rate } else { SAMPLE_RATE },
-        if channels > 0 { channels } else { CHANNEL_COUNT },
-        if format == FMT_PCM_FLOAT { FMT_PCM_FLOAT } else { FMT_PCM_I16 },
-    );
+    let aaudio = match AAudioStreamHandle::open(direction, sample_rate, channels, format) {
+        AAudioOpenResult::Ready(handle) => Some(handle),
+        AAudioOpenResult::Unavailable => {
+            eprintln!("aaudio-bridge: WARNING: libaaudio.so unavailable; falling back to null-sink (OKNS)");
+            None
+        }
+        AAudioOpenResult::Failed(rc) => {
+            eprintln!("aaudio-bridge: failed to start AAudio stream (rc={rc}); rejecting client with ERR!");
+            stream.write_all(b"ERR!")?;
+            stream.flush()?;
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("AAudio stream failed: rc={rc}"),
+            ));
+        }
+    };
     let mode_tag = if aaudio.is_some() { b"OKAA" } else { b"OKNS" }; // AAudio vs NullSink
     stream.write_all(mode_tag)?;
     stream.flush()?;
@@ -157,7 +225,7 @@ fn handle_audio_client(mut stream: UnixStream) -> io::Result<()> {
                 break;
             }
             let nbytes = u32::from_le_bytes(len_buf) as usize;
-            if nbytes == 0 || nbytes > 65_536 {
+            if nbytes == 0 || nbytes > 65_536 || nbytes % frame_bytes != 0 {
                 break;
             }
             if chunk.len() < nbytes {
@@ -168,7 +236,11 @@ fn handle_audio_client(mut stream: UnixStream) -> io::Result<()> {
             }
             let frames = (nbytes / frame_bytes) as i32;
             if let Some(ref handle) = aaudio {
-                let _ = handle.write_frames(&chunk[..nbytes], frames);
+                let wrote = handle.write_frames(&chunk[..nbytes], frames);
+                if wrote < 0 {
+                    eprintln!("aaudio-bridge: AAudioStream_write failed: rc={wrote}");
+                    break;
+                }
             }
         }
     } else if direction == DIR_INPUT {
@@ -177,7 +249,11 @@ fn handle_audio_client(mut stream: UnixStream) -> io::Result<()> {
             let bytes = frames as usize * frame_bytes;
             if let Some(ref handle) = aaudio {
                 let got = handle.read_frames(&mut chunk[..bytes], frames);
-                let out_len = if got > 0 { got as usize * frame_bytes } else { bytes };
+                if got <= 0 {
+                    eprintln!("aaudio-bridge: AAudioStream_read failed or EOF: rc={got}");
+                    break;
+                }
+                let out_len = (got as usize).min(frames as usize) * frame_bytes;
                 if stream.write_all(&(out_len as u32).to_le_bytes()).is_err() {
                     break;
                 }
