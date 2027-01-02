@@ -1,10 +1,19 @@
 //! JNI bridge (`libdesktop_host.so`) for DroidLinux Kotlin Android shell.
 //!
-//! - Production backend (`--features android-jni/dl-compositor`): hosts `DLDesktop`'s
+//! - Production backend (default feature `dl-compositor`): hosts `DLDesktop`'s
 //!   authoritative Smithay `dl-compositor` with `ANativeWindow` EGL/GLES2 native-resolution
 //!   rendering, live `AHardwareBuffer`/DMA-BUF/fence probing, `aaudio.sock`, and `vaapi.sock`.
 //! - Legacy fallback (`--no-default-features`): retains `wayland-bridge` software/AHB paths
 //!   strictly until full hardware compatibility validation completes.
+
+#[cfg(all(feature = "dl-compositor", feature = "legacy-wayland-bridge-compositor"))]
+compile_error!("Enable either `dl-compositor` or `legacy-wayland-bridge-compositor`, not both.");
+
+#[cfg(not(any(feature = "dl-compositor", feature = "legacy-wayland-bridge-compositor")))]
+compile_error!("Production Android builds require `dl-compositor` (default feature). For dev-only legacy debugging, pass `--no-default-features --features legacy-wayland-bridge-compositor`.");
+
+#[cfg(all(not(debug_assertions), feature = "legacy-wayland-bridge-compositor"))]
+compile_error!("`legacy-wayland-bridge-compositor` is dev/debug-only; release builds must use DLDesktop `dl-compositor`.");
 
 #[cfg(feature = "dl-compositor")]
 mod dl_host;
@@ -14,17 +23,17 @@ use std::ffi::{c_void, CStr};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path};
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 use wayland_bridge::audio_bridge::run_audio_bridge;
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 use wayland_bridge::vaapi_bridge::run_vaapi_bridge;
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 use wayland_bridge::{DisplayConfig, FramePayload, InputEvent, WaylandCompositor};
 
 // Minimal JNI types with verified table indices (`GetStringUTFChars=169`, `ReleaseStringUTFChars=170`).
@@ -42,7 +51,7 @@ const JNI_GET_ARRAY_LENGTH: usize = 171;
 const JNI_GET_BYTE_ARRAY_ELEMENTS: usize = 184;
 const JNI_RELEASE_BYTE_ARRAY_ELEMENTS: usize = 192;
 const RTLD_LAZY: i32 = 1;
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 const WINDOW_FORMAT_RGBA_8888: i32 = 1;
 
 #[repr(C)]
@@ -122,19 +131,19 @@ impl AndroidGfxApi {
     }
 }
 
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 struct SurfaceTarget {
     api: AndroidGfxApi,
     window: *mut c_void,
     control: Mutex<*mut c_void>,
 }
 
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 unsafe impl Send for SurfaceTarget {}
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 unsafe impl Sync for SurfaceTarget {}
 
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 impl SurfaceTarget {
     fn from_surface(env: JNIEnv, surface: JObject) -> Option<Self> {
         let api = AndroidGfxApi::load()?;
@@ -253,7 +262,7 @@ impl SurfaceTarget {
     }
 }
 
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 impl Drop for SurfaceTarget {
     fn drop(&mut self) {
         let ctrl = *self.control.lock().unwrap();
@@ -268,7 +277,7 @@ impl Drop for SurfaceTarget {
     }
 }
 
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 struct LastShmFrame {
     width: u32,
     height: u32,
@@ -277,7 +286,7 @@ struct LastShmFrame {
     pixels: Vec<u8>,
 }
 
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 struct HostState {
     compositor: Option<Arc<WaylandCompositor>>,
     target: Arc<Mutex<Option<SurfaceTarget>>>,
@@ -286,15 +295,15 @@ struct HostState {
     log_path: String,
 }
 
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 static HOST: Mutex<Option<HostState>> = Mutex::new(None);
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 static PENDING_TARGET: Mutex<Option<SurfaceTarget>> = Mutex::new(None);
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 static BLIT_COUNT: AtomicU32 = AtomicU32::new(0);
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 static BLIT_ERR_LOGGED: AtomicBool = AtomicBool::new(false);
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 static DMABUF_ERR_LOGGED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn append_diag(log_path: Option<&str>, msg: &str) {
@@ -358,7 +367,7 @@ unsafe fn string_to_jstring(env: JNIEnv, s: &str) -> JString {
     new_utf(env, mutf8.as_ptr() as *const i8)
 }
 
-#[cfg(not(feature = "dl-compositor"))]
+#[cfg(feature = "legacy-wayland-bridge-compositor")]
 fn push_input(ev: InputEvent) {
     if let Ok(guard) = HOST.lock() {
         if let Some(ref st) = *guard {
@@ -390,7 +399,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStartHost(
             refresh_hz.max(30) as u32,
         ));
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     {
     let cfg = DisplayConfig {
         width: width.max(320) as u32,
@@ -482,7 +491,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeStopHost(
         dl_host::stop();
         return;
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     if let Ok(mut guard) = HOST.lock() {
         if let Some(old) = guard.take() {
             // Keep the live SurfaceView window so restarting without recreating the Activity still blits.
@@ -505,7 +514,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeAttachSurfac
         dl_host::attach_surface(env, surface);
         return;
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     if let Some(tgt) = SurfaceTarget::from_surface(env, surface) {
         let host_refs = HOST.lock().ok().and_then(|guard| {
             guard.as_ref().map(|st| {
@@ -549,7 +558,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeDetachSurfac
         dl_host::detach_surface();
         return;
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     if let Ok(guard) = HOST.lock() {
         if let Some(ref st) = *guard {
             *st.target.lock().unwrap() = None;
@@ -571,7 +580,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeUpdateOutput
         dl_host::update_output(width.max(320) as u32, height.max(240) as u32, refresh_hz.max(30) as u32);
         return;
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     if let Ok(guard) = HOST.lock() {
         if let Some(ref st) = *guard {
             if let Some(ref comp) = st.compositor {
@@ -601,7 +610,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeSetSafeArea(
         right.max(0) as u32,
         bottom.max(0) as u32,
     );
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     let _ = (left, top, right, bottom);
 }
 
@@ -621,7 +630,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeSetNotch(
         right.max(0) as u32,
         bottom.max(0) as u32,
     );
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     let _ = (left, top, right, bottom);
 }
 
@@ -633,7 +642,7 @@ pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeVsync(
 ) {
     #[cfg(feature = "dl-compositor")]
     dl_host::vsync(frame_time_ms.clamp(0, u32::MAX as i64) as u32);
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     let _ = frame_time_ms;
 }
 
@@ -657,7 +666,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePointerMotio
         dl_host::pointer_motion(x, y);
         return;
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     push_input(InputEvent::PointerMotion { x, y });
 }
 
@@ -673,7 +682,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePointerButto
         dl_host::pointer_button(button as u32, pressed != 0);
         return;
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     push_input(InputEvent::PointerButton { button: button as u32, pressed: pressed != 0 });
 }
 
@@ -689,7 +698,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePointerAxis(
         dl_host::pointer_axis(vertical, horizontal, 0, 0);
         return;
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     push_input(InputEvent::PointerAxis { vertical, horizontal });
 }
 
@@ -709,7 +718,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePointerAxisE
         dl_host::pointer_axis(vertical, horizontal, discrete_v, discrete_h);
         return;
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     push_input(InputEvent::PointerAxisEx {
         vertical,
         horizontal,
@@ -731,7 +740,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativePointerAxisS
         dl_host::pointer_axis_stop(vertical != 0, horizontal != 0);
         return;
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     push_input(InputEvent::PointerAxisStop {
         vertical: vertical != 0,
         horizontal: horizontal != 0,
@@ -750,7 +759,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeKey(
         dl_host::key(keycode as u32, pressed != 0);
         return;
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     push_input(InputEvent::Key { keycode: keycode as u32, pressed: pressed != 0 });
 }
 
@@ -768,7 +777,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeTouch(
         dl_host::touch(id, action, x, y);
         return;
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     {
     let ev = match action {
         0 => InputEvent::TouchDown { id, x, y },
@@ -821,7 +830,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeSetWallpaper
         rel_elems(env, rgba_arr, ptr, 2);
         dl_host::set_wallpaper(dark != 0, width as u32, height as u32, vec);
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     {
         let _ = (env, dark, width, height, rgba_arr);
     }
@@ -839,7 +848,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeSetClipboard
         dl_host::set_clipboard(text);
         return;
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     push_input(InputEvent::ClipboardSet { text });
 }
 
@@ -850,7 +859,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeTakeGuestCli
 ) -> JString {
     #[cfg(feature = "dl-compositor")]
     let text = dl_host::take_guest_clipboard();
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     let text = HOST.lock().ok().and_then(|guard| {
         guard.as_ref().and_then(|st| st.guest_clipboard.lock().ok().and_then(|mut c| c.take()))
     });
@@ -872,7 +881,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeCommitText(
         dl_host::commit_text(text);
         return;
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     push_input(InputEvent::TextCommit { text });
 }
 
@@ -1001,7 +1010,7 @@ pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetFrameCount(
 ) -> i64 {
     #[cfg(feature = "dl-compositor")]
     return dl_host::frame_count();
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     if let Ok(guard) = HOST.lock() {
         if let Some(ref st) = *guard {
             if let Some(ref comp) = st.compositor {
@@ -1009,7 +1018,7 @@ pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetFrameCount(
             }
         }
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     0
 }
 
@@ -1020,7 +1029,7 @@ pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetClientCount(
 ) -> i64 {
     #[cfg(feature = "dl-compositor")]
     return dl_host::client_count();
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     if let Ok(guard) = HOST.lock() {
         if let Some(ref st) = *guard {
             if let Some(ref comp) = st.compositor {
@@ -1028,7 +1037,7 @@ pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetClientCount(
             }
         }
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     0
 }
 
@@ -1039,7 +1048,7 @@ pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetA11yGeneration(
 ) -> i64 {
     #[cfg(feature = "dl-compositor")]
     return dl_host::a11y_generation();
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     0
 }
 
@@ -1053,7 +1062,7 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetA11yNodes
         let json = dl_host::a11y_nodes_json();
         return string_to_jstring(env, &json);
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     string_to_jstring(env, "{\"gen\":0,\"nodes\":[]}")
 }
 
@@ -1090,7 +1099,7 @@ pub extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeVsyncNs(
     {
         dl_host::vsync_ns(frame_time_ns);
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     let _ = frame_time_ns;
 }
 
@@ -1104,6 +1113,6 @@ pub unsafe extern "C" fn Java_dev_ubuntu_desktop_NativeBridge_nativeGetGpuDiagno
         let json = dl_host::gpu_diagnostics_json();
         return string_to_jstring(env, &json);
     }
-    #[cfg(not(feature = "dl-compositor"))]
+    #[cfg(feature = "legacy-wayland-bridge-compositor")]
     string_to_jstring(env, "{}")
 }

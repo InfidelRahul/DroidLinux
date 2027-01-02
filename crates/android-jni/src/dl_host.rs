@@ -578,10 +578,12 @@ pub unsafe fn attach_surface(env: JNIEnv, surface: JObject) {
     let mut guard = DL_HOST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref mut st) = *guard {
         if let Some(prev) = st.active_window.take() {
-            match detach_native_window_ack(&st.handle) {
-                Ok(()) => drop(prev),
-                Err(reason) => park_leaked_window(prev, Some(&st.log_path), reason),
+            if let Err(reason) = detach_native_window_ack(&st.handle) {
+                park_leaked_window(prev, Some(&st.log_path), reason);
+                park_leaked_window(owner, Some(&st.log_path), "previous detach timed out");
+                return;
             }
+            drop(prev);
         }
         let res = st.handle.attach_native_window(owner.window);
         if let Err(err) = res {

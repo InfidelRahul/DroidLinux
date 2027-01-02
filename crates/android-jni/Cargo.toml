@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "JNI bridge (libdesktop_host.so) connecting Kotlin shell to wayland-bridge, ANativeWindow, and AHardwareBuffer"
+description = "JNI bridge (libdesktop_host.so) hosting DLDesktop's dl-compositor, ANativeWindow, AHardwareBuffer, and audio/media bridges"
 
 [lib]
 name = "desktop_host"
@@ -12,11 +12,13 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [features]
-default = []
+default = ["dl-compositor"]
 dl-compositor = ["dep:dl-compositor", "dep:dl-core", "dep:dl-shell", "dep:dl-platform-android"]
+# Dev/debug-only opt-in for the obsolete standalone wayland-bridge compositor.
+legacy-wayland-bridge-compositor = ["wayland-bridge/legacy-compositor"]
 
 [dependencies]
-wayland-bridge = { path = "../wayland-bridge" }
+wayland-bridge = { path = "../wayland-bridge", default-features = false }
 dl-compositor = { path = "../../../dl-desktop/crates/dl-compositor", default-features = false, optional = true }
 dl-core = { path = "../../../dl-desktop/crates/dl-core", optional = true }
 dl-shell = { path = "../../../dl-desktop/crates/dl-shell", optional = true }
