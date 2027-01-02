@@ -1275,11 +1275,14 @@ unsafe fn terminate_other_threads() {
         }
         let _ = sc1(SYS_CLOSE, dirfd as usize);
         if !found_other {
-            break;
+            return;
         }
         let ts: [i64; 2] = [0, 1_000_000]; // 1ms
         let _ = sc2(SYS_NANOSLEEP, ts.as_ptr() as usize, 0);
     }
+    // Bounded wait exhausted; log clearly so surviving-thread SIGSEGV risk is observable.
+    let msg = b"[shim] WARN: terminate_other_threads timed out after 40ms with live sibling thread(s)\n";
+    let _ = sc3(SYS_WRITE, 2, msg.as_ptr() as usize, msg.len());
 }
 
 /// Emulate Linux `execve(2)` signal-disposition reset: every caught handler
@@ -2276,13 +2279,20 @@ unsafe fn dispatch_syscall(nr: usize, a: [usize; 6], uctx: *mut u8) -> (isize, b
             match resolve_simple(state, a[0] as i32, a[1] as *const u8, false, true, &mut h1, &mut g1) {
                 Ok((ResolvedKind::RelativeDirFd, _, _)) => sc3(SYS_MKDIRAT, a[0], h1.as_ptr() as usize, a[2]),
                 Ok((ResolvedKind::HostPath, _, glen)) => {
-                    if state.vfs.overlay_active {
+                    let had_wh = if state.vfs.overlay_active {
                         let (parent, _) = crate::vfs::split_parent_base(&g1[..glen]);
                         let _ = state.vfs.ensure_upper_dir(parent);
+                        let wh = state.vfs.is_whiteout_in_upper(&g1[..glen]);
                         state.vfs.clear_whiteout(&g1[..glen]);
-                    }
+                        wh
+                    } else {
+                        false
+                    };
                     let rc = sc3(SYS_MKDIRAT, AT_FDCWD as usize, h1.as_ptr() as usize, a[2]);
                     if rc == 0 {
+                        if had_wh {
+                            let _ = state.vfs.create_opaque_marker(&g1[..glen]);
+                        }
                         if let Some(set_hook) = state.set_hook {
                             let mut st = Stat::default();
                             if sc4(SYS_NEWFSTATAT, AT_FDCWD as usize, h1.as_ptr() as usize, &mut st as *mut Stat as usize, AT_SYMLINK_NOFOLLOW) == 0 {
