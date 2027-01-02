@@ -73,6 +73,7 @@ pub const AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE: u64 = 0x100;
 const SOL_SOCKET: c_int = 1;
 const SCM_RIGHTS: c_int = 1;
 const MSG_NOSIGNAL: c_int = 0x4000;
+const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
 const POLLIN: i16 = 0x0001;
 
 const PLANE_ATTRS: [[c_int; 5]; 4] = [
@@ -239,6 +240,7 @@ pub fn send_fd_with_tag(sock_fd: RawFd, tag: u8, fd: RawFd) -> Result<(), String
 }
 
 /// Receives a 1-byte tag and optional `SCM_RIGHTS` FD on a Unix socket.
+/// Sets `MSG_CMSG_CLOEXEC` and immediately closes any extra FDs beyond the first.
 pub fn recv_fd_with_tag(sock_fd: RawFd) -> Result<(u8, Option<OwnedFd>), String> {
     let mut byte = [0u8];
     let mut iov = IoVec {
@@ -246,32 +248,54 @@ pub fn recv_fd_with_tag(sock_fd: RawFd) -> Result<(u8, Option<OwnedFd>), String>
         iov_len: 1,
     };
     let cmsg_hdr_sz = cmsg_align(core::mem::size_of::<CMsgHdr>());
-    let cmsg_space = cmsg_align(cmsg_hdr_sz + core::mem::size_of::<c_int>());
-    let mut ctrl = vec![0u64; (cmsg_space + 7) / 8];
+    let mut ctrl = [0u64; 32]; // 256 bytes, 8-byte aligned to inspect and close extra FDs
+    let ctrl_cap = ctrl.len() * core::mem::size_of::<u64>();
     let mut msg = MsgHdr {
         msg_name: core::ptr::null_mut(),
         msg_namelen: 0,
         msg_iov: &mut iov,
         msg_iovlen: 1,
         msg_control: ctrl.as_mut_ptr() as *mut c_void,
-        msg_controllen: cmsg_space,
+        msg_controllen: ctrl_cap,
         msg_flags: 0,
     };
     unsafe {
-        let n = recvmsg(sock_fd, &mut msg, 0);
+        let n = recvmsg(sock_fd, &mut msg, MSG_CMSG_CLOEXEC);
+        let mut received: Option<OwnedFd> = None;
+        if n >= 0 {
+            let ctrl_ptr = ctrl.as_ptr() as *const u8;
+            let ctrl_len = msg.msg_controllen.min(ctrl_cap);
+            let mut offset = 0usize;
+            while offset + core::mem::size_of::<CMsgHdr>() <= ctrl_len {
+                let hdr = core::ptr::read_unaligned(ctrl_ptr.add(offset) as *const CMsgHdr);
+                if hdr.cmsg_len < cmsg_hdr_sz || offset.saturating_add(hdr.cmsg_len) > ctrl_len {
+                    break;
+                }
+                if hdr.cmsg_level == SOL_SOCKET && hdr.cmsg_type == SCM_RIGHTS {
+                    let fd_count = (hdr.cmsg_len - cmsg_hdr_sz) / core::mem::size_of::<c_int>();
+                    let data_ptr = ctrl_ptr.add(offset + cmsg_hdr_sz);
+                    for i in 0..fd_count {
+                        let fd = core::ptr::read_unaligned(
+                            data_ptr.add(i * core::mem::size_of::<c_int>()) as *const c_int,
+                        );
+                        if fd >= 0 {
+                            if n == 1 && received.is_none() {
+                                received = Some(OwnedFd::from_raw_fd(fd));
+                            } else {
+                                let _ = close(fd);
+                            }
+                        }
+                    }
+                }
+                let step = cmsg_align(hdr.cmsg_len);
+                if step == 0 {
+                    break;
+                }
+                offset = offset.saturating_add(step);
+            }
+        }
         if n != 1 {
             return Err(format!("recvmsg(SCM_RIGHTS) failed: {n}"));
-        }
-        let mut received = None;
-        if msg.msg_controllen >= cmsg_hdr_sz + core::mem::size_of::<c_int>() {
-            let hdr = ctrl.as_ptr() as *const CMsgHdr;
-            if (*hdr).cmsg_level == SOL_SOCKET && (*hdr).cmsg_type == SCM_RIGHTS {
-                let data_ptr = (hdr as *const u8).add(cmsg_hdr_sz) as *const c_int;
-                let fd = *data_ptr;
-                if fd >= 0 {
-                    received = Some(OwnedFd::from_raw_fd(fd));
-                }
-            }
         }
         Ok((byte[0], received))
     }
@@ -991,6 +1015,28 @@ impl DmabufAndroidApi {
         gen_textures: unsafe extern "C" fn(c_int, *mut c_uint),
         bind_texture: unsafe extern "C" fn(c_uint, c_uint),
     ) -> Result<(RawAhbTex, bool), String> {
+        self.import_ahb_raw_checked(
+            display,
+            sock_fd,
+            has_acquire_fence,
+            None,
+            gen_textures,
+            bind_texture,
+        )
+    }
+
+    /// Variant of [`Self::import_ahb_raw`] that validates `desc.width`/`desc.height` are non-zero
+    /// and match `expected_size` (when provided) before creating an `EGLImageKHR` or waiting on
+    /// the acquire fence. Any received acquire fence FD is closed cleanly on rejection.
+    pub unsafe fn import_ahb_raw_checked(
+        &self,
+        display: *mut c_void,
+        sock_fd: RawFd,
+        has_acquire_fence: bool,
+        expected_size: Option<(u32, u32)>,
+        gen_textures: unsafe extern "C" fn(c_int, *mut c_uint),
+        bind_texture: unsafe extern "C" fn(c_uint, c_uint),
+    ) -> Result<(RawAhbTex, bool), String> {
         if !self.caps.ahb_interop {
             return Err("AHardwareBuffer EGL interop unavailable".into());
         }
@@ -1009,22 +1055,32 @@ impl DmabufAndroidApi {
         if rc != 0 || ahb.is_null() {
             return Err(format!("AHardwareBuffer_recvHandleFromUnixSocket failed (rc={rc})"));
         }
-        let mut acquire_waited = false;
-        if has_acquire_fence {
-            let acq_fd = match recv_fd_with_tag(sock_fd) {
+        let acq_fd = if has_acquire_fence {
+            match recv_fd_with_tag(sock_fd) {
                 Ok((_, fd)) => fd,
                 Err(e) => {
                     rel(ahb);
                     return Err(format!("recv AHB acquire fence: {e}"));
                 }
-            };
-            if let Some(fd) = acq_fd {
-                use std::os::unix::io::IntoRawFd;
-                acquire_waited = self.wait_acquire_fence(display, fd.into_raw_fd());
             }
-        }
+        } else {
+            None
+        };
         let mut desc = AHardwareBufferDesc::default();
         desc_fn(ahb, &mut desc);
+        if desc.width == 0 || desc.height == 0 {
+            rel(ahb);
+            return Err(format!("invalid AHB buffer dimensions {}x{}", desc.width, desc.height));
+        }
+        if let Some((ew, eh)) = expected_size {
+            if ew == 0 || eh == 0 || desc.width != ew || desc.height != eh {
+                rel(ahb);
+                return Err(format!(
+                    "AHB dimension mismatch: header={ew}x{eh} buffer={}x{}",
+                    desc.width, desc.height
+                ));
+            }
+        }
         let client_buf = get_buf(ahb);
         if client_buf.is_null() {
             rel(ahb);
@@ -1042,6 +1098,12 @@ impl DmabufAndroidApi {
             rel(ahb);
             return Err("eglCreateImageKHR(NATIVE_BUFFER_ANDROID) failed".into());
         }
+        let acquire_waited = if let Some(fd) = acq_fd {
+            use std::os::unix::io::IntoRawFd;
+            self.wait_acquire_fence(display, fd.into_raw_fd())
+        } else {
+            false
+        };
         let mut tex_id: c_uint = 0;
         gen_textures(1, &mut tex_id);
         bind_texture(GL_TEXTURE_2D, tex_id);

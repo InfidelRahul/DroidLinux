@@ -569,6 +569,24 @@ unsafe fn build_program(gl: &GlesApi) -> Result<GlProgram, String> {
     })
 }
 
+unsafe fn create_egl_context(
+    egl: &EglApi,
+    display: *mut c_void,
+    config: *mut c_void,
+) -> Result<*mut c_void, String> {
+    let ctx_attrs_gles3 = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
+    let ctx_attrs_gles2 = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
+    let mut ctx = (egl.create_context)(display, config, EGL_NO_CONTEXT, ctx_attrs_gles3.as_ptr());
+    if ctx == EGL_NO_CONTEXT {
+        ctx = (egl.create_context)(display, config, EGL_NO_CONTEXT, ctx_attrs_gles2.as_ptr());
+    }
+    if ctx == EGL_NO_CONTEXT {
+        let err = (egl.get_error)();
+        return Err(format!("eglCreateContext failed (err=0x{err:x})"));
+    }
+    Ok(ctx)
+}
+
 unsafe fn create_configured_texture(gl: &GlesApi) -> c_uint {
     let mut tex: c_uint = 0;
     (gl.gen_textures)(1, &mut tex);
@@ -627,17 +645,13 @@ impl AndroidEglPresenter {
                 return Err(String::from("eglChooseConfig found no RGBA8 GLES2 config"));
             }
 
-            let ctx_attrs_gles3 = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
-            let ctx_attrs_gles2 = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
-            let mut ctx = (egl.create_context)(dpy, config, EGL_NO_CONTEXT, ctx_attrs_gles3.as_ptr());
-            if ctx == EGL_NO_CONTEXT {
-                ctx = (egl.create_context)(dpy, config, EGL_NO_CONTEXT, ctx_attrs_gles2.as_ptr());
-            }
-            if ctx == EGL_NO_CONTEXT {
-                let err = (egl.get_error)();
-                let _ = (egl.terminate)(dpy);
-                return Err(format!("eglCreateContext failed (err=0x{err:x})"));
-            }
+            let ctx = match create_egl_context(&egl, dpy, config) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = (egl.terminate)(dpy);
+                    return Err(e);
+                }
+            };
 
             let bg = DesignTokens::for_mode(mode).background;
             Ok(Self {
@@ -731,9 +745,26 @@ impl AndroidEglPresenter {
     }
 
     unsafe fn bind_surface(&mut self, surf: *mut c_void, is_window_surface: bool) -> Result<(), String> {
+        if self.context == EGL_NO_CONTEXT {
+            match create_egl_context(&self.egl, self.display, self.config) {
+                Ok(ctx) => self.context = ctx,
+                Err(e) => {
+                    let _ = (self.egl.destroy_surface)(self.display, surf);
+                    return Err(e);
+                }
+            }
+        }
         if (self.egl.make_current)(self.display, surf, surf, self.context) == 0 {
             let err = (self.egl.get_error)();
             let _ = (self.egl.destroy_surface)(self.display, surf);
+            if err == EGL_CONTEXT_LOST {
+                self.metrics.context_losses = self.metrics.context_losses.saturating_add(1);
+                self.reset_lost_context();
+                eprintln!(
+                    "dl-platform-android: EGL_CONTEXT_LOST (0x300e) #{} during eglMakeCurrent — reset lost context",
+                    self.metrics.context_losses
+                );
+            }
             return Err(format!("eglMakeCurrent failed (err=0x{err:x})"));
         }
         self.surface = surf;
@@ -805,17 +836,35 @@ impl AndroidEglPresenter {
         sock_fd: std::os::unix::io::RawFd,
         has_acquire_fence: bool,
     ) -> Result<bool, String> {
+        self.import_ahb_frame_from_socket_checked(window_id, sock_fd, has_acquire_fence, None)
+    }
+
+    /// Variant of [`Self::import_ahb_frame_from_socket`] that validates the buffer dimensions
+    /// against `expected_size` before creating an `EGLImageKHR` or waiting on the acquire fence.
+    pub fn import_ahb_frame_from_socket_checked(
+        &mut self,
+        window_id: WindowId,
+        sock_fd: std::os::unix::io::RawFd,
+        has_acquire_fence: bool,
+        expected_size: Option<(u32, u32)>,
+    ) -> Result<bool, String> {
         if self.surface == EGL_NO_SURFACE {
             return Err("no active EGL surface".into());
+        }
+        if let Some((ew, eh)) = expected_size {
+            if ew == 0 || eh == 0 {
+                return Err(format!("invalid AHB dimensions {ew}x{eh}"));
+            }
         }
         let Some(ref api) = self.dmabuf_api else {
             return Err("dmabuf/AHB API not probed".into());
         };
         let (tex, acquire_waited) = unsafe {
-            let (tex, waited) = api.import_ahb_raw(
+            let (tex, waited) = api.import_ahb_raw_checked(
                 self.display,
                 sock_fd,
                 has_acquire_fence,
+                expected_size,
                 self.gl.gen_textures,
                 self.gl.bind_texture,
             )?;
@@ -907,6 +956,23 @@ impl AndroidEglPresenter {
             self.is_window_surface = false;
             self.last_scene.clear();
         }
+    }
+
+    fn reset_lost_context(&mut self) {
+        self.detach_surface();
+        unsafe {
+            if self.context != EGL_NO_CONTEXT {
+                let _ = (self.egl.destroy_context)(self.display, self.context);
+                self.context = EGL_NO_CONTEXT;
+            }
+        }
+        self.dmabuf_api = None;
+        self.last_buf_scale = 0;
+        self.last_surface_revision = u64::MAX;
+        self.last_wallpaper_revision = u64::MAX;
+        self.last_kit_gen = u64::MAX;
+        self.last_surf_size = (0, 0);
+        self.force_redraw = true;
     }
 
     pub fn has_surface(&self) -> bool {
@@ -2080,9 +2146,15 @@ impl AndroidEglPresenter {
                 let err = (self.egl.get_error)();
                 if err == EGL_CONTEXT_LOST {
                     self.metrics.context_losses = self.metrics.context_losses.saturating_add(1);
-                    self.detach_surface();
-                    self.force_redraw = true;
-                    return Err(String::from("EGL_CONTEXT_LOST (0x300e): cleared surface state for recovery"));
+                    self.reset_lost_context();
+                    eprintln!(
+                        "dl-platform-android: EGL_CONTEXT_LOST (0x300e) #{} — destroyed lost EGLContext and cleared surface state for rebuild",
+                        self.metrics.context_losses
+                    );
+                    return Err(format!(
+                        "EGL_CONTEXT_LOST (0x300e) #{}: destroyed lost context and cleared surface state for recovery",
+                        self.metrics.context_losses
+                    ));
                 }
                 return Err(format!("eglSwapBuffers failed (err=0x{err:x})"));
             }
@@ -2103,7 +2175,10 @@ impl Drop for AndroidEglPresenter {
     fn drop(&mut self) {
         self.detach_surface();
         unsafe {
-            let _ = (self.egl.destroy_context)(self.display, self.context);
+            if self.context != EGL_NO_CONTEXT {
+                let _ = (self.egl.destroy_context)(self.display, self.context);
+                self.context = EGL_NO_CONTEXT;
+            }
             let _ = (self.egl.terminate)(self.display);
         }
     }

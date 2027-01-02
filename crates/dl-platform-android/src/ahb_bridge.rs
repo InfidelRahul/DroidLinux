@@ -20,6 +20,12 @@ use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction};
 use crate::dmabuf_android::{send_fd_with_tag, AhbFrameHeader, AHB_BRIDGE_SOCKET, AHB_HEADER_BYTES};
 use crate::renderer_android::AndroidEglPresenter;
 
+#[derive(Default)]
+struct AhbClientState {
+    hdr_buf: [u8; AHB_HEADER_BYTES],
+    hdr_filled: usize,
+}
+
 pub fn make_ahb_aux_hook() -> AuxLoopSetup {
     Box::new(
         |run_dir: &Path,
@@ -46,10 +52,16 @@ pub fn make_ahb_aux_hook() -> AuxLoopSetup {
                                     }
                                     let _ = stream.set_nonblocking(true);
                                     let pres_client = Rc::clone(&presenter);
+                                    let mut client_state = AhbClientState::default();
                                     let _ = lh_client.insert_source(
                                         Generic::new(stream, Interest::READ, Mode::Level),
                                         move |_, client, st| {
-                                            Ok(handle_ahb_client_readable(client, &pres_client, st))
+                                            Ok(handle_ahb_client_readable(
+                                                client,
+                                                &mut client_state,
+                                                &pres_client,
+                                                st,
+                                            ))
                                         },
                                     );
                                 }
@@ -72,21 +84,35 @@ pub fn make_ahb_aux_hook() -> AuxLoopSetup {
 
 fn handle_ahb_client_readable(
     mut client: &UnixStream,
+    client_state: &mut AhbClientState,
     presenter: &Rc<RefCell<Option<Box<dyn PresenterBackend>>>>,
     st: &mut DlCompositorState,
 ) -> PostAction {
-    let _ = client.set_nonblocking(false);
-    let timeout = Some(std::time::Duration::from_secs(1));
-    let _ = client.set_read_timeout(timeout);
-    let _ = client.set_write_timeout(timeout);
-
-    let mut hdr_buf = [0u8; AHB_HEADER_BYTES];
-    if let Err(e) = client.read_exact(&mut hdr_buf) {
-        if e.kind() != io::ErrorKind::UnexpectedEof {
-            st.emit(HostEvent::Error(format!("ahb read header: {e}")));
+    // Keep the socket strictly nonblocking so a slow peer can never stall `calloop`.
+    while client_state.hdr_filled < AHB_HEADER_BYTES {
+        match client.read(&mut client_state.hdr_buf[client_state.hdr_filled..]) {
+            Ok(0) => {
+                if client_state.hdr_filled > 0 {
+                    st.emit(HostEvent::Error("ahb read header: unexpected eof".into()));
+                }
+                return PostAction::Remove;
+            }
+            Ok(n) => {
+                client_state.hdr_filled += n;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return PostAction::Continue;
+            }
+            Err(e) => {
+                st.emit(HostEvent::Error(format!("ahb read header: {e}")));
+                return PostAction::Remove;
+            }
         }
-        return PostAction::Remove;
     }
+    let hdr_buf = client_state.hdr_buf;
+    client_state.hdr_filled = 0;
+
     let hdr = match AhbFrameHeader::decode(&hdr_buf) {
         Ok(h) => h,
         Err(err) => {
@@ -95,6 +121,14 @@ fn handle_ahb_client_readable(
             return PostAction::Remove;
         }
     };
+    if hdr.width == 0 || hdr.height == 0 {
+        let _ = client.write_all(&[0, 0, 0, 0]);
+        st.emit(HostEvent::Error(format!(
+            "ahb header: invalid dimensions {}x{}",
+            hdr.width, hdr.height
+        )));
+        return PostAction::Remove;
+    }
 
     let mut slot = presenter.borrow_mut();
     let Some(ref mut boxed) = *slot else {
@@ -109,10 +143,20 @@ fn handle_ahb_client_readable(
         let _ = client.write_all(&[0, 0, 0, 0]);
         return PostAction::Remove;
     }
-    if let Err(err) = p.import_ahb_frame_from_socket(
-        WindowId(hdr.window_id),
+    let win_id = WindowId(hdr.window_id);
+    if st.wm.window(win_id).is_none() {
+        let _ = client.write_all(&[0, 0, 0, 0]);
+        st.emit(HostEvent::Error(format!(
+            "ahb reject: unknown window_id {}",
+            hdr.window_id
+        )));
+        return PostAction::Remove;
+    }
+    if let Err(err) = p.import_ahb_frame_from_socket_checked(
+        win_id,
         client.as_raw_fd(),
         hdr.has_acquire_fence,
+        Some((hdr.width, hdr.height)),
     ) {
         let _ = client.write_all(&[0, 0, 0, 0]);
         st.emit(HostEvent::Error(format!("ahb import: {err}")));
