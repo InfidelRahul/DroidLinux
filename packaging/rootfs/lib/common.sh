@@ -30,9 +30,40 @@ run_in_rootfs() {
     shift
     local clean_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     if [[ "$(id -u)" -eq 0 ]]; then
+        local -a mounted=()
+        local m host_resolv="" resolv_backed_up=0 rc=0
+        for m in dev proc sys; do
+            mkdir -p "$rootfs/$m"
+            if ! mountpoint -q "$rootfs/$m" 2>/dev/null; then
+                mount --rbind "/$m" "$rootfs/$m"
+                mount --make-rslave "$rootfs/$m" 2>/dev/null || true
+                mounted+=("$rootfs/$m")
+            fi
+        done
+        if [[ -r /etc/resolv.conf ]]; then
+            host_resolv="/etc/resolv.conf"
+        fi
+        if [[ -n "$host_resolv" ]]; then
+            if [[ -L "$rootfs/etc/resolv.conf" || -e "$rootfs/etc/resolv.conf" ]]; then
+                mv -f "$rootfs/etc/resolv.conf" "$rootfs/etc/resolv.conf.dl-bak"
+                resolv_backed_up=1
+            fi
+            cp -f "$host_resolv" "$rootfs/etc/resolv.conf"
+        fi
         env -i HOME=/root PATH="$clean_path" TERM=xterm-256color \
             DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 \
-            chroot "$rootfs" "$@"
+            chroot "$rootfs" "$@" || rc=$?
+        if [[ -n "$host_resolv" ]]; then
+            rm -f "$rootfs/etc/resolv.conf"
+            if [[ "$resolv_backed_up" -eq 1 ]]; then
+                mv -f "$rootfs/etc/resolv.conf.dl-bak" "$rootfs/etc/resolv.conf"
+            fi
+        fi
+        local i
+        for (( i=${#mounted[@]}-1; i>=0; i-- )); do
+            umount -R "${mounted[i]}" 2>/dev/null || umount -l "${mounted[i]}" 2>/dev/null || true
+        done
+        return "$rc"
     elif command -v proot >/dev/null 2>&1; then
         local -a binds=("-b" "/dev" "-b" "/proc" "-b" "/sys")
         local host_resolv=""

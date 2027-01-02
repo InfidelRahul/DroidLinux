@@ -689,7 +689,15 @@ class RootfsManager(private val context: Context) {
         val stampFile = File(rootfsDir, "etc/dl/debs-stamp")
         val installedStamp = runCatching { stampFile.readText().trim() }.getOrNull()
         if (installedStamp != pack.stampSha256) return true
-        val required = listOf("usr/bin/dl-session", "usr/bin/dl-files", "usr/bin/dl-settings", "usr/bin/dl-terminal", "usr/bin/dl-monitor", "usr/bin/dl-about")
+        val required = listOf(
+            "usr/bin/dl-session",
+            "usr/bin/dl-files",
+            "usr/bin/dl-settings",
+            "usr/bin/dl-terminal",
+            "usr/bin/dl-monitor",
+            "usr/bin/dl-about",
+            "usr/bin/dl-edit",
+        )
         return required.any { !File(rootfsDir, it).isFile }
     }
 
